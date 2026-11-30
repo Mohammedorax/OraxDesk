@@ -3,11 +3,17 @@
 Download the file for your platform from the
 [latest release](https://github.com/Mohammedorax/OraxDesk/releases/latest).
 
+The current release is **v0.31.9**, a Windows x64 portable build:
+[OraxDesk_0.31.9_x64-portable.exe](https://github.com/Mohammedorax/OraxDesk/releases/download/v0.31.9/OraxDesk_0.31.9_x64-portable.exe).
+It is unsigned and needs no installer. The last signed installer/MSI release is
+[v0.31.8](https://github.com/Mohammedorax/OraxDesk/releases/tag/v0.31.8).
+
 | Platform | File |
 |---|---|
+| Windows 10 or 11, x64 (portable, unsigned) | `OraxDesk_<version>_x64-portable.exe` |
 | macOS 12 or newer, Apple Silicon or Intel | `OraxDesk_<version>_universal.dmg` |
-| Windows 10 or 11, x64 | `OraxDesk_<version>_x64-setup.exe` |
-| Windows, for deployment tooling | `OraxDesk_<version>_x64_en-US.msi` |
+| Windows 10 or 11, x64 (signed installer) | `OraxDesk_<version>_x64-setup.exe` (v0.31.8 and earlier) |
+| Windows, for deployment tooling | `OraxDesk_<version>_x64_en-US.msi` (v0.31.8 and earlier) |
 | Debian, Ubuntu | `OraxDesk_<version>_amd64.deb` |
 | Fedora, RHEL | `OraxDesk-<version>-1.x86_64.rpm` |
 | Any x64 Linux | `OraxDesk_<version>_amd64.AppImage` |
@@ -58,6 +64,13 @@ On first use the app asks for two permissions:
 
 ## Windows
 
+The v0.31.9 portable build is a single `.exe`: copy it anywhere and run it, no
+installer or administrator rights required. It embeds the `dvv` sidecar, so an
+optional separate `dvv-x86_64-pc-windows-msvc.exe` is published alongside it for
+agents that need to launch `dvv` directly. It is **unsigned**, so SmartScreen may
+warn on first run. There is no `latest.json` for v0.31.9, so the in-app updater
+does not offer this build; the signed installers remain on v0.31.8.
+
 From 0.27.10 the installer, the MSI and the app inside them are code signed by
 **Open Source Developer Godwin Josh**, with a certificate from Certum. Windows
 shows that name as the publisher when it asks to install.
@@ -100,7 +113,8 @@ encrypted file protected by a master password you choose.
 
 ## Verifying a download
 
-Every release lists SHA-256 checksums.
+Every release lists SHA-256 checksums. v0.31.9 publishes them as
+`SHA256SUMS.txt` in the release assets.
 
 ```sh
 shasum -a 256 <file>                      # macOS, Linux
