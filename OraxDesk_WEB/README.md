@@ -7,7 +7,7 @@ Next.js export at **https://mohammedorax.github.io/OraxDesk/**.
 
 | Command | What it does |
 | --- | --- |
-| `bun install` | install dependencies |
+| `bun install --frozen-lockfile` | install the versions checked by CI |
 | `bun run dev` | dev server on `:3000` |
 | `bun run build` | bake the latest release data, then `next build` → `out/` |
 | `bun run images` | regenerate `public/screens/` from the committed masters |
@@ -16,6 +16,9 @@ Next.js export at **https://mohammedorax.github.io/OraxDesk/**.
 
 ## How the pieces fit
 
+The lockfile pins the versions used for the static export. The overrides in
+`package.json` keep the CSS and browser-data build dependencies on patched releases.
+
 - **Static export** — `next.config.ts` sets `output: "export"`,
   `basePath: "/OraxDesk"`, `assetPrefix`, `trailingSlash` and
   `images.unoptimized`. There is no server: everything in `out/` is served
@@ -23,8 +26,9 @@ Next.js export at **https://mohammedorax.github.io/OraxDesk/**.
 - **Release data** — `fetch-release.mjs` (runs at the start of every build)
   fetches the latest release from the GitHub API and bakes it into
   `src/lib/tajarib/releases.json`; download buttons deep-link to
-  `releases/latest/download/<asset>`. Platforms whose asset is missing in
-  that release fall back to the releases page instead of a 404 link.
+  `releases/download/<tag>/<asset>`. This keeps downloads tied to the version
+  shown on the page, including when a build uses cached release data.
+  Platforms that lack assets in that release link to the releases page.
   `releases.fallback.json` keeps offline builds working. A release with
   fewer assets than the currently baked one never replaces it.
 - **Asset paths under basePath** — Next 16 does not apply `basePath`
@@ -38,14 +42,13 @@ Next.js export at **https://mohammedorax.github.io/OraxDesk/**.
 - **Screenshots** — full-resolution masters live in `../docs/images/screens/`;
   `bun run images` regenerates WebP / AVIF / PNG variants (1600 / 1280 /
   1024) into `public/screens/`.
-- **Fonts** — Tajarib OTFs live in `../ui/public/fonts/`; `bun run fonts`
-  subsets them into arabic/latin WOFF2 faces with `unicode-range` splitting
-  (browsers download only what the page needs).
+- **Fonts** — SA Hazm TTFs live in `fonts-src/` (the same files ship with the
+  app in `../ui/public/fonts/`); `bun run fonts` subsets them into one compact
+  WOFF2 face per weight in `public/fonts/`. `globals.css` declares the exact
+  codepoints the typeface carries, so a Latin-only page does not download it.
 
 ## Deployment
 
-`.github/workflows/site.yml` builds and deploys on every push that touches
-`OraxDesk_WEB/**`, and monthly (cron) so the baked download links follow the
-newest release. The repo's Pages source must be "GitHub Actions"
-(already configured; first-time enablement needs admin rights, so it was
-created once via the API).
+The website job in `.github/workflows/ci.yml` installs from the lockfile,
+lints and builds the static export. Publish `out/` to GitHub Pages under
+`/OraxDesk` to make that export available publicly.

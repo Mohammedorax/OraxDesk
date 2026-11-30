@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useI18n } from "../lib/i18n";
 import { mustInvoke, writeClipboard } from "../lib/tauri";
-import { classNames } from "../lib/util";
+import { support, useSupport } from "../lib/support";
+import { classNames, describeError } from "../lib/util";
 import {
   checkDeviceStatus,
   deviceStatusLook,
@@ -15,6 +16,15 @@ interface Identity {
   id: string;
   number: string;
 }
+
+/**
+ * The last reachability check, shared by the two chips on this machine: the
+ * Library header one and the one inside Help. The registry is rate limited, so
+ * opening Help must not spend another request to repeat an answer the person
+ * just got at the top of the window.
+ */
+let lastStatus: DeviceStatus = "unchecked";
+let lastAsked = false;
 
 /**
  * This computer's nine-digit number, in the top bar, where a person is when
@@ -39,11 +49,24 @@ interface Identity {
  */
 export function DeviceIdentityChip(): ReactNode {
   const { t } = useI18n();
+  const view = useSupport();
+  const [enabling, setEnabling] = useState(false);
+  const [error, setError] = useState("");
   const [identity, setIdentity] = useState<Identity | null>(null);
-  const [status, setStatus] = useState<DeviceStatus>("unchecked");
+  const [status, setStatusValue] = useState<DeviceStatus>(lastStatus);
   const [checking, setChecking] = useState(false);
   /** Whether a check has ever finished, so the live region stays quiet at rest. */
-  const [asked, setAsked] = useState(false);
+  const [asked, setAskedValue] = useState(lastAsked);
+  // Both chips write the same answer back, so whichever one opened last shows
+  // the result of the check that actually happened.
+  function setStatus(next: DeviceStatus): void {
+    lastStatus = next;
+    setStatusValue(next);
+  }
+  function setAsked(next: boolean): void {
+    lastAsked = next;
+    setAskedValue(next);
+  }
   const [copied, setCopied] = useState(false);
   const timer = useRef<number | null>(null);
   /** The check in flight, read by the click handler that may start another. */
@@ -102,12 +125,30 @@ export function DeviceIdentityChip(): ReactNode {
 
   if (identity === null) return null;
 
-  const look = deviceStatusLook(status);
-  const sentence = t(look.labelKey);
+  const receiving = view?.unattended;
+  const off = receiving?.enabled === false;
+  const look = deviceStatusLook(off ? "no-address" : status);
+  const sentence = off ? t("device.receivingOff") :
+    receiving?.reachable ? t("device.receivingReady") :
+    receiving?.enabled && !asked ? t("device.receivingStarting") : t(look.labelKey);
+
+  async function enable() {
+    setEnabling(true);
+    setError("");
+    try {
+      await support.setUnattended(true);
+      setStatus("unchecked");
+      setAsked(false);
+    } catch (err) {
+      setError(describeError(err));
+    } finally {
+      setEnabling(false);
+    }
+  }
 
   return (
     <div
-      className="flex shrink-0 items-stretch overflow-hidden rounded-md border border-subtle bg-inset/50"
+      className="flex min-w-0 flex-wrap items-stretch rounded-md border border-subtle bg-inset/50"
       aria-busy={checking || undefined}
     >
       {/* The inline-start edge states the colour. It is the second carrier,
@@ -125,10 +166,10 @@ export function DeviceIdentityChip(): ReactNode {
         // somebody else, so it is the largest text in the header rather than a
         // label beside an icon. The vertical padding is what keeps the two
         // lines (digits, state) inside a 48-pixel bar without clipping.
-        className="group flex min-w-0 flex-col items-start gap-0 px-3 py-0.5 text-start transition-colors hover:bg-inset"
+        className="group flex min-w-0 flex-col items-start gap-0.5 rounded-md bg-inset/40 px-4 py-1 text-start transition-colors hover:bg-inset"
       >
-        <span className="flex items-center gap-2">
-          <IconMonitor size={15} className="shrink-0 text-tertiary" />
+        <span className="flex items-center gap-2.5">
+          <IconMonitor size={18} className="shrink-0 text-accent" />
           {/*
             The spaces between the groups are bidi neutrals: in an Arabic
             paragraph "123 456 789" would be laid out right to left. The run is
@@ -139,21 +180,21 @@ export function DeviceIdentityChip(): ReactNode {
           <span
             dir="ltr"
             style={{ unicodeBidi: "isolate" }}
-            className="mono shrink-0 whitespace-nowrap text-xl font-bold leading-none tabular-nums tracking-[0.02em] text-primary"
+            className="mono shrink-0 whitespace-nowrap text-2xl font-extrabold leading-none tabular-nums tracking-[0.04em] text-primary"
           >
             {groupDigits(identity.number)}
           </span>
           {copied ? (
-            <IconCheck size={15} className="shrink-0 text-success" />
+            <IconCheck size={18} className="shrink-0 text-success" />
           ) : (
             <IconClipboard
-              size={15}
+              size={18}
               className="shrink-0 text-tertiary group-hover:text-primary"
             />
           )}
         </span>
         <span
-          className="max-w-[22rem] truncate text-2xs text-tertiary"
+          className="max-w-[22rem] text-xs text-secondary"
           title={sentence}
         >
           {sentence}
@@ -172,9 +213,16 @@ export function DeviceIdentityChip(): ReactNode {
       >
         <IconRefresh size={13} className={checking ? "animate-spin" : undefined} />
       </button>
-      <span className="sr-only" aria-live="polite">
-        {asked ? sentence : ""}
-      </span>
+      {off && (
+        <button type="button" className="min-h-9 border-s border-subtle px-2 text-xs font-medium text-accent hover:bg-inset"
+          disabled={enabling} onClick={() => void enable()}>
+          {t(enabling ? "device.receivingStarting" : "device.enableReceiving")}
+        </button>
+      )}
+      <span className="sr-only" role="status">{asked || off === false ? sentence : ""}</span>
+      {(error || receiving?.error) && (
+        <p role="alert" className="basis-full break-words px-3 py-1 text-xs text-danger">{error || receiving?.message}</p>
+      )}
     </div>
   );
 }

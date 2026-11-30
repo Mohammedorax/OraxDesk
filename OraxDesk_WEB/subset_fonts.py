@@ -42,17 +42,20 @@ for lo, hi in unicode_ranges:
 for fname in fonts:
     src = os.path.join(src_dir, fname)
     if not os.path.exists(src):
-        print("MISSING", src)
-        continue
+        # Fail loudly: a partial rebuild would otherwise leave a stale face
+        # behind while the build still reported success.
+        raise FileNotFoundError(f"Missing source font: {src}")
     base = fname.replace(".ttf", "")
     out = os.path.join(dst_dir, f"{base}.woff2")
     font = TTFont(src)
     opts = subset.Options()
-    opts.flavor = "woff2"
     opts.with_zopfli = False
     sub = subset.Subsetter(options=opts)
     sub.populate(unicodes=cps)
     sub.subset(font)
+    # Options.flavor is only honoured by the CLI's `main()`. Set it on the
+    # font itself or fontTools writes plain TrueType into a .woff2 file.
+    font.flavor = "woff2"
     font.save(out)
     print(f"{base}.woff2: {os.path.getsize(out)/1024:.1f} KB "
           f"(source {os.path.getsize(src)/1024:.1f} KB)")

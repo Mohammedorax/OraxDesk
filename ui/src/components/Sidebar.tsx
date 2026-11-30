@@ -1,6 +1,6 @@
-/** Library left sidebar: Nearby / All Hosts / Favorites / Recents / Groups / Tags. */
+/** Library left sidebar: Nearby / All Hosts / Favorites / Recents / Groups. */
 import { useState, type ReactNode } from "react";
-import type { HostGroup, HostProfile, HostTag } from "../lib/types";
+import type { HostGroup, HostProfile } from "../lib/types";
 import { useI18n } from "../lib/i18n";
 import { classNames } from "../lib/util";
 import {
@@ -29,16 +29,10 @@ export type SidebarSelection =
 export function Sidebar({
   hosts,
   groups,
-  tags,
   nearbyCount,
   selection,
   onSelect,
-  activeTagIds,
-  tagMode,
-  onToggleTag,
-  onToggleTagMode,
   onNewGroup,
-  onNewTag,
   onOpenPreferences,
   onGroupContextMenu,
   dragging = false,
@@ -48,16 +42,10 @@ export function Sidebar({
 }: {
   hosts: HostProfile[];
   groups: HostGroup[];
-  tags: HostTag[];
   nearbyCount: number;
   selection: SidebarSelection;
   onSelect: (s: SidebarSelection) => void;
-  activeTagIds: Set<string>;
-  tagMode: "and" | "or";
-  onToggleTag: (id: string) => void;
-  onToggleTagMode: () => void;
   onNewGroup: () => void;
-  onNewTag: () => void;
   onOpenPreferences: () => void;
   /**
    * Secondary click on a group. The Library owns the menu itself, since what
@@ -112,8 +100,9 @@ export function Sidebar({
 
   return (
     <>
+    <div className="flex w-56 shrink-0 flex-col border-e border-subtle bg-surface/60">
     <nav
-      className="flex w-56 shrink-0 flex-col gap-1 overflow-y-auto border-r border-subtle bg-surface/60 px-2.5 py-3"
+      className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto px-2.5 py-3"
       aria-label={translate("common.librarySections")}
     >
       <SidebarRow
@@ -172,61 +161,8 @@ export function Sidebar({
         )}
       </Section>
 
-      <Section
-        title={translate("common.tags")}
-        onAdd={onNewTag}
-        addLabel={translate("common.newTag")}
-        extra={
-          tags.length > 1 ? (
-            <button
-              type="button"
-              className="rounded-sm px-1.5 py-0.5 text-2xs font-semibold tracking-wide text-tertiary hover:bg-inset hover:text-primary"
-              title={translate("common.tagFilterTitle")}
-              aria-label={translate("common.tagFilterMode", { mode: tagMode.toUpperCase() })}
-              onClick={onToggleTagMode}
-            >
-              {tagMode.toUpperCase()}
-            </button>
-          ) : null
-        }
-      >
-        {tags.length === 0 ? (
-          <p className="px-2 py-1 text-xs text-tertiary">
-            {dragging ? translate("common.makeTagFirst") : translate("common.noTags")}
-          </p>
-        ) : (
-          <div className="flex flex-wrap gap-1.5 px-2 py-1">
-            {tags.map((t) => {
-              const active = activeTagIds.has(t.id);
-              const over = dropOverKey === `tag:${t.id}`;
-              return (
-                <button
-                  key={t.id}
-                  type="button"
-                  aria-pressed={active}
-                  data-drop={`tag:${t.id}`}
-                  title={dragging ? translate("common.dropToTag", { tag: t.name }) : undefined}
-                  className={classNames(
-                    "flex items-center gap-1.5 rounded-pill border px-2 py-0.5 text-xs",
-                    active
-                      ? "border-transparent font-medium text-white"
-                      : "border-subtle text-secondary hover:border-strong",
-                    over && "ring-2 ring-accent ring-offset-1 ring-offset-surface",
-                  )}
-                  style={active ? { background: t.color } : undefined}
-                  onClick={() => onToggleTag(t.id)}
-                >
-                  <span
-                    className="inline-block h-2 w-2 rounded-full"
-                    style={{ background: active ? "rgba(255,255,255,0.85)" : t.color }}
-                  />
-                  {t.name}
-                </button>
-              );
-            })}
-          </div>
-        )}
-      </Section>
+      {/* Tags are managed in the host editor and the selection menu; the
+          sidebar no longer carries a second, competing tag list. */}
 
       {/*
         The quiet corner: the two places a person goes to configure rather than
@@ -250,12 +186,19 @@ export function Sidebar({
         />
         {actions ? <div className="mt-1 flex items-center gap-2 px-2">{actions}</div> : null}
       </div>
-      {footer ? (
-        <div className="mt-2 flex shrink-0 flex-col gap-2 border-t border-subtle pt-2 [&>button]:w-full [&>button]:justify-center">
-          {footer}
-        </div>
-      ) : null}
     </nav>
+    {/*
+      The support footer stays OUTSIDE the scrolling section list. With many
+      expanded groups (or a short window) the rows scroll, but Help and the
+      inbox remain reachable without hunting for them — the reason they were
+      moved off the toolbar in the first place.
+    */}
+    {footer ? (
+      <div className="flex shrink-0 flex-col gap-2 border-t border-subtle bg-surface/60 px-2.5 py-2 [&>button]:w-full [&>button]:justify-center">
+        {footer}
+      </div>
+    ) : null}
+    </div>
     {runbooksOpen ? <RunbooksDialog onClose={() => setRunbooksOpen(false)} /> : null}
     </>
   );
