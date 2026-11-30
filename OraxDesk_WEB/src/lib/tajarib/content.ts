@@ -21,8 +21,7 @@ export interface Fact {
   copy: string;
 }
 
-/** A platform download row: deep link when the asset exists in the latest
- *  release, otherwise the releases page (never a link that 404s). */
+/** A platform download row with assets from the release used for this build. */
 export interface PlatformItem {
   key: "windows" | "macos" | "linux";
   label: string;
@@ -33,6 +32,7 @@ export interface PlatformItem {
 export interface Dict {
   brand: string;
   langSwitch: string;
+  navLabel: string;
   nav: LinkItem[];
   localNav: {
     newLabel: string;
@@ -140,7 +140,7 @@ function assetLinks(
     if (asset?.name) {
       links.push({
         label: n.label,
-        href: `https://github.com/Mohammedorax/OraxDesk/releases/latest/download/${asset.name}`,
+        href: `https://github.com/Mohammedorax/OraxDesk/releases/download/${encodeURIComponent(RELEASE_TAG)}/${encodeURIComponent(asset.name)}`,
       });
     }
   }
@@ -148,6 +148,7 @@ function assetLinks(
 }
 
 const windowsAssets = assetLinks(releases.platforms.windows, [
+  { key: "portable", label: "Windows · portable exe" },
   { key: "nsis", label: "Windows · NSIS (exe)" },
   { key: "msi", label: "Windows · MSI" },
 ]);
@@ -163,6 +164,7 @@ const linuxAssets = assetLinks(releases.platforms.linux, [
 const ar: Dict = {
   brand: "أوراكس ديسك",
   langSwitch: "التبديل إلى الإنجليزية",
+  navLabel: "أقسام الموقع",
   nav: [
     { label: "المزايا", href: "#highlights" },
     { label: "المساعد الذكي", href: "#ai" },
@@ -342,6 +344,7 @@ const ar: Dict = {
 const en: Dict = {
   brand: "OraxDesk",
   langSwitch: "Switch to Arabic",
+  navLabel: "Site sections",
   nav: [
     { label: "Highlights", href: "#highlights" },
     { label: "Agent Plane", href: "#ai" },

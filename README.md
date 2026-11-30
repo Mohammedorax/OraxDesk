@@ -1,50 +1,34 @@
 # OraxDesk
 
-One window for every machine you look after, whether it speaks **VNC**, **RDP**
-or **SSH**. Native, written in Rust on Tauri 2, and it runs on Windows, macOS
-and Linux.
-
-It also has something no other remote desktop client has yet: an optional
-control plane that lets an **AI agent drive those same machines**, with nothing
-installed on the far end, and a person able to take the wheel back mid task.
+One window for every machine you look after — **VNC**, **RDP** and **SSH** —
+native on Windows, macOS and Linux. Hosts keep their own credentials in the OS
+keychain, tiles show the last screen, and an optional control plane lets an
+**AI agent drive the same machines** while you can take the wheel back anytime.
+No account, no telemetry, no paid tier.
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Download](https://img.shields.io/badge/download-latest%20release-2ea44f.svg)](https://github.com/Mohammedorax/OraxDesk/releases/latest)
 
-![The host library, with live thumbnails of every saved machine](docs/images/library.png)
+![The host library](docs/images/library.png)
 
-<sub>Screenshots are a real build against demo servers on loopback, and are for
-reference only: the machines in them are invented, and the desktops being viewed
-are credited in [docs/images/CREDITS.md](docs/images/CREDITS.md).</sub>
+![Appearance settings](docs/images/settings-appearance.png)
 
-## Why this exists
+![AI agents settings](docs/images/settings-ai.png)
 
-Anyone who looks after more than a handful of machines ends up with a drawer
-full of tools. One client for Windows boxes, another for the Linux server in the
-cupboard, a terminal for everything else, and a text file of addresses nobody
-trusts. The connection managers that fix this are mostly paid, and several of
-them run on a .NET runtime that security teams are busy removing.
-
-OraxDesk puts the three protocols in one library. Your hosts carry their own
-credentials and settings, they connect on a double click, and each tile shows
-what that machine looked like when you last left it. Passwords go into the
-operating system keychain rather than a database next to the profiles. There is
-no account, no telemetry, and no paid tier holding a feature back.
+<sub>Screenshots come from the current site build against demo servers on
+loopback; the machines are invented and the desktops credited in
+[docs/images/CREDITS.md](docs/images/CREDITS.md).</sub>
 
 ## Get started in about a minute
 
-1. Download the build for your machine from the
-   [latest release](https://github.com/Mohammedorax/OraxDesk/releases/latest).
-   The current release, **v0.31.9**, is a Windows x64
-   [portable exe](https://github.com/Mohammedorax/OraxDesk/releases/download/v0.31.9/OraxDesk_0.31.9_x64-portable.exe):
-   copy it anywhere and run it, no installer or admin rights needed. It is
+1. Download the current build:
+   **[OraxDesk_0.31.9_x64-portable.exe](https://github.com/Mohammedorax/OraxDesk/releases/download/v0.31.9/OraxDesk_0.31.9_x64-portable.exe)**.
+   Copy it anywhere and run it — no installer or admin rights needed. It is
    unsigned, so SmartScreen may ask once: choose **More info**, then
-   **Run anyway**. The last signed installer/MSI is
-   [v0.31.8](https://github.com/Mohammedorax/OraxDesk/releases/tag/v0.31.8);
-   macOS is signed and notarized and opens normally.
-   If you already have **DeskVNCViewer** installed, uninstall it before
-   installing OraxDesk. The MSI upgrades in place; the NSIS, macOS and Linux
-   packages may otherwise keep both applications side by side.
+   **Run anyway**. Signed installers, the checksums and all other platforms
+   are on the same [release page](https://github.com/Mohammedorax/OraxDesk/releases/latest).
+   If **DeskVNCViewer** is installed, uninstall it first so the two apps do not
+   contend for the same data and single-instance lock.
 2. Open it and press **New Host**, or paste an address straight into the bar at
    the top and press **Connect**, which saves nothing.
 3. Double click a tile. That is the whole flow.
@@ -99,8 +83,11 @@ Things that matter once you actually use it all day:
   where the webview offers it.
 * Your scroll wheel and trackpad behave on the remote exactly the way they
   behave on your own machine, whichever direction your system is set to.
-* Keyboard layouts, dead keys and CJK input methods reach the remote intact,
-  and system shortcuts can be passed through when you want them to.
+* Dead keys, CJK input methods and dictation reach the remote intact.
+  Physical keys follow the remote machine's layout by default; switch on
+  **Match my local keyboard layout** in Preferences to type the characters
+  your own keyboard produces. System shortcuts can be passed through when you
+  want them to.
 * Files move both ways over SFTP, and the clipboard follows you.
 * Remote Desktop sound plays through your own output device, and each host can
   be set to leave it at the server instead.
@@ -243,17 +230,21 @@ where several of those releases came from.
 
 ## Building from source
 
-You need **Rust 1.95 or newer**, **Node 22 or newer**, and the
+You need **Rust 1.95 or newer**, **Node 24.15+ (24.x LTS)**, and the
 [Tauri 2 system dependencies](https://v2.tauri.app/start/prerequisites/) for
 your platform.
 
 ```sh
-npm install --prefix ui
+npm ci --prefix ui
 cargo install tauri-cli --version "^2"   # if you do not have it
 
+node scripts/stage-sidecar.mjs --debug   # first run from a clean checkout
 cargo tauri dev      # development, with hot reload
 cargo tauri build    # production bundle
 ```
+
+For a local installer without signing updater artifacts, run
+`cargo tauri build --config src-tauri/tauri.e2e.conf.json`.
 
 The bundle carries the `dvv` sidecar, which is what lets an AI agent reach
 this computer. The build stages it for the target it is building for and

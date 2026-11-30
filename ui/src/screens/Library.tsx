@@ -1,4 +1,5 @@
 /** The Library, home surface (PRD/03 §2, PRD/11 §3.1). */
+import { normalizeDeviceNumber, registryErrorKind } from "../lib/help";
 import {
   useCallback,
   useEffect,
@@ -11,13 +12,13 @@ import {
 } from "react";
 import { useHosts } from "../state/HostsContext";
 import { useDiscovery } from "../state/DiscoveryContext";
-import { useSettings, MAX_QUICK_CONNECT_HISTORY, type SortKey } from "../state/SettingsContext";
+import { useSettings, MAX_QUICK_CONNECT_HISTORY } from "../state/SettingsContext";
 import { useToasts } from "../state/ToastContext";
 import type { DiscoveredHost, HostGroup, HostProfile, ProtocolKind } from "../lib/types";
 import { serializeRdpSettings } from "../lib/rdp";
 import { serializeSshSettings } from "../lib/ssh";
 import { loadSshDefaults } from "../lib/sshDefaults";
-import { cleanDisplayName, vncCredentialPayload, vncTakesUsername } from "../lib/hostDraft";
+import { cleanDisplayName, hostCredentialPayload } from "../lib/hostDraft";
 import {
   hostMac,
   hostProtocol,
@@ -38,7 +39,7 @@ import {
   type SessionWindowOutcome,
 } from "../lib/tauri";
 import { seedMockThumbnails, useMockData } from "../lib/mock";
-import { useLivePreviews, useTileActivity } from "../state/SessionsContext";
+import { useTileActivity } from "../state/SessionsContext";
 import { useTabs } from "../state/TabsContext";
 import { gridLayout } from "../lib/layout";
 import {
@@ -54,6 +55,7 @@ import { formatTarget } from "../lib/address";
 import { Sidebar, type SidebarSelection } from "../components/Sidebar";
 import { SidebarDeleteButton } from "../components/SidebarDeleteButton";
 import { DeleteHostsDialog } from "../components/DeleteHostsDialog";
+import { UnlockVaultPrompt } from "../components/UnlockVaultPrompt";
 import { deleteSelection } from "../lib/hostDeletion";
 import { useHostDragSelect, type DropTarget } from "../hooks/useHostDragSelect";
 import {
@@ -67,24 +69,21 @@ import { CommandPalette, type PaletteAction } from "../components/CommandPalette
 import { HostDialog, draftFromHost, type HostDraft } from "../components/HostDialog";
 import { loadRdpDefaults } from "../lib/rdpDefaults";
 import { QuickConnect } from "../components/QuickConnect";
-import { GetHelp } from "../components/GetHelp";
-import { BoundaryConnect } from "../components/BoundaryConnect";
-import { InboxDialog } from "../components/InboxDialog";
-import { mustInvoke } from "../lib/tauri";
+import { HelpCenter } from "../components/HelpCenter";
+import { IPC_CONTRACT_VERSION, importRdpFiles, mustInvoke } from "../lib/tauri";
 import { DeviceIdentityChip } from "../components/DeviceIdentityChip";
 import { registry } from "../lib/support";
 import { ContextMenu, Dialog, EmptyState, Select, TileSkeleton, type MenuItem } from "../components/primitives";
 import {
-  IconActivity,
   IconAlert,
+  IconFile,
   IconGrid,
   IconList,
   IconMonitor,
-  IconTabs,
   IconWindows,
   IconZap,
 } from "../components/icons";
-import { listen } from "@tauri-apps/api/event";
+import { relaunch } from "@tauri-apps/plugin-process";
 import {
   AGENT_OPEN_EVENT,
   type AgentOpenRequest,
@@ -163,10 +162,9 @@ export function Library({
   autoAddDiscoveredId?: string | null;
   onAutoAddHandled?: () => void;
 }): ReactNode {
-  const { hosts, groups, tags, loading, loadFailed, saveHost, deleteHost, saveGroup, saveTag, setHostTags, setHostsGroup, addTagToHosts, removeTagFromHosts, savePassword, saveSshPassphrase, saveRdpCredentials, wakeHost, toggleFavorite, refresh, reload, refreshThumbnail } = useHosts();
+  const { hosts, groups, tags, loading, loadFailed, saveHost, deleteHost, saveGroup, saveTag, setHostsGroup, addTagToHosts, removeTagFromHosts, wakeHost, toggleFavorite, refresh, reload, refreshThumbnail } = useHosts();
   const { discovered, startScan } = useDiscovery();
   const { settings, update } = useSettings();
-  const { livePreviews, setLivePreviews } = useLivePreviews();
   const {
     summaries, open: openTab, select: selectTab, selectSession, has: hasTab,
     activeId: activeTabId, openArranged, adopt, serializeActive,
@@ -178,12 +176,37 @@ export function Library({
 
   const [selection, setSelection] = useState<SidebarSelection>({ kind: "all" });
   const [search, setSearch] = useState("");
+  const [retryingLibrary, setRetryingLibrary] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [hostDialog, setHostDialog] = useState<HostDraft | null>(null);
+  const [vaultPrompt, setVaultPrompt] = useState<{ retry: () => Promise<void>; cancel: () => void } | null>(null);
+  const [ipcMismatch, setIpcMismatch] = useState<{ webview: number; shell: number } | null>(null);
+
+  async function retryLibrary(): Promise<void> {
+    setRetryingLibrary(true);
+    try {
+      await reload();
+    } finally {
+      setRetryingLibrary(false);
+    }
+  }
+
+  // Shell/webview version handshake (IPC_CONTRACT.md, "Mismatched builds"):
+  // a stale webview against a new shell fails command by command with raw
+  // "invalid args" strings. Refuse to run rather than letting every action fail.
+  useEffect(() => {
+    void safeInvoke<{ ipcContractVersion?: number } | null>("about_info", undefined, null).then(
+      (info) => {
+        const shell = info?.ipcContractVersion;
+        if (typeof shell === "number" && shell !== IPC_CONTRACT_VERSION) {
+          setIpcMismatch({ webview: IPC_CONTRACT_VERSION, shell });
+        }
+      },
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const [ctxMenu, setCtxMenu] = useState<CtxMenuState | null>(null);
   const [groupMenu, setGroupMenu] = useState<GroupMenuState | null>(null);
-  const [activeTagIds, setActiveTagIds] = useState<Set<string>>(new Set());
-  const [tagMode, setTagMode] = useState<"and" | "or">("or");
   const [namePrompt, setNamePrompt] = useState<"group" | "tag" | null>(null);
   /** The machines the sidebar's trash button is about to delete, if it asked. */
   const [deleteAsk, setDeleteAsk] = useState<HostProfile[] | null>(null);
@@ -213,12 +236,14 @@ export function Library({
       options: OpenSessionOptions,
       label: string,
       onConnected?: () => void,
+      propagateError = false,
     ): Promise<void> => {
       const background = options.background === true;
       let outcome: SessionWindowOutcome | null;
       try {
         outcome = await openSessionWindow({ ...options, asTab: tabbed });
       } catch (err) {
+        if (propagateError) throw err;
         // The shell refused or failed to open the session. Say so: a connect
         // that fails silently is a button that does nothing, and the user has
         // no way to tell that from a machine that is simply not answering.
@@ -240,6 +265,7 @@ export function Library({
         try {
           outcome = await openSessionWindow({ ...options, asTab: tabbed, forceNew: true });
         } catch (err) {
+          if (propagateError) throw err;
           push(
             "danger",
             t("library.connectFailed", { name: label, reason: describeError(err) }),
@@ -356,10 +382,10 @@ export function Library({
   // wrong kind of thing.
   const connectAdHocResolved = useCallback(
     (protocol: ProtocolKind, address: string, port: number): void => {
-      const digits = address.replace(/[\s.-]/g, "");
+      const digits = normalizeDeviceNumber(address);
       if (
         (protocol === "vnc" || protocol === "boundary") &&
-        /^\d{9}$/.test(digits) &&
+        digits !== null &&
         inTauri()
       ) {
         push("info", t("library.lookingUpNumber", { number: digits }));
@@ -374,7 +400,7 @@ export function Library({
             connectAdHoc("boundary", record.id, 0, digits);
           } catch (err) {
             const reason = describeError(err);
-            const missing = /404|not_found|No such device/i.test(reason);
+            const missing = registryErrorKind(err) === "notFound";
             push(
               "danger",
               missing
@@ -635,13 +661,6 @@ export function Library({
       default:
         break;
     }
-    if (activeTagIds.size > 0) {
-      list = list.filter((h) =>
-        tagMode === "and"
-          ? [...activeTagIds].every((t) => h.tags.includes(t))
-          : [...activeTagIds].some((t) => h.tags.includes(t)),
-      );
-    }
     if (search.trim()) {
       const tagNames = new Map(tags.map((t) => [t.id, t.name] as const));
       list = list.filter((h) =>
@@ -651,28 +670,17 @@ export function Library({
         ),
       );
     }
-    const sorted = [...list];
-    const key: SortKey = settings.sortKey;
-    sorted.sort((a, b) => {
-      switch (key) {
-        case "last-connected":
-          return (b.lastConnected ?? 0) - (a.lastConnected ?? 0);
-        case "frequency":
-          return b.connectCount - a.connectCount;
-        case "group": {
-          const gname = (h: HostProfile): string =>
-            groups.find((g) => g.id === h.groupId)?.name ?? "￿";
-          return gname(a).localeCompare(gname(b)) || a.friendlyName.localeCompare(b.friendlyName);
-        }
-        default:
-          return a.friendlyName.localeCompare(b.friendlyName);
-      }
-    });
+    // The library is now always ordered by host name. The sort chooser was
+    // removed from the toolbar; "Recents" still means most recently connected
+    // first, which is what that section is for.
+    const sorted = [...list].sort((a, b) =>
+      a.friendlyName.localeCompare(b.friendlyName),
+    );
     if (selection.kind === "recents") {
       sorted.sort((a, b) => (b.lastConnected ?? 0) - (a.lastConnected ?? 0));
     }
     return sorted;
-  }, [hosts, groups, tags, selection, search, activeTagIds, tagMode, settings.sortKey]);
+  }, [hosts, groups, tags, selection, search]);
 
   /**
    * Badge every tile, or none.
@@ -852,6 +860,7 @@ export function Library({
   selectionKeys.current = {
     overlaid:
       hostDialog !== null ||
+      vaultPrompt !== null ||
       paletteOpen ||
       namePrompt !== null ||
       ctxMenu !== null ||
@@ -1021,6 +1030,30 @@ export function Library({
     [discoveredMacFor],
   );
 
+  /** Review imported .rdp files in the ordinary host editor before saving. */
+  const importRdp = useCallback((): void => {
+    void importRdpFiles().then(
+      (rows) => {
+        const chosen = rows.find((row) => row.import)?.import;
+        const warnings = rows.flatMap((row) =>
+          row.error ? [row.error] : (row.import?.warnings ?? []),
+        );
+        if (!chosen) {
+          if (rows.length > 0) push("danger", warnings.join("\n"));
+          return;
+        }
+        setHostDialog(
+          draftFromHost(chosen.profile, {
+            rdpUser: chosen.username ?? "",
+            importWarnings: [...chosen.warnings, ...warnings],
+          }),
+        );
+      },
+      (err: unknown) =>
+        push("danger", t("library.importRdpFailed", { reason: describeError(err) })),
+    );
+  }, [push, t]);
+
   /**
    * Wake, and say what happened.
    *
@@ -1058,14 +1091,20 @@ export function Library({
    */
   useEffect(() => {
     if (!inTauri()) return;
-    let stop: (() => void) | null = null;
-    void listen<EditHostRequest>(EDIT_HOST_EVENT, (e) => {
-      const host = hostsRef.current.find((h) => h.id === e.payload?.hostId);
+    let cancelled = false;
+    let stop: (() => void) | undefined;
+    void safeListen<EditHostRequest>(EDIT_HOST_EVENT, (e) => {
+      if (cancelled) return;
+      const host = hostsRef.current.find((h) => h.id === e.hostId);
       if (host) editHost(host);
     }).then((un) => {
-      stop = un;
+      if (cancelled) un();
+      else stop = un;
     });
-    return () => stop?.();
+    return () => {
+      cancelled = true;
+      stop?.();
+    };
   }, [editHost]);
 
   /**
@@ -1076,9 +1115,10 @@ export function Library({
    */
   useEffect(() => {
     if (!inTauri()) return;
-    let stop: (() => void) | null = null;
-    void listen<AgentOpenRequest>(AGENT_OPEN_EVENT, (e) => {
-      const ask = e.payload;
+    let cancelled = false;
+    let stop: (() => void) | undefined;
+    void safeListen<AgentOpenRequest>(AGENT_OPEN_EVENT, (ask) => {
+      if (cancelled) return;
       if (!ask) return;
       const host = ask.hostId ? hostsRef.current.find((h) => h.id === ask.hostId) : undefined;
       const background = ask.background === true;
@@ -1087,9 +1127,13 @@ export function Library({
         : { address: ask.address, port: ask.port, protocol: ask.protocol, background };
       void openSession(options, host?.friendlyName || ask.address);
     }).then((un) => {
-      stop = un;
+      if (cancelled) un();
+      else stop = un;
     });
-    return () => stop?.();
+    return () => {
+      cancelled = true;
+      stop?.();
+    };
   }, [openSession]);
 
   const saveDraft = useCallback(
@@ -1130,104 +1174,75 @@ export function Library({
         return;
       }
       const id = saved?.id ?? draft.id;
-      if (id) {
-        // An RDP password belongs with its user name and domain, which are
-        // three fields of one credential rather than a password on its own.
-        //
-        // Everything from here on is a separate write, and each one can fail
-        // on its own: the keychain can refuse, the vault can be locked. A
-        // failure is reported, and the profile that WAS written stays
-        // written, so the user is told exactly what went wrong rather than
-        // being handed a blanket "could not save".
+      const finishSave = (): void => {
+        // The one thing a person usually wants next is to connect to the
+        // computer they have just added, and the toast is where that belongs.
+        push(
+          "success",
+          draft.isNew
+            ? t("library.added", { name: draft.friendlyName })
+            : t("library.hostUpdated"),
+          {
+            label: t("quick.connect"),
+            run: () => {
+              const saved = hostsRef.current.find((h) => h.id === id);
+              if (saved) connectHost(saved);
+            },
+          },
+        );
+        // Two rows for the same machine are easy to create and confusing to
+        // live with (split thumbnails, split credentials), so say so while the
+        // person is still looking at what they saved. A warning, not a block:
+        // a duplicate is occasionally deliberate (the same box on two networks).
+        const duplicate = hostsRef.current.find(
+          (h) =>
+            h.id !== id &&
+            h.address.trim().toLowerCase() === draft.address.trim().toLowerCase() &&
+            h.port === draft.port,
+        );
+        if (duplicate) {
+          push("warning", t("library.duplicateAddress", { other: duplicate.friendlyName }), {
+            label: t("library.openDuplicate"),
+            run: () => connectHost(duplicate),
+          });
+        }
+      };
+      const creds = hostCredentialPayload(draft);
+      if (id && creds && inTauri()) {
+        const persist = async (): Promise<void> => {
+          await mustInvoke("save_password", { hostId: id, creds });
+          await refresh();
+        };
+        const reportFailure = (reason: string): void => {
+          push("danger", t("library.savedWithoutPassword", { name: draft.friendlyName, reason }));
+        };
         try {
-          if (draft.protocol === "rdp") {
-            await saveRdpCredentials(id, {
-              user: draft.rdpUser,
-              domain: draft.rdpDomain,
-              password: draft.password,
-            });
-          } else if (draft.protocol === "ssh") {
-            // `save_password` (Rust) already carries `sshUser` / `sshPassword`
-            // fields alongside the existing `sshPassphrase` (see
-            // `StoredCredentials` in crates/vnc-store/src/models.rs), and
-            // `connect_session` reads exactly this pair for SSH account
-            // password auth. There is no `saveSshCredentials` wrapper in
-            // HostsContext yet, only `savePassword` (hardcoded to
-            // `vncPassword`) and `saveSshPassphrase` (hardcoded to
-            // `sshPassphrase`), and HostsContext.tsx is outside this change's
-            // scope, so this calls the command directly, rather than adding a
-            // new context method.
-            // Only non-empty fields are sent, matching `saveRdpCredentials`'s
-            // own rule: an empty box means "keep what is stored", not "erase
-            // it", and a merge on the Rust side is what makes that true.
-            const payload: Record<string, string> = {};
-            if (draft.sshUser.trim()) payload.sshUser = draft.sshUser.trim();
-            if (draft.password) payload.sshPassword = draft.password;
-            if (Object.keys(payload).length > 0) {
-              await mustInvoke("save_password", { hostId: id, creds: payload });
-              // `saveRdpCredentials` flips `hasPassword` in local state itself
-              // after a write like this one, which needs `setHosts` and so
-              // lives in HostsContext.tsx, outside this change's scope. A
-              // refresh gets the library's key icon to the same correct end
-              // state by re-reading it from the backend instead.
-              if (payload.sshPassword) await refresh();
-            }
-          } else if (draft.protocol === "vnc") {
-            // A Mac's Screen Sharing, and the other RFB methods that sign in
-            // with an account, keep the user name beside the password in the
-            // `vencrypt*` pair, which is where `connect_session` looks first
-            // and where a post-connect save puts them too. The password only
-            // case is still `savePassword`, unchanged.
-            const payload = vncCredentialPayload(
-              draft.vncUser,
-              draft.password,
-              vncTakesUsername(draft.securityPref, draft.osHint),
-            );
-            if (payload?.vncPassword && !payload.vencryptUser && !payload.vencryptPass) {
-              await savePassword(id, payload.vncPassword);
-            } else if (payload) {
-              await mustInvoke("save_password", { hostId: id, creds: payload });
-              // Same reason as the SSH branch: the key icon is re-read rather
-              // than flipped here.
-              if (payload.vencryptPass) await refresh();
-            }
-          } else if (draft.password) {
-            await savePassword(id, draft.password);
-          }
-          if (draft.sshPassphrase) await saveSshPassphrase(id, draft.sshPassphrase);
-          await setHostTags(id, draft.tagIds);
+          await persist();
         } catch (err) {
-          // The profile itself is saved. What failed is one of the secrets
-          // that go with it, so say that and not "could not save the host".
-          push(
-            "danger",
-            t("library.savedWithoutPassword", {
-              name: draft.friendlyName,
-              reason: describeError(err),
-            }),
-          );
+          const backend = await safeInvoke<string | null>("credential_backend", undefined, null);
           setHostDialog(null);
+          if (backend === "Locked") {
+            setVaultPrompt({
+              retry: async () => {
+                try {
+                  await persist();
+                  finishSave();
+                } catch (error) {
+                  reportFailure(describeError(error));
+                }
+              },
+              cancel: () => reportFailure(t("vault.saveAfterUnlock")),
+            });
+          } else {
+            reportFailure(describeError(err));
+          }
           return;
         }
       }
       setHostDialog(null);
-      // The one thing a person usually wants next is to connect to the
-      // computer they have just added, and the toast is where that belongs.
-      push(
-        "success",
-        draft.isNew
-          ? t("library.added", { name: draft.friendlyName })
-          : t("library.hostUpdated"),
-        {
-          label: t("quick.connect"),
-          run: () => {
-            const saved = hostsRef.current.find((h) => h.id === id);
-            if (saved) connectHost(saved);
-          },
-        },
-      );
+      finishSave();
     },
-    [saveHost, savePassword, saveSshPassphrase, saveRdpCredentials, setHostTags, refresh, push, connectHost, t],
+    [saveHost, refresh, push, connectHost, t],
   );
 
   const paletteActions = useMemo((): PaletteAction[] => {
@@ -1399,8 +1414,10 @@ export function Library({
   const selectedIdsRef = useRef(selectedIds);
   selectedIdsRef.current = selectedIds;
   useEffect(() => {
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
     void safeListen<{ id: string }>("menu://action", ({ id }) => {
+      if (cancelled) return;
       if (id === "menu:connect" || id === "menu:wake") {
         selectTab(null);
         const chosen = [...selectedIdsRef.current]
@@ -1447,9 +1464,13 @@ export function Library({
         else setHostDialog(draftFromHost(null));
       });
     }).then((fn) => {
-      unlisten = fn;
+      if (cancelled) fn();
+      else unlisten = fn;
     });
-    return () => unlisten?.();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
   }, [focusQuickConnect, selectTab, connectHost, wakeHost, push, t]);
 
   /**
@@ -1461,8 +1482,10 @@ export function Library({
    * rather than silence.
    */
   useEffect(() => {
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
     void safeListen<{ hostId: string }>("tray://connect", ({ hostId }) => {
+      if (cancelled) return;
       const host = hostsRef.current.find((h) => h.id === hostId);
       if (!host) {
         push("info", t("library.hostGone"));
@@ -1470,9 +1493,13 @@ export function Library({
       }
       connectHost(host);
     }).then((fn) => {
-      unlisten = fn;
+      if (cancelled) fn();
+      else unlisten = fn;
     });
-    return () => unlisten?.();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
   }, [connectHost, push, t]);
 
   // ------------------------------------------------------------ context menu
@@ -1651,6 +1678,31 @@ export function Library({
   const emptyState = nothingSaved && unsavedDiscovered.length === 0 && !loadFailed;
   const gridClass = classNames("host-grid", settings.compact && "is-compact");
 
+  if (ipcMismatch) {
+    return (
+      <div className="flex h-full items-center justify-center bg-canvas p-6" role="alertdialog" aria-modal="true">
+        <div className="max-w-lg rounded-lg border border-subtle bg-raised p-6 text-center">
+          <h1 className="text-lg font-semibold text-primary">{t("ipc.mismatchTitle")}</h1>
+          <p className="mt-3 text-sm text-secondary">
+            {t("ipc.mismatch", {
+              webview: ipcMismatch.webview,
+              shell: ipcMismatch.shell,
+            })}
+          </p>
+          <button
+            type="button"
+            className="btn-primary mt-5 px-5 py-2"
+            onClick={() => {
+              void relaunch().catch(() => window.location.reload());
+            }}
+          >
+            {t("ipc.restart")}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="flex h-full flex-col bg-canvas">
       {/* Top bar */}
@@ -1671,17 +1723,16 @@ export function Library({
         native menu for a new host, the palette and the Nearby empty state for
         a scan), they are simply not the first thing offered.
       */}
-      {/* 48 pixels, the same bar as the session and settings headers. The
-          library's bar can still wrap (it does below ~900px), so the height is
-          a minimum rather than a fixed box. */}
-      <header className="flex min-h-12 flex-wrap items-center gap-3 border-b border-subtle bg-surface/80 px-4 py-1.5">
-        {/* The wordmark and the About entry point used to lead this bar; both
-            now live in Preferences → General, which is where the About dialog
-            is opened from. */}
-        {/* The machine's number, beside its name: the one place a person is
-            already looking when somebody asks them for it. It used to be a
-            full-width card on a row of its own under this bar. */}
-        <DeviceIdentityChip />
+      {/* One calm toolbar: the machine's number and the single help/requests
+          entry point lead, search takes the free space, and the display
+          controls sit together at the far end. The two deleted toggles (live
+          previews and tabs) still live in Preferences for anyone who needs
+          them; they no longer compete for attention here. */}
+      <header className="flex min-h-14 flex-wrap items-center gap-2 border-b border-subtle bg-surface/80 px-4 py-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <DeviceIdentityChip />
+          <HelpCenter />
+        </div>
         <QuickConnect
           hosts={hosts}
           discovered={discovered}
@@ -1694,79 +1745,49 @@ export function Library({
           embedded
           showSupport={false}
         />
-        <label className="flex shrink-0 items-center gap-1.5 text-xs text-secondary">
-          {t("library.sort")}
-          <Select
-            wrapperClassName="!inline-block"
-            className="!w-auto !py-1 text-xs"
-            aria-label={t("library.sortAria")}
-            value={settings.sortKey}
-            onChange={(e) => update({ sortKey: e.target.value as SortKey })}
-          >
-            <option value="name">{t("host.name")}</option>
-            <option value="last-connected">{t("library.sortLastConnected")}</option>
-            <option value="frequency">{t("library.sortMostUsed")}</option>
-            <option value="group">{t("host.group")}</option>
-          </Select>
-        </label>
-        <div className="flex overflow-hidden rounded-sm border border-subtle" role="group" aria-label={t("library.viewMode")}>
-          <button
-            type="button"
-            aria-label={t("library.gridView")}
-            aria-pressed={settings.libraryView === "grid"}
-            className={classNames("p-1.5", settings.libraryView === "grid" ? "bg-accent text-accent-fg" : "text-secondary hover:bg-inset")}
-            onClick={() => update({ libraryView: "grid" })}
-          >
-            <IconGrid size={15} />
-          </button>
-          <button
-            type="button"
-            aria-label={t("library.listView")}
-            aria-pressed={settings.libraryView === "list"}
-            className={classNames("p-1.5", settings.libraryView === "list" ? "bg-accent text-accent-fg" : "text-secondary hover:bg-inset")}
-            onClick={() => update({ libraryView: "list" })}
-          >
-            <IconList size={15} />
-          </button>
-        </div>
-        {/* The same preference as Connections > "Show sessions as tabs", within
-            reach of the moment it matters: about to connect. It decides where
-            the NEXT session goes, so sessions already running stay put. */}
-        <div className="flex overflow-hidden rounded-sm border border-subtle" role="group" aria-label={t("library.sessionsWhere")}>
+        <div className="flex flex-1 flex-wrap items-center justify-end gap-2">
+          <div className="flex overflow-hidden rounded-sm border border-subtle" role="group" aria-label={t("library.viewMode")}>
+            <button
+              type="button"
+              aria-label={t("library.gridView")}
+              aria-pressed={settings.libraryView === "grid"}
+              className={classNames("p-2", settings.libraryView === "grid" ? "bg-accent text-accent-fg" : "text-secondary hover:bg-inset")}
+              onClick={() => update({ libraryView: "grid" })}
+            >
+              <IconGrid size={16} />
+            </button>
+            <button
+              type="button"
+              aria-label={t("library.listView")}
+              aria-pressed={settings.libraryView === "list"}
+              className={classNames("p-2", settings.libraryView === "list" ? "bg-accent text-accent-fg" : "text-secondary hover:bg-inset")}
+              onClick={() => update({ libraryView: "list" })}
+            >
+              <IconList size={16} />
+            </button>
+          </div>
+          {/* The remaining window-mode choice: sessions open in their own
+              window. Tabs are still available in Preferences, not here. */}
           <button
             type="button"
             aria-label={t("library.sessionsInWindows")}
             title={t("library.sessionOwnWindow")}
             aria-pressed={!tabbed}
-            className={classNames("p-1.5", !tabbed ? "bg-accent text-accent-fg" : "text-secondary hover:bg-inset")}
+            className={classNames("rounded-sm border border-subtle p-2", !tabbed ? "bg-accent text-accent-fg" : "text-secondary hover:bg-inset")}
             onClick={() => update({ windowMode: "windows" })}
           >
-            <IconWindows size={15} />
+            <IconWindows size={16} />
           </button>
           <button
             type="button"
-            aria-label={t("library.sessionsAsTabs")}
-            title={t("library.sessionsAsTabs")}
-            aria-pressed={tabbed}
-            className={classNames("p-1.5", tabbed ? "bg-accent text-accent-fg" : "text-secondary hover:bg-inset")}
-            onClick={() => update({ windowMode: "tabs" })}
+            aria-label={t("library.importRdp")}
+            title={t("library.importRdp")}
+            className="rounded-sm border border-subtle p-2 text-secondary hover:bg-inset"
+            onClick={importRdp}
           >
-            <IconTabs size={15} />
+            <IconFile size={16} />
           </button>
         </div>
-        <button
-          type="button"
-          aria-pressed={livePreviews}
-          aria-label={t("library.livePreviews")}
-          title={t("library.livePreviewsHint")}
-          className={classNames(
-            "overflow-hidden rounded-sm border border-subtle p-1.5",
-            livePreviews ? "bg-accent text-accent-fg" : "text-secondary hover:bg-inset",
-          )}
-          onClick={() => setLivePreviews(!livePreviews)}
-        >
-          <IconActivity size={15} />
-        </button>
       </header>
 
       {/* `relative` anchors the floating selection bar: it must NOT be part of
@@ -1777,23 +1798,10 @@ export function Library({
         <Sidebar
           hosts={hosts}
           groups={groups}
-          tags={tags}
           nearbyCount={unsavedDiscovered.length}
           selection={selection}
           onSelect={setSelection}
-          activeTagIds={activeTagIds}
-          tagMode={tagMode}
-          onToggleTag={(id) =>
-            setActiveTagIds((prev) => {
-              const next = new Set(prev);
-              if (next.has(id)) next.delete(id);
-              else next.add(id);
-              return next;
-            })
-          }
-          onToggleTagMode={() => setTagMode((m) => (m === "and" ? "or" : "and"))}
           onNewGroup={() => setNamePrompt("group")}
-          onNewTag={() => setNamePrompt("tag")}
           onOpenPreferences={onOpenPreferences}
           onGroupContextMenu={(group, x, y) => setGroupMenu({ group, x, y })}
           dragging={drag !== null}
@@ -1803,15 +1811,6 @@ export function Library({
               targets={deletion.targets}
               onAsk={() => setDeleteAsk(deletion.targets)}
             />
-          }
-          footer={
-            emptyState ? undefined : (
-              <div className="flex flex-col gap-2">
-                <GetHelp />
-                <BoundaryConnect />
-                <InboxDialog />
-              </div>
-            )
           }
         />
 
@@ -1823,6 +1822,7 @@ export function Library({
           // drag a text highlight along with the rectangle.
           className="min-w-0 flex-1 select-none overflow-y-auto p-4"
           aria-label={t("library.hosts")}
+          aria-busy={loading || retryingLibrary}
         >
           {loading ? (
             <div className={gridClass} style={gridCap(8, settings.compact)}>
@@ -1841,7 +1841,11 @@ export function Library({
               icon={<IconAlert size={56} />}
               title={t("library.loadFailedTitle")}
               body={t("library.loadFailedBody")}
-              primary={{ label: t("library.loadFailedRetry"), onClick: () => void reload() }}
+              primary={{
+                label: t(retryingLibrary ? "library.loadRetrying" : "library.loadFailedRetry"),
+                onClick: () => void retryLibrary(),
+                disabled: retryingLibrary,
+              }}
             />
           ) : emptyState ? (
             <EmptyState
@@ -1850,14 +1854,6 @@ export function Library({
               body={t("library.emptyBody")}
               extra={
                 <div className="flex flex-col items-center gap-3">
-                  <div className="flex flex-wrap items-center justify-center gap-3">
-                    <GetHelp variant="hero" />
-                    <BoundaryConnect variant="hero" acceptDeepLinks={false} />
-                    {/* The inbox is the third way in and has no hero size of
-                        its own. It stays here rather than in the sidebar so
-                        the empty window still offers one set of actions. */}
-                    <InboxDialog />
-                  </div>
                   <div className="flex flex-wrap items-center justify-center gap-2 text-xs text-secondary">
                     <button
                       type="button"
@@ -1880,6 +1876,20 @@ export function Library({
             />
           ) : (
             <>
+              {loadFailed && hosts.length > 0 ? (
+                <div className="mb-4 flex flex-wrap items-center gap-3 rounded-md border border-subtle bg-raised p-3 text-sm text-secondary">
+                  <IconAlert size={18} aria-hidden="true" />
+                  <p role="status" className="min-w-0 grow">{t("library.staleList")}</p>
+                  <button
+                    type="button"
+                    className="btn-secondary ms-auto"
+                    disabled={retryingLibrary}
+                    onClick={() => void retryLibrary()}
+                  >
+                    {t(retryingLibrary ? "library.loadRetrying" : "library.loadFailedRetry")}
+                  </button>
+                </div>
+              ) : null}
               {selection.kind !== "nearby" ? (
                 visibleHosts.length === 0 && search.trim() ? (
                   <EmptyState
@@ -1890,7 +1900,7 @@ export function Library({
                         setHostDialog(draftFromHost(null, { address: search.trim(), friendlyName: search.trim() })),
                     }}
                   />
-                ) : visibleHosts.length === 0 && selection.kind === "group" && activeTagIds.size === 0 ? (
+                ) : visibleHosts.length === 0 && selection.kind === "group" ? (
                   /*
                     A group with no members used to render as a blank pane:
                     the grid was simply empty, with nothing saying whether the
@@ -1905,6 +1915,11 @@ export function Library({
                       group: groups.find((g) => g.id === selection.id)?.name ?? "",
                     })}
                     body={t("library.groupEmptyBody")}
+                  />
+                ) : visibleHosts.length === 0 && (selection.kind === "favorites" || selection.kind === "recents") ? (
+                  <EmptyState
+                    title={t(selection.kind === "favorites" ? "library.noFavorites" : "library.noRecents")}
+                    primary={{ label: t("library.showAllDevices"), onClick: () => setSelection({ kind: "all" }) }}
                   />
                 ) : settings.libraryView === "grid" ? (
                   <VirtualHostGrid
@@ -2047,6 +2062,7 @@ export function Library({
           draft={hostDialog}
           groups={groups}
           tags={tags}
+          existingHosts={hosts}
           onSave={saveDraft}
           onClose={() => setHostDialog(null)}
         />
@@ -2091,6 +2107,18 @@ export function Library({
             const doomed = deleteAsk;
             setDeleteAsk(null);
             void deleteHosts(doomed);
+          }}
+        />
+      ) : null}
+      {vaultPrompt ? (
+        <UnlockVaultPrompt
+          pendingSave
+          onDone={() => {
+            void vaultPrompt.retry().finally(() => setVaultPrompt(null));
+          }}
+          onCancel={() => {
+            setVaultPrompt(null);
+            vaultPrompt.cancel();
           }}
         />
       ) : null}
@@ -2315,7 +2343,7 @@ function SelectionBar({
   const t = useT();
   return (
     <div
-      className="fade-in absolute bottom-4 right-4 z-30 flex max-w-[calc(100%-2rem)] flex-wrap items-center gap-2 rounded-md border border-strong bg-raised/95 px-3 py-2 text-sm shadow-(--shadow-pop) backdrop-blur-sm"
+      className="fade-in absolute bottom-4 end-4 z-30 flex max-w-[calc(100%-2rem)] flex-wrap items-center gap-2 rounded-md border border-strong bg-raised/95 px-3 py-2 text-sm shadow-(--shadow-pop) backdrop-blur-sm"
     >
       {/* Only the count is a live region. Wrapping the selects in one would
           have a screen reader re-read every control each time the count

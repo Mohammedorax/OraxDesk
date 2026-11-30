@@ -12,7 +12,6 @@ export type LocalCursor = "standard" | "dot" | "off";
 
 export type ThemeChoice = "system" | "light" | "dark";
 export type LibraryView = "grid" | "list";
-export type SortKey = "name" | "last-connected" | "frequency" | "group";
 /**
  * Where a session is shown.
  *
@@ -32,7 +31,6 @@ export type WindowMode = "windows" | "tabs";
 export interface Settings {
   theme: ThemeChoice;
   libraryView: LibraryView;
-  sortKey: SortKey;
   compact: boolean;
   onboarded: boolean;
   /**
@@ -78,7 +76,6 @@ export const MAX_QUICK_CONNECT_HISTORY = 8;
 export const DEFAULTS: Settings = {
   theme: "system",
   libraryView: "grid",
-  sortKey: "name",
   compact: false,
   onboarded: false,
   showRemoteCursor: true,
@@ -124,21 +121,27 @@ export function SettingsProvider({ children }: { children: ReactNode }): ReactNo
   const [settings, setSettings] = useState<Settings>(loadSettings);
 
   const update = useCallback((patch: Partial<Settings>) => {
-    // The write is a side effect, and a state updater is supposed to be
-    // pure: React may call it more than once, and StrictMode does exactly
-    // that. The merge happens in the updater, the write happens here.
     setSettings((prev) => ({ ...prev, ...patch }));
-  }, []);
-
-  // The one place the settings are written, so it happens once per change
-  // rather than once per render of the updater.
-  useEffect(() => {
+    // Write the patch against the CURRENT stored object, not this provider's
+    // snapshot. Every window mounts its own SettingsProvider, and a stale
+    // snapshot written back by one window silently reverted a setting another
+    // window had just changed (theme, cursor, quick-connect history).
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...loadSettings(), ...patch }));
     } catch {
       /* storage unavailable: the setting lasts until the window closes */
     }
-  }, [settings]);
+  }, []);
+
+  // Other windows (and devtools) can change the stored object at any time.
+  // Re-read on their changes rather than holding a copy that goes stale.
+  useEffect(() => {
+    const onStorage = (e: StorageEvent): void => {
+      if (e.key === STORAGE_KEY || e.key === null) setSettings(loadSettings());
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
 
   // Apply theme: Follow System removes the attribute so prefers-color-scheme rules.
   useEffect(() => {

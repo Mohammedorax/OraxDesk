@@ -36,6 +36,7 @@ try {
   }
   const res = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, {
     headers,
+    signal: AbortSignal.timeout(10_000),
   });
   if (!res.ok) throw new Error(`GitHub API ${res.status}`);
   const rel = await res.json();
@@ -48,8 +49,10 @@ try {
     source: `https://github.com/${REPO}/archive/refs/heads/main.zip`,
     platforms: {
       windows: {
-        // NSIS installer first: it upgrades in place and is the one the
-        // README walks people through.
+        // The portable exe is the build we publish now; it is the same file
+        // the README, INSTALL notes and the release page link to. Older
+        // releases may still carry the signed installers, so keep those too.
+        portable: pick(assets, /-portable\.exe$/),
         nsis: pick(assets, /-setup\.exe$/),
         msi: pick(assets, /\.msi$/),
       },

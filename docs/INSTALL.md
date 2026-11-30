@@ -5,15 +5,15 @@ Download the file for your platform from the
 
 The current release is **v0.31.9**, a Windows x64 portable build:
 [OraxDesk_0.31.9_x64-portable.exe](https://github.com/Mohammedorax/OraxDesk/releases/download/v0.31.9/OraxDesk_0.31.9_x64-portable.exe).
-It is unsigned and needs no installer. The last signed installer/MSI release is
-[v0.31.8](https://github.com/Mohammedorax/OraxDesk/releases/tag/v0.31.8).
+It is unsigned and needs no installer. Signed NSIS and MSI installers for the
+same version are on the [same release page](https://github.com/Mohammedorax/OraxDesk/releases/latest).
 
 | Platform | File |
 |---|---|
 | Windows 10 or 11, x64 (portable, unsigned) | `OraxDesk_<version>_x64-portable.exe` |
 | macOS 12 or newer, Apple Silicon or Intel | `OraxDesk_<version>_universal.dmg` |
-| Windows 10 or 11, x64 (signed installer) | `OraxDesk_<version>_x64-setup.exe` (v0.31.8 and earlier) |
-| Windows, for deployment tooling | `OraxDesk_<version>_x64_en-US.msi` (v0.31.8 and earlier) |
+| Windows 10 or 11, x64 (signed installer) | `OraxDesk_<version>_x64-setup.exe` |
+| Windows, for deployment tooling | `OraxDesk_<version>_x64_en-US.msi` |
 | Debian, Ubuntu | `OraxDesk_<version>_amd64.deb` |
 | Fedora, RHEL | `OraxDesk-<version>-1.x86_64.rpm` |
 | Any x64 Linux | `OraxDesk_<version>_amd64.AppImage` |
@@ -68,8 +68,8 @@ The v0.31.9 portable build is a single `.exe`: copy it anywhere and run it, no
 installer or administrator rights required. It embeds the `dvv` sidecar, so an
 optional separate `dvv-x86_64-pc-windows-msvc.exe` is published alongside it for
 agents that need to launch `dvv` directly. It is **unsigned**, so SmartScreen may
-warn on first run. There is no `latest.json` for v0.31.9, so the in-app updater
-does not offer this build; the signed installers remain on v0.31.8.
+warn on first run. The signed installers on the same release carry a signed
+`latest.json`, so installations made with them keep the in-app updater.
 
 From 0.27.10 the installer, the MSI and the app inside them are code signed by
 **Open Source Developer Godwin Josh**, with a certificate from Certum. Windows
@@ -128,7 +128,7 @@ is corrupt or has been tampered with; do not run it.
 
 If you would rather not trust a prebuilt binary, the README has the full build
 instructions. You need Rust 1.95 or newer (the workspace's `rust-version`),
-Node 22 or newer, and the Tauri 2 system dependencies for your platform.
+Node 24.15+ (24.x LTS), and the Tauri 2 system dependencies for your platform.
 
 ### When a build fails before it compiles anything
 

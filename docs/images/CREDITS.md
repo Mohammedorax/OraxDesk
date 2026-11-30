@@ -19,6 +19,14 @@ rather than the MIT or Apache licence this repository carries.
 | Kubuntu 23.10 with Dolphin, shown as `kde-01` | [Kubuntu 23.10 Dolphin file manager Breeze theme - English.png](https://commons.wikimedia.org/wiki/File:Kubuntu_23.10_Dolphin_file_manager_Breeze_theme_-_English.png) | The Kubuntu Community | GPL |
 | KDE Plasma with Konsole, shown as `gpu-01` | [CachyOS 2025.08.25 KDE Konsole 25.08.0 - English.png](https://commons.wikimedia.org/wiki/File:CachyOS_2025.08.25_KDE_Konsole_25.08.0_-_English.png) | Peter Jung and the CachyOS Developer Team | GPL |
 
+## Current site captures
+
+`library.png`, `settings-appearance.png` and `settings-ai.png` are the latest
+exports from the marketing site (`OraxDesk_WEB/public/screens/`, captured
+2026-11-04) against the same loopback demo servers. `session.png`, `split.png`
+and `agent.png` remain the earlier captures from 2026-10-17; they show sessions
+that the newer site export does not cover.
+
 ## The rest
 
 Every other thumbnail in the library grid, including the Windows ones, is a
