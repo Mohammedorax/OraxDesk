@@ -35,9 +35,13 @@ no account, no telemetry, and no paid tier holding a feature back.
 
 1. Download the build for your machine from the
    [latest release](https://github.com/Mohammedorax/OraxDesk/releases/latest).
-   macOS is signed and notarized, so it opens normally. The Windows installer
-   is signed too. Because the certificate is new, SmartScreen may still ask
-   once: choose **More info**, then **Run anyway**.
+   The current release, **v0.31.9**, is a Windows x64
+   [portable exe](https://github.com/Mohammedorax/OraxDesk/releases/download/v0.31.9/OraxDesk_0.31.9_x64-portable.exe):
+   copy it anywhere and run it, no installer or admin rights needed. It is
+   unsigned, so SmartScreen may ask once: choose **More info**, then
+   **Run anyway**. The last signed installer/MSI is
+   [v0.31.8](https://github.com/Mohammedorax/OraxDesk/releases/tag/v0.31.8);
+   macOS is signed and notarized and opens normally.
    If you already have **DeskVNCViewer** installed, uninstall it before
    installing OraxDesk. The MSI upgrades in place; the NSIS, macOS and Linux
    packages may otherwise keep both applications side by side.
