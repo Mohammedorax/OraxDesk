@@ -7,28 +7,30 @@ does not have to reverse-engineer it.
 
 | Asset | Location | Used by |
 | --- | --- | --- |
-| Tajarib (Light / Regular / Medium / Bold, OTF) | `ui/public/fonts/` | `@font-face` in `ui/src/styles/index.css`, `--font-sans` |
+| SA Hazm (Regular / Medium / SemiBold / Bold, TTF) | `ui/public/fonts/` | `@font-face` in `ui/src/styles/index.css`, `--font-sans` |
+| SA Hazm WOFF2 subsets (site) | `OraxDesk_WEB/public/fonts/` | `@font-face` in `OraxDesk_WEB/src/app/globals.css`; regenerated with `npm run fonts` |
 | App icon, small and large (PNG) | `ui/public/brand/icon-64.png`, `icon-256.png` | Top bar, About dialog, onboarding, favicon |
 | Packaging icons | `src-tauri/icons/` (`32x32.png`, `128x128.png`, `128x128@2x.png`, `icon.png`, `icon.ico`, `icon.icns`) | Tauri bundles, window icon, tray |
 
 The source pack lives in `OraxDesk_Brand_Concept_Pack/`. Its README says the
 logo files are preview crops rather than vector originals, so the app itself
 does **not** use the horizontal logo image: the wordmark is set as text in
-Tajarib (`ui/src/components/Wordmark.tsx`), with the brand blue and red from
+SA Hazm (`ui/src/components/Wordmark.tsx`), with the brand blue and red from
 the pack and the red X the logotype carries. A future vector original can
 replace that component without touching any other screen.
 
 ## Type
 
-Four real weights, no synthesis. A faux bold on Arabic breaks the joins
-between letters, which is the one thing a typeface for this script must not
-do. `--font-sans` starts with `"Tajarib"` and keeps the system stack behind
-it, so a glyph the font does not carry (the pack's OTFs cover basic Latin and
-Arabic, not arrows or extended punctuation) falls back per glyph instead of
-showing a box.
+Four real weights — Regular, Medium, SemiBold and Bold — no synthesis. A faux
+bold on Arabic breaks the joins between letters, which is the one thing a
+typeface for this script must not do. `--font-sans` starts with `"SAHazm"` and
+keeps the system stack behind it. SA Hazm carries Arabic letters and
+punctuation but **no Latin letters or Latin digits**: those fall back per
+glyph to the system stack instead of showing a box, which is why the fallback
+list is not decorative.
 
 The mono stack is deliberately unchanged: addresses, fingerprints and the
-device number need tabular figures, and Tajarib is a text face.
+device number need tabular figures, and SA Hazm is a text face.
 
 ## Colour
 

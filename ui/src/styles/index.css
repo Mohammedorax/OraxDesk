@@ -1,37 +1,39 @@
 @import "tailwindcss";
 
 /* ---------------------------------------------------------------------------
-   Brand typeface: Tajarib (OraxDesk brand pack).
-   Four real weights, so the interface never synthesises a bold: a faux bold
-   on Arabic breaks the joins between letters, which is the one thing a
-   typeface for this script must not do. Latin and Arabic both live in the
-   same file (the pack's OTFs cover both), so one family carries the whole UI.
+   Brand typeface: SA Hazm (OraxDesk brand pack).
+   Four real weights — Regular, Medium, SemiBold and Bold — so the interface
+   never synthesises a bold: a faux bold on Arabic breaks the joins between
+   letters, which is the one thing a typeface for this script must not do.
+   SA Hazm carries Arabic and punctuation, but no Latin letters or Latin
+   digits. Those fall back per glyph to the system stack behind "SAHazm" in
+   --font-sans, which is the intended behaviour, not a missing font file.
 --------------------------------------------------------------------------- */
 
 @font-face {
-  font-family: "Tajarib";
-  src: url("/fonts/Tajarib_Typeface_Light.otf") format("opentype");
-  font-weight: 300;
-  font-style: normal;
-  font-display: swap;
-}
-@font-face {
-  font-family: "Tajarib";
-  src: url("/fonts/Tajarib_Typeface_Regular.otf") format("opentype");
+  font-family: "SAHazm";
+  src: url("/fonts/SAHazm-Regular.ttf") format("truetype");
   font-weight: 400;
   font-style: normal;
   font-display: swap;
 }
 @font-face {
-  font-family: "Tajarib";
-  src: url("/fonts/Tajarib_Typeface_Medium.otf") format("opentype");
+  font-family: "SAHazm";
+  src: url("/fonts/SAHazm-Medium.ttf") format("truetype");
   font-weight: 500;
   font-style: normal;
   font-display: swap;
 }
 @font-face {
-  font-family: "Tajarib";
-  src: url("/fonts/Tajarib_Typeface_Bold.otf") format("opentype");
+  font-family: "SAHazm";
+  src: url("/fonts/SAHazm-SemiBold.ttf") format("truetype");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "SAHazm";
+  src: url("/fonts/SAHazm-Bold.ttf") format("truetype");
   font-weight: 700;
   font-style: normal;
   font-display: swap;
@@ -185,7 +187,7 @@
   --radius-pill: 999px;
 
   --font-sans:
-    "Tajarib", -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text",
+    "SAHazm", -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text",
     "Segoe UI", system-ui, "Inter", "Ubuntu", "Cantarell", sans-serif;
   --font-mono:
     "JetBrains Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo,
@@ -228,7 +230,7 @@ textarea,
    every size and follows the theme's own blue/red pair (the pack's #0052FF
    and #FF1F2D are too dark on a dark surface). */
 .brand-wordmark {
-  font-family: "Tajarib", var(--font-sans);
+  font-family: "SAHazm", var(--font-sans);
   font-weight: 700;
   letter-spacing: -0.01em;
   white-space: nowrap;
