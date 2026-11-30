@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useI18n } from "../lib/i18n";
 import { mustInvoke, writeClipboard } from "../lib/tauri";
 import { support, useSupport } from "../lib/support";
@@ -18,13 +18,33 @@ interface Identity {
 }
 
 /**
- * The last reachability check, shared by the two chips on this machine: the
- * Library header one and the one inside Help. The registry is rate limited, so
- * opening Help must not spend another request to repeat an answer the person
- * just got at the top of the window.
+ * The reachability check, shared by the two chips on this machine: the Library
+ * header one and the one inside Help. This is a subscribed store, not just a
+ * cached value: a chip that is already mounted must re-render when the other
+ * one finishes a check, or the two would disagree. `checking` is shared too,
+ * so a second chip cannot spend another rate-limited request while one is in
+ * flight.
  */
-let lastStatus: DeviceStatus = "unchecked";
-let lastAsked = false;
+interface SharedDeviceState {
+  status: DeviceStatus;
+  asked: boolean;
+  checking: boolean;
+}
+let shared: SharedDeviceState = { status: "unchecked", asked: false, checking: false };
+const subscribers = new Set<() => void>();
+function publish(patch: Partial<SharedDeviceState>): void {
+  shared = { ...shared, ...patch };
+  for (const listener of subscribers) listener();
+}
+function subscribe(listener: () => void): () => void {
+  subscribers.add(listener);
+  return () => {
+    subscribers.delete(listener);
+  };
+}
+function snapshot(): SharedDeviceState {
+  return shared;
+}
 
 /**
  * This computer's nine-digit number, in the top bar, where a person is when
@@ -53,24 +73,13 @@ export function DeviceIdentityChip(): ReactNode {
   const [enabling, setEnabling] = useState(false);
   const [error, setError] = useState("");
   const [identity, setIdentity] = useState<Identity | null>(null);
-  const [status, setStatusValue] = useState<DeviceStatus>(lastStatus);
-  const [checking, setChecking] = useState(false);
-  /** Whether a check has ever finished, so the live region stays quiet at rest. */
-  const [asked, setAskedValue] = useState(lastAsked);
-  // Both chips write the same answer back, so whichever one opened last shows
-  // the result of the check that actually happened.
-  function setStatus(next: DeviceStatus): void {
-    lastStatus = next;
-    setStatusValue(next);
-  }
-  function setAsked(next: boolean): void {
-    lastAsked = next;
-    setAskedValue(next);
-  }
+  const { status, asked, checking } = useSyncExternalStore(subscribe, snapshot, snapshot);
+  const setStatus = (next: DeviceStatus): void => publish({ status: next });
+  // `asked` says whether a check has ever finished, so the live region stays
+  // quiet at rest.
+  const setAsked = (next: boolean): void => publish({ asked: next });
   const [copied, setCopied] = useState(false);
   const timer = useRef<number | null>(null);
-  /** The check in flight, read by the click handler that may start another. */
-  const inFlight = useRef(false);
 
   useEffect(() => {
     let alive = true;
@@ -109,18 +118,14 @@ export function DeviceIdentityChip(): ReactNode {
   }, [identity]);
 
   const check = useCallback((): void => {
-    if (!identity || inFlight.current) return;
-    inFlight.current = true;
-    setChecking(true);
+    if (!identity || shared.checking) return;
+    publish({ checking: true });
     void checkDeviceStatus(identity.number)
       .then((next) => {
         setStatus(next);
         setAsked(true);
       })
-      .finally(() => {
-        inFlight.current = false;
-        setChecking(false);
-      });
+      .finally(() => publish({ checking: false }));
   }, [identity]);
 
   if (identity === null) return null;

@@ -69,7 +69,10 @@ installer or administrator rights required. It embeds the `dvv` sidecar, so an
 optional separate `dvv-x86_64-pc-windows-msvc.exe` is published alongside it for
 agents that need to launch `dvv` directly. It is **unsigned**, so SmartScreen may
 warn on first run. The signed installers on the same release carry a signed
-`latest.json`, so installations made with them keep the in-app updater.
+`latest.json`, so installations made with them keep the in-app updater. They
+were built from an earlier source state, though: they do **not** include the
+SA Hazm typeface, the removed sort chooser or the relocated help entry. Use the
+portable build if you want those changes now.
 
 From 0.27.10 the installer, the MSI and the app inside them are code signed by
 **Open Source Developer Godwin Josh**, with a certificate from Certum. Windows

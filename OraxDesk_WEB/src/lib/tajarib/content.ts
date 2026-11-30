@@ -282,12 +282,12 @@ const ar: Dict = {
     supportLabel: "أوراكس ديسك للدعم",
     supportCopy:
       "لتقديم العون لشخص خارج شبكتك: تطبيق صغير يعمل دون تثبيت، يحصل على رمز وتوافق على الاتصال — متاح لـmacOS وWindows وLinux في صفحة الإصدار نفسها.",
-    checksumLabel: "مجاميع التحقق SHA-256 مرفقة بكل ملف في صفحة الإصدار.",
+    checksumLabel: "مجاميع التحقق SHA-256 لكل ملف في SHA256SUMS.txt بصفحة الإصدار.",
     platforms: [
       {
         key: "windows",
         label: "Windows",
-        note: "‏10/11 ‏x64 · مثبّت NSIS أو MSI",
+        note: "‏10/11 ‏x64 · الملف المحمول هو الأحدث؛ المثبّت الموقّع مبني من حالة كود سابقة",
         assets:
           windowsAssets.length > 0
             ? windowsAssets
@@ -462,12 +462,12 @@ const en: Dict = {
     supportLabel: "OraxDesk Support",
     supportCopy:
       "To help someone outside your network: a small app that runs without installing — they get a code and approve your connection. Available for macOS, Windows and Linux on the same release page.",
-    checksumLabel: "SHA-256 checksums ship beside every file on the release page.",
+    checksumLabel: "SHA-256 checksums for every file are in SHA256SUMS.txt on the release page.",
     platforms: [
       {
         key: "windows",
         label: "Windows",
-        note: "10/11 x64 · NSIS installer or MSI",
+        note: "10/11 x64 · the portable exe is newest; signed installers are from an earlier source state",
         assets:
           windowsAssets.length > 0
             ? windowsAssets
