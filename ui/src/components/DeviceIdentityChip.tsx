@@ -26,11 +26,17 @@ interface Identity {
  * flight.
  */
 interface SharedDeviceState {
+  identity: Identity | null;
   status: DeviceStatus;
   asked: boolean;
   checking: boolean;
 }
-let shared: SharedDeviceState = { status: "unchecked", asked: false, checking: false };
+let shared: SharedDeviceState = {
+  identity: null,
+  status: "unchecked",
+  asked: false,
+  checking: false,
+};
 const subscribers = new Set<() => void>();
 function publish(patch: Partial<SharedDeviceState>): void {
   shared = { ...shared, ...patch };
@@ -72,8 +78,7 @@ export function DeviceIdentityChip(): ReactNode {
   const view = useSupport();
   const [enabling, setEnabling] = useState(false);
   const [error, setError] = useState("");
-  const [identity, setIdentity] = useState<Identity | null>(null);
-  const { status, asked, checking } = useSyncExternalStore(subscribe, snapshot, snapshot);
+  const { identity, status, asked, checking } = useSyncExternalStore(subscribe, snapshot, snapshot);
   const setStatus = (next: DeviceStatus): void => publish({ status: next });
   // `asked` says whether a check has ever finished, so the live region stays
   // quiet at rest.
@@ -83,21 +88,27 @@ export function DeviceIdentityChip(): ReactNode {
 
   useEffect(() => {
     let alive = true;
-    void mustInvoke<Identity>("machine_identity")
-      .then((value) => {
-        if (alive && value?.number) setIdentity(value);
-      })
-      .catch(() => undefined);
+    // Two chips are mounted on the Library screen (header and Help). Ask for
+    // the machine's number once and let both read the same answer.
+    if (shared.identity === null) {
+      void mustInvoke<Identity>("machine_identity")
+        .then((value) => {
+          if (alive && value?.number) publish({ identity: value });
+        })
+        .catch(() => undefined);
+    }
     // The registry can assign a different number than the one derived from
     // the key (a collision is disambiguated), so the chip follows whatever
     // the registration settled on. What the last check said was about the OLD
     // number, so it is discarded rather than shown against the new one.
     const onNumber = (event: Event): void => {
       const next = (event as CustomEvent<string>).detail;
-      if (!next) return;
-      setIdentity((previous) => (previous ? { ...previous, number: next } : previous));
-      setStatus("unchecked");
-      setAsked(false);
+      if (!next || !shared.identity) return;
+      publish({
+        identity: { ...shared.identity, number: next },
+        status: "unchecked",
+        asked: false,
+      });
     };
     window.addEventListener("oraxdesk:registry-number", onNumber);
     return () => {

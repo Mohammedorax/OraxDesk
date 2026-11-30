@@ -38,6 +38,29 @@ to stored data and to the IPC contract between the Rust core and the frontend.
 
 ### Changed
 
+* The library toolbar is quieter and the machine number is easier to read aloud:
+  the live-preview and tab-mode toggles are gone from the bar (both remain in
+  Preferences), the number is larger, and the help, connect, requests and
+  device-number entry points live in one "Help & requests" screen. Tags no
+  longer occupy a sidebar section; they stay in the host editor and the
+  selection menu.
+* Internal cleanups with no behaviour change: the RDP decode path reuses its
+  dispatch event vector, three large inline test modules moved to sibling files,
+  and the quality-preset name mapping has one definition shared by the shell,
+  the agent wire and the MCP adapter.
+
+* "Match my local keyboard layout" now turns on by default when this computer
+  uses a non-Latin layout (Arabic, Hebrew, Cyrillic, Greek, CJK). Scancodes
+  remain the default for Latin keyboards, where remote shortcuts and games
+  behave; with a non-Latin local layout they would type Latin letters into a
+  Latin remote. The choice is detected once at startup, never overrides an
+  explicit answer, and can still be changed in Preferences ▸ Input.
+* Live tile previews travel as raw JPEG bytes over a binary IPC channel instead
+  of base64 data URLs inside JSON events. The shell resolves the tile key from
+  its own session registry, so a session window cannot publish for another
+  machine's tile, and a closed Library costs no encode. The downscale, quality,
+  cadence, prompt guard and tile appearance are unchanged;
+  `IPC_CONTRACT_VERSION` moves from 2 to 3.
 * An agent connection that names no capabilities now receives `view` only. The
   ceiling is unchanged; `capture`, `files.*`, `exec`, `open` and `close` must be
   asked for by name, and the bundled `dvv` asks for exactly the set its own
@@ -52,6 +75,61 @@ to stored data and to the IPC contract between the Rust core and the frontend.
   wheel.
 
 ### Fixed
+
+* A restored main window now fits the monitor's WORK AREA and is recentered
+  when the saved position is fully off-screen (e.g. after unplugging a second
+  monitor), so the Library is never hidden behind the taskbar or lost entirely.
+
+* Credentials typed at a prompt now survive automatic reconnects in both SSH
+  and RDP; a long session with an intermittent link no longer re-opens the
+  same password dialog forever. Prompt attempts are also bounded.
+* An agent holding a modifier or button no longer strands it on the remote
+  when it stops calling or its link dies: leases now expire on a background
+  tick, and taking the wheel or detaching releases held input immediately.
+* RDP commands and the liveness tick are no longer starved by a busy server,
+  and the probe now answers only to graphics updates (heartbeats no longer
+  mask a wedged graphics loop). Its unreliable-probe penalty now expires.
+* TOFU verification no longer silently turns itself off when the trusted-key
+  database cannot be read; the connect fails with an actionable message.
+* Keyboard capture may only be grabbed by the window that owns the session,
+  and native menu accelerators no longer steal remote shortcuts on Windows.
+* Library corruption recovery now also handles torn WAL/SHM and other SQLite
+  failures; dvv calls are bounded so a silent application cannot hang an
+  agent; settings changes in one window no longer overwrite another's.
+* The live-preview switch is gone from both the Library bar and Preferences;
+  the feature and its binary transport remain, but no toggle competes for
+  attention.
+* Hidden central fixes: the dead-peer probe now re-arms after its cooldown
+  instead of staying off for days; native menu accelerators no longer steal
+  Ctrl+N/T/M from remote sessions on Windows; a failed trusted-key database
+  read now refuses the connect instead of silently disabling TOFU; and
+  settings written by one window no longer overwrite changes made by another.
+
+* Device numbers are now resolved safely end to end: a revoked machine can no
+  longer be connected to by number, a cached inbox device id is re-checked at
+  connect time (numbers are reused when devices go dormant), a nine-digit DNS
+  name is no longer silently redirected through the registry, and a deployment
+  that pins `ORAX_REGISTRY_URL` can no longer have a webview redirect the
+  signed calls elsewhere. One permissive normalizer now serves both the help
+  and inbox flows, and a shared link carrying a nine-digit number is routed as
+  a machine rather than a short code.
+* A session window can no longer drive another window's session: every control
+  command now checks that the session id belongs to the calling window before
+  sending input, pushing credentials, changing quality or disconnecting.
+* Local file browsing is confined to the same roots as every other local
+  operation; a webview can no longer enumerate arbitrary directories on the
+  machine to find a symlink to follow past a transfer root.
+* SSH connect can no longer be stranded by a stalled multiplexer probe: the
+  probe has a deadline, and Disconnect now cancels the probe/PTY-open pair.
+* Reconnect backoff no longer collapses to a zero-delay loop when a profile
+  carries an out-of-range jitter or multiplier.
+* Pairing persists the helper's trust before telling them; a failed save no
+  longer leaves the two sides disagreeing about who is paired.
+* Leaked Tauri listeners and unhandled rejections in the Library, session view
+  and support overlay are cleaned up; a late listener registration is now
+  disposed instead of surviving its effect.
+* Defensive `unreachable!` arms in VNC trust decisions are now typed errors, so
+  a future routing change cannot panic the shared process.
 
 * One long `exec` no longer freezes every other tool call. The shell serves
   requests concurrently through a single writer (replies cannot interleave) and
@@ -85,7 +163,7 @@ to stored data and to the IPC contract between the Rust core and the frontend.
 * The native menu bar and the tray are translated with the rest of the
   interface (Arabic and English) and are rebuilt when the language is switched,
   without a restart. Predefined system items stay localised by the OS.
-* The app uses the brand pack's typeface (Tajarib, four real weights), app
+* The app uses the brand pack's typeface (SA Hazm, four real weights), app
   icons (including a generated `.icns`) and a text wordmark.
 * Registry operator revocation: `POST /v1/admin/devices/{id}/revoke`, gated on
   a new `OPERATOR_TOKEN` secret. The endpoint does not exist without it.
