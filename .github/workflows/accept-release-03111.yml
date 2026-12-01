@@ -13,9 +13,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {runner: macos-latest, package: dmg}
-          - {runner: ubuntu-24.04, package: deb}
-          - {runner: ubuntu-24.04, package: appimage}
+          - {runner: macos-latest, package: dmg, expected_arch: arm64}
+          - {runner: macos-15-intel, package: dmg, expected_arch: x86_64}
+          - {runner: ubuntu-24.04, package: deb, expected_arch: ""}
+          - {runner: ubuntu-24.04, package: appimage, expected_arch: ""}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -34,10 +35,45 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p "$RUNNER_TEMP/acceptance-output"
-          bash scripts/accept-release-03111.sh "${{ matrix.package }}" 2>&1 | tee "$RUNNER_TEMP/acceptance-output/test.log"
+          EXPECTED_ARCH="${{ matrix.expected_arch }}" bash scripts/accept-release-03111.sh "${{ matrix.package }}" 2>&1 | tee "$RUNNER_TEMP/acceptance-output/test.log"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: acceptance-${{ matrix.package }}
+          path: ${{ runner.temp }}/acceptance-output/
+          if-no-files-found: warn
+
+  rpm:
+    name: Fedora RPM
+    runs-on: ubuntu-24.04
+    container: fedora:45
+    timeout-minutes: 30
+    steps:
+      - name: Install checkout prerequisites
+        run: dnf install -y git tar gzip
+      - uses: actions/checkout@v4
+      - name: Install build and display prerequisites
+        run: |
+          dnf install -y gcc gcc-c++ cmake pkgconf-pkg-config openssl-devel zlib-devel sqlite-devel python3 python3-pip xorg-x11-server-Xvfb xorg-x11-utils dbus-daemon xauth
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: published-acceptance-fedora
+      - name: Build the local VNC fixture
+        run: cargo build --locked -p vnc-core --example mock_vnc_server
+      - name: Install image verification tooling
+        run: |
+          python3 -m venv "$RUNNER_TEMP/image-check"
+          "$RUNNER_TEMP/image-check/bin/python" -m pip install --disable-pip-version-check Pillow
+      - name: Install the public RPM and accept a VNC frame
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/acceptance-output"
+          bash scripts/accept-release-03111.sh rpm 2>&1 | tee "$RUNNER_TEMP/acceptance-output/test.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: acceptance-rpm
           path: ${{ runner.temp }}/acceptance-output/
           if-no-files-found: warn

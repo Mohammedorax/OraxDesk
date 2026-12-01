@@ -7,12 +7,14 @@ base="https://github.com/Mohammedorax/OraxDesk/releases/download/$version"
 output="$RUNNER_TEMP/acceptance-output"
 download="$RUNNER_TEMP/public-release"
 image_python="$RUNNER_TEMP/image-check/bin/python"
+expected_arch="${EXPECTED_ARCH:-}"
 mkdir -p "$download"
 
 case "$mode" in
   dmg) name="OraxDesk_${version}_universal.dmg" ;;
   deb) name="OraxDesk_${version}_amd64.deb" ;;
   appimage) name="OraxDesk_${version}_amd64.AppImage" ;;
+  rpm) name="OraxDesk-0.31.11-1.x86_64.rpm" ;;
   *) exit 2 ;;
 esac
 asset="$download/$name"
@@ -68,6 +70,11 @@ if [[ "$mode" == dmg ]]; then
   codesign --verify --deep --strict --verbose=2 "$app"
   codesign -dv --verbose=2 "$app" 2>&1 | tee "$output/codesign.txt"
   lipo -archs "$app/Contents/MacOS/deskvncviewer" | tee "$output/bundle-architectures.txt"
+  if [[ -n "$expected_arch" ]]; then
+    test "$(uname -m)" = "$expected_arch"
+    lipo -verify_arch "$expected_arch" "$app/Contents/MacOS/deskvncviewer"
+    echo "PASS: running on $expected_arch macOS hardware"
+  fi
   installed_version=$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")
   gatekeeper_status=0
   spctl --assess --type execute --verbose=4 "$app" > "$output/gatekeeper.txt" 2>&1 || gatekeeper_status=$?
@@ -76,6 +83,39 @@ if [[ "$mode" == dmg ]]; then
   data="$HOME/Library/Application Support/com.deskvncviewer.desktop"
   dvv="$app/Contents/MacOS/dvv"
   start_app() { open -a "$app"; }
+  stop_app() { pkill -TERM -x deskvncviewer; }
+  app_running() { pgrep -x deskvncviewer >/dev/null; }
+elif [[ "$mode" == rpm ]]; then
+  cat /etc/os-release
+  test "$(uname -m)" = x86_64
+  rpm_package=$(rpm -qp --qf '%{NAME}' "$asset")
+  dnf install -y "$asset" xorg-x11-server-Xvfb xorg-x11-utils dbus-daemon xauth shadow-utils
+  installed_version=$(rpm -q --qf '%{VERSION}' "$rpm_package")
+  rpm -ql "$rpm_package" | tee "$output/package-files.txt"
+  app=/usr/bin/deskvncviewer
+  dvv=/usr/bin/dvv
+  ldd "$app" > "$output/runtime-libraries.txt"
+  if grep 'not found' "$output/runtime-libraries.txt"; then exit 1; fi
+  test ! -e "$RUNNER_TEMP/acceptance-home"
+  useradd --create-home --home-dir "$RUNNER_TEMP/acceptance-home" acceptance
+  export HOME="$RUNNER_TEMP/acceptance-home"
+  export ACCEPTANCE_HOME="$HOME"
+  chown acceptance "$output"
+  dvv="$RUNNER_TEMP/dvv-as-acceptance"
+  cat > "$dvv" <<'WRAPPER'
+#!/usr/bin/env bash
+exec runuser -u acceptance -- env HOME="$ACCEPTANCE_HOME" USER=acceptance /usr/bin/dvv "$@"
+WRAPPER
+  chmod +x "$dvv"
+  data="$HOME/.local/share/com.deskvncviewer.desktop"
+  export DISPLAY=:92 WEBKIT_DISABLE_DMABUF_RENDERER=1
+  Xvfb "$DISPLAY" -screen 0 1280x800x24 -nolisten tcp >"$output/xvfb.log" 2>&1 &
+  display_pid=$!
+  start_app() {
+    runuser -u acceptance -- env HOME="$HOME" USER=acceptance DISPLAY="$DISPLAY" \\
+      WEBKIT_DISABLE_DMABUF_RENDERER=1 dbus-run-session -- "$app" >>"$output/app.log" 2>&1 &
+    app_pid=$!
+  }
   stop_app() { pkill -TERM -x deskvncviewer; }
   app_running() { pgrep -x deskvncviewer >/dev/null; }
 else
