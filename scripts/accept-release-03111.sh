@@ -27,7 +27,11 @@ done
   awk -v wanted="$name" '$2 == wanted || $2 == "*"wanted {print; n++} END {if (n != 1) exit 1}' \
     SHA256SUMS.txt > selected.sha256
   cat selected.sha256
-  shasum -a 256 -c selected.sha256
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -c selected.sha256
+  else
+    shasum -a 256 -c selected.sha256
+  fi
 )
 uname -sm
 
