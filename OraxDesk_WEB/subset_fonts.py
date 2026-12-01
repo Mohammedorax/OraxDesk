@@ -1,10 +1,10 @@
 """Build the small WOFF2 faces the marketing site ships.
 
 SA Hazm carries Arabic letters plus punctuation, but no Latin letters and no
-Latin digits. There is therefore no arabic/latin split to make: one compact
-face per weight is enough, and Latin text falls back per glyph to the system
-stack behind "SAHazm" in --font-sans. The unicode-range kept in globals.css
-still lets the browser skip this file entirely on a Latin-only page.
+Latin digits: one compact face per Arabic weight is enough. Inter-Latin (SIL
+OFL 1.1) supplies the Latin letters that SA Hazm does not have, so the wordmark
+and English copy no longer depend on whatever system font the visitor has.
+globals.css keeps a precise unicode-range for each face.
 
 Run from OraxDesk_WEB with: python subset_fonts.py
 """
@@ -18,6 +18,9 @@ fonts = [
     "SAHazm-Medium.ttf",
     "SAHazm-SemiBold.ttf",
     "SAHazm-Bold.ttf",
+    # Latin companion (SIL OFL 1.1, see OFL-Inter.txt). Variable file: one
+    # WOFF2 covers every weight, unlike the four Arabic faces above.
+    "Inter-Latin.ttf",
 ]
 src_dir = "fonts-src"
 dst_dir = "public/fonts"

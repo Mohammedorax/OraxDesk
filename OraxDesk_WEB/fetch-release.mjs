@@ -42,25 +42,27 @@ try {
   const rel = await res.json();
 
   const assets = rel.assets ?? [];
+  const desktopAssets = assets.filter((asset) =>
+    asset.state === "uploaded" && /^OraxDesk(?:[._ -]|$)/i.test(asset.name)
+    && !/^OraxDesk[._ -]+Support(?:[._ -]|$)/i.test(asset.name)
+  );
   const data = {
     tag: rel.tag_name,
     version: rel.tag_name.replace(/^v/, ""),
     page: RELEASES_PAGE,
     source: `https://github.com/${REPO}/archive/refs/heads/main.zip`,
+    checksums: pick(assets, /^SHA256SUMS\.txt$/i),
     platforms: {
       windows: {
-        // The portable exe is the build we publish now; it is the same file
-        // the README, INSTALL notes and the release page link to. Older
-        // releases may still carry the signed installers, so keep those too.
-        portable: pick(assets, /-portable\.exe$/),
-        nsis: pick(assets, /-setup\.exe$/),
-        msi: pick(assets, /\.msi$/),
+        portable: pick(desktopAssets, /-portable\.exe$/i),
+        nsis: pick(desktopAssets, /-setup\.exe$/i),
+        msi: pick(desktopAssets, /\.msi$/i),
       },
-      macos: { dmg: pick(assets, /\.dmg$/) },
+      macos: { dmg: pick(desktopAssets, /\.dmg$/i) },
       linux: {
-        deb: pick(assets, /\.deb$/),
-        rpm: pick(assets, /\.rpm$/),
-        appImage: pick(assets, /\.AppImage$/),
+        deb: pick(desktopAssets, /\.deb$/i),
+        rpm: pick(desktopAssets, /\.rpm$/i),
+        appImage: pick(desktopAssets, /\.AppImage$/i),
       },
     },
   };

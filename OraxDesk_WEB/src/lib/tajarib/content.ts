@@ -32,6 +32,9 @@ export interface PlatformItem {
 export interface Dict {
   brand: string;
   langSwitch: string;
+  skipToContent: string;
+  previewLabel: string;
+  quickStart: { title: string; steps: { title: string; copy: string }[] };
   navLabel: string;
   nav: LinkItem[];
   localNav: {
@@ -82,13 +85,12 @@ export interface Dict {
     kicker: string;
     title: string;
     sub: string;
-    primaryNote: string;
     otherLabel: string;
     missingNote: string;
     pageLabel: string;
     sourceLabel: string;
-    supportLabel: string;
-    supportCopy: string;
+    installGuide: string;
+    verifyNote: string;
     checksumLabel: string;
     platforms: PlatformItem[];
   };
@@ -130,6 +132,10 @@ const WEBP = {
 /** GitHub deep links for the assets that exist; the releases page otherwise. */
 type AssetEntry = { name: string } | null;
 
+function releaseAssetUrl(name: string): string {
+  return `https://github.com/Mohammedorax/OraxDesk/releases/download/${encodeURIComponent(RELEASE_TAG)}/${encodeURIComponent(name)}`;
+}
+
 function assetLinks(
   plat: Record<string, AssetEntry>,
   names: { key: string; label: string }[]
@@ -140,12 +146,16 @@ function assetLinks(
     if (asset?.name) {
       links.push({
         label: n.label,
-        href: `https://github.com/Mohammedorax/OraxDesk/releases/download/${encodeURIComponent(RELEASE_TAG)}/${encodeURIComponent(asset.name)}`,
+        href: releaseAssetUrl(asset.name),
       });
     }
   }
   return links;
 }
+
+export const checksumHref = releases.checksums
+  ? releaseAssetUrl(releases.checksums.name)
+  : undefined;
 
 const windowsAssets = assetLinks(releases.platforms.windows, [
   { key: "nsis", label: "Windows · Setup (exe)" },
@@ -163,6 +173,16 @@ const linuxAssets = assetLinks(releases.platforms.linux, [
 
 const ar: Dict = {
   brand: "أوراكس ديسك",
+  skipToContent: "انتقل إلى المحتوى",
+  previewLabel: "صورة من واجهة التطوير",
+  quickStart: {
+    title: "ابدأ مع أوراكس ديسك",
+    steps: [
+      { title: "ثبّت التطبيق", copy: "اختر Setup لتثبيت ويندوز المعتاد، أو MSI للنشر المُدار، أو Portable للتشغيل دون تثبيت عند توفره." },
+      { title: "اتصل بجهاز", copy: "أدخل عنوان الجهاز أو رقمه في شريط الاتصال. استخدم RDP أو VNC أو SSH حسب إعداد الجهاز." },
+      { title: "استقبل المساعدة", copy: "افتَح المساعدة في التطبيق، شارك الرقم أو الدعوة، ثم وافق على الطلب عندما يظهر." },
+    ],
+  },
   langSwitch: "التبديل إلى الإنجليزية",
   navLabel: "أقسام الموقع",
   nav: [
@@ -274,42 +294,31 @@ const ar: Dict = {
     kicker: "التنزيل",
     title: "احصل على أوراكس ديسك.",
     sub: `الإصدار ${RELEASE_VERSION} (${RELEASE_TAG}) — نُزل ملف المنصة التي تستعملها، أو من صفحة الإصدارات مباشرة.`,
-    primaryNote: "اكتشفنا منصّتك تلقائيًا",
-    otherLabel: "منصات أخرى",
-    missingNote: "لم يُرفع لهذا الإصدار بعد — من صفحة الإصدارات",
+    otherLabel: "أنظمة أخرى",
+    missingNote: "لا توجد حزمة عامة لهذا النظام في هذا الإصدار.",
     pageLabel: "صفحة الإصدارات",
     sourceLabel: "المصدر (ZIP)",
-    supportLabel: "أوراكس ديسك للدعم",
-    supportCopy:
-      "لتقديم العون لشخص خارج شبكتك: تطبيق صغير يعمل دون تثبيت، يحصل على رمز وتوافق على الاتصال — متاح لـmacOS وWindows وLinux في صفحة الإصدار نفسها.",
-    checksumLabel: "مجاميع التحقق SHA-256 لكل ملف في SHA256SUMS.txt بصفحة الإصدار.",
+    installGuide: "دليل التثبيت",
+    verifyNote: "توقيع التحديث يختلف عن توقيع ناشر ويندوز. طابق SHA‑256 مع ملف التحقق المنشور عند توفره.",
+    checksumLabel: "ملف التحقق SHA‑256",
     platforms: [
       {
         key: "windows",
         label: "Windows",
-        note: "‏10/11 ‏x64 · الملف المحمول هو الأحدث؛ المثبّت الموقّع مبني من حالة كود سابقة",
-        assets:
-          windowsAssets.length > 0
-            ? windowsAssets
-            : [{ label: "من صفحة الإصدارات", href: releases.page }],
+        note: "Windows 10 أو 11 · ‏x64",
+        assets: windowsAssets,
       },
       {
         key: "macos",
         label: "macOS",
-        note: "‏Apple Silicon وIntel معًا · موقّع وموثّق",
-        assets:
-          macosAssets.length > 0
-            ? macosAssets
-            : [{ label: "من صفحة الإصدارات", href: releases.page }],
+        note: "macOS",
+        assets: macosAssets,
       },
       {
         key: "linux",
         label: "Linux",
         note: "‏deb · rpm · AppImage",
-        assets:
-          linuxAssets.length > 0
-            ? linuxAssets
-            : [{ label: "من صفحة الإصدارات", href: releases.page }],
+        assets: linuxAssets,
       },
     ],
   },
@@ -343,6 +352,16 @@ const ar: Dict = {
 
 const en: Dict = {
   brand: "OraxDesk",
+  skipToContent: "Skip to content",
+  previewLabel: "Development interface preview",
+  quickStart: {
+    title: "Get started with OraxDesk",
+    steps: [
+      { title: "Install the app", copy: "Use Setup for a standard Windows installation, MSI for managed deployment, or Portable to run without installing when available." },
+      { title: "Connect to a device", copy: "Enter its address or device number in the connection bar. Choose RDP, VNC or SSH according to the device setup." },
+      { title: "Receive help", copy: "Open Help in the app, share the number or invitation, then approve the connection request when it appears." },
+    ],
+  },
   langSwitch: "Switch to Arabic",
   navLabel: "Site sections",
   nav: [
@@ -454,42 +473,31 @@ const en: Dict = {
     kicker: "Download",
     title: "Get OraxDesk.",
     sub: `Version ${RELEASE_VERSION} (${RELEASE_TAG}) — grab the file for your platform, or visit the releases page directly.`,
-    primaryNote: "We detected your platform automatically",
-    otherLabel: "Other platforms",
-    missingNote: "not yet uploaded for this release — via the releases page",
+    otherLabel: "Other operating systems",
+    missingNote: "There is no public package for this platform in this release.",
     pageLabel: "Releases page",
     sourceLabel: "Source (ZIP)",
-    supportLabel: "OraxDesk Support",
-    supportCopy:
-      "To help someone outside your network: a small app that runs without installing — they get a code and approve your connection. Available for macOS, Windows and Linux on the same release page.",
-    checksumLabel: "SHA-256 checksums for every file are in SHA256SUMS.txt on the release page.",
+    installGuide: "Installation guide",
+    verifyNote: "Updater signatures and Windows publisher signatures are separate. Compare SHA-256 with the published checksum file when available.",
+    checksumLabel: "SHA-256 checksums",
     platforms: [
       {
         key: "windows",
         label: "Windows",
-        note: "10/11 x64 · the portable exe is newest; signed installers are from an earlier source state",
-        assets:
-          windowsAssets.length > 0
-            ? windowsAssets
-            : [{ label: "From the releases page", href: releases.page }],
+        note: "Windows 10 or 11 · x64",
+        assets: windowsAssets,
       },
       {
         key: "macos",
         label: "macOS",
-        note: "Apple Silicon and Intel · signed and notarized",
-        assets:
-          macosAssets.length > 0
-            ? macosAssets
-            : [{ label: "From the releases page", href: releases.page }],
+        note: "macOS",
+        assets: macosAssets,
       },
       {
         key: "linux",
         label: "Linux",
         note: "deb · rpm · AppImage",
-        assets:
-          linuxAssets.length > 0
-            ? linuxAssets
-            : [{ label: "From the releases page", href: releases.page }],
+        assets: linuxAssets,
       },
     ],
   },

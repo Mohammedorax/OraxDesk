@@ -1,7 +1,6 @@
 "use client";
 
-import Link from "next/link";
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef } from "react";
 import { AudioWaveform, ChevronLeft, ChevronRight } from "lucide-react";
 import type { ReactNode } from "react";
 import { cn } from "@/lib/utils";
@@ -20,31 +19,37 @@ export function Reveal({
   delay?: number;
 }) {
   const ref = useRef<HTMLDivElement>(null);
-  const [shown, setShown] = useState(false);
 
   useEffect(() => {
     const el = ref.current;
-    if (!el) return;
+    if (
+      !el ||
+      typeof IntersectionObserver === "undefined" ||
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches ||
+      el.getBoundingClientRect().top < window.innerHeight
+    ) return;
     const io = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting) {
-            setShown(true);
-            io.disconnect();
-          }
+      ([entry]) => {
+        if (entry.isIntersecting) {
+          el.removeAttribute("data-reveal-pending");
+          io.disconnect();
         }
       },
-      { threshold: 0.12 }
+      { threshold: 0 }
     );
+    el.setAttribute("data-reveal-pending", "");
     io.observe(el);
-    return () => io.disconnect();
+    return () => {
+      el.removeAttribute("data-reveal-pending");
+      io.disconnect();
+    };
   }, []);
 
   return (
     <div
       ref={ref}
       style={delay ? { transitionDelay: `${delay}ms` } : undefined}
-      className={cn("reveal", shown && "reveal-shown", className)}
+      className={cn("reveal", className)}
     >
       {children}
     </div>
@@ -84,9 +89,9 @@ export function BluePill({
   );
   if (href) {
     return (
-      <Link href={href} className={classes} onClick={onClick}>
+      <a href={href} className={classes} onClick={onClick}>
         {children}
-      </Link>
+      </a>
     );
   }
   return (
@@ -111,7 +116,7 @@ export function OutlinePill({
     className
   );
   if (href) {
-    return <Link href={href} className={classes}>{children}</Link>;
+    return <a href={href} className={classes}>{children}</a>;
   }
   return <span className={classes}>{children}</span>;
 }
@@ -168,23 +173,24 @@ export function Section({
   );
 }
 
-/** Theme-aware screenshot source (dark render in dark mode).
- *  Reads the live <html> class (set by next-themes) through an external
- *  store subscription — hydration-safe and reactive to theme toggles. */
-function subscribeToClassChange(callback: () => void) {
-  const observer = new MutationObserver(callback);
-  observer.observe(document.documentElement, {
-    attributes: true,
-    attributeFilter: ["class"],
-  });
-  return () => observer.disconnect();
-}
-
-export function useThemeSrc(light: string, dark?: string): string {
-  const isDark = useSyncExternalStore(
-    subscribeToClassChange,
-    () => document.documentElement.classList.contains("dark"),
-    () => false
+/** Static WebP variants let the browser choose before fetching an image. */
+export function Screenshot({ light, dark, alt, sizes, className, eager = false }: {
+  light: string;
+  dark?: string;
+  alt: string;
+  sizes: string;
+  className: string;
+  eager?: boolean;
+}) {
+  const variants = (src: string) => [480, 768, 1024, 1280, 1600].map((width) =>
+    (width === 1600 ? src : src.replace(/\.webp$/, "-" + width + ".webp")) + " " + width + "w"
+  ).join(", ");
+  return (
+    <picture>
+      {dark && <source media="(prefers-color-scheme: dark)" sizes={sizes} srcSet={variants(dark)} />}
+      <source sizes={sizes} srcSet={variants(light)} />
+      <img src={light} alt={alt} width={1600} height={1000} className={className}
+        loading={eager ? "eager" : "lazy"} fetchPriority={eager ? "high" : undefined} />
+    </picture>
   );
-  return isDark && dark ? dark : light;
 }

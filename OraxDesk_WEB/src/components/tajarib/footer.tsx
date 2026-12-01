@@ -1,14 +1,14 @@
 "use client";
 
-import { Download, Mail, Moon } from "lucide-react";
-import { useLang } from "./lang";
+import { Download, Mail } from "lucide-react";
+import { LanguageLink, useLang } from "./lang";
 import { BrandMark } from "./shared";
 import { releases } from "@/lib/tajarib/releases";
 
 const CONTACT_EMAIL = "orax2004@gmail.com";
 
 export function SiteFooter() {
-  const { t, lang, setLang } = useLang();
+  const { t } = useLang();
 
   return (
     <footer
@@ -29,7 +29,6 @@ export function SiteFooter() {
             <a
               href={`mailto:${CONTACT_EMAIL}`}
               className="t-body-small mt-5 inline-flex h-10 items-center gap-2 rounded-full border border-hairline-silver bg-gallery-white px-4 text-ink transition-colors duration-200 hover:border-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-apple-blue"
-              aria-label={t.footer.emailLabel}
             >
               <Mail
                 className="size-4 shrink-0 text-apple-blue"
@@ -83,16 +82,7 @@ export function SiteFooter() {
             <div className="flex items-center gap-2">
               <p className="t-compact hidden text-slate sm:inline">{t.footer.license}</p>
               <p className="t-compact hidden text-slate md:inline">{t.footer.note}</p>
-              {/* Language switch — one moon icon button, like the header's */}
-              <button
-                type="button"
-                aria-label={t.langSwitch}
-                title={t.langSwitch}
-                onClick={() => setLang(lang === "ar" ? "en" : "ar")}
-                className="grid size-8 place-items-center rounded-full border border-hairline-silver bg-gallery-white text-ink/70 transition-colors duration-200 hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-apple-blue"
-              >
-                <Moon className="size-4" aria-hidden="true" />
-              </button>
+              <LanguageLink />
             </div>
           </div>
         </div>

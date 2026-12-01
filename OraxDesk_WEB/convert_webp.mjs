@@ -8,7 +8,7 @@ const srcDir = process.argv[2] ?? "../docs/images/screens";
 const outDir = "public/screens";
 mkdirSync(outDir, { recursive: true });
 
-const WIDTHS = [1600, 1280, 1024]; // 2880px original is larger than any display slot
+const RESPONSIVE_WIDTHS = [1280, 1024, 768, 480];
 const QUALITY = 80;
 
 const files = readdirSync(srcDir).filter(f => f.toLowerCase().endsWith(".png")).sort();
@@ -31,7 +31,7 @@ for (const f of files) {
   console.log(`  webp@1600 q80: ${(buf1600.length/1024).toFixed(0)} KB`);
 
   // responsive variants (used via next/image's automatic srcset, but keep on disk for <picture> fallback)
-  for (const w of [1280, 1024]) {
+  for (const w of RESPONSIVE_WIDTHS) {
     const b = await sharp(src).resize(w).webp({ quality: QUALITY, effort: 6 }).toBuffer();
     writeFileSync(join(outDir, `${base}-${w}.webp`), b);
     console.log(`  webp@${w} q80: ${(b.length/1024).toFixed(0)} KB`);

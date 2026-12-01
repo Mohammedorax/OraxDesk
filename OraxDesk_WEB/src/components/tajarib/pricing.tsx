@@ -1,193 +1,81 @@
 "use client";
 
-import { useSyncExternalStore } from "react";
-import { Download, FileCode2, Laptop, MonitorSmartphone } from "lucide-react";
-import { cn } from "@/lib/utils";
-import { useLang } from "./lang";
-import { Reveal, Section } from "./shared";
+import { ChevronDown, Download } from "lucide-react";
+import { checksumHref, type PlatformItem } from "@/lib/tajarib/content";
 import { releases } from "@/lib/tajarib/releases";
+import { useLang } from "./lang";
+import { Section } from "./shared";
 
-/* Platform detection without setState-in-effect: useSyncExternalStore hands
-   over the client snapshot after hydration, so the server render stays
-   neutral and hydration never mismatches. The UA never changes mid-session,
-   so the subscription never needs to fire. */
-const subscribeNever = () => () => {};
+const installGuide = "https://github.com/Mohammedorax/OraxDesk/blob/main/docs/INSTALL.md";
 
-function detectPlatform(ua: string): "windows" | "macos" | "linux" | null {
-  if (/Windows/i.test(ua)) return "windows";
-  if (/Mac|iPhone|iPad/i.test(ua)) return "macos";
-  if (/Linux|Android|X11/i.test(ua)) return "linux";
-  return null;
-}
-
-function usePlatform(): "windows" | "macos" | "linux" | null {
-  return useSyncExternalStore(
-    subscribeNever,
-    () => detectPlatform(navigator.userAgent),
-    () => null
-  );
-}
-
-const PLATFORM_ICON = {
-  windows: MonitorSmartphone,
-  macos: Laptop,
-  linux: FileCode2,
-} as const;
-
-function DownloadCard({
-  keyName,
-  label,
-  note,
-  assets,
-  detected,
-  missingNote,
-}: {
-  keyName: "windows" | "macos" | "linux";
-  label: string;
-  note: string;
-  assets: { label: string; href: string }[];
-  detected: boolean;
-  missingNote: string;
-}) {
-  const Icon = PLATFORM_ICON[keyName];
-  const primary = assets[0];
-  const rest = assets.slice(1);
-
+function DownloadCard({ platform, missingNote }: { platform: PlatformItem; missingNote: string }) {
   return (
-    <article
-      className={cn(
-        "flex h-full flex-col rounded-[28px] border bg-gallery-white p-7 transition-[box-shadow,transform] duration-300",
-        detected
-          ? "border-pricing-blue/60 shadow-[0_10px_30px_rgba(0,113,227,0.10)]"
-          : "border-hairline-silver"
-      )}
-    >
-      <div className="flex items-center gap-3">
-        <span
-          className={cn(
-            "grid size-10 shrink-0 place-items-center rounded-[12px]",
-            detected ? "bg-pricing-blue text-white" : "bg-control-gray text-ink"
-          )}
-        >
-          <Icon className="size-5" strokeWidth={2} aria-hidden="true" />
-        </span>
-        <div>
-          <h3 className="t-product-kicker text-ink">{label}</h3>
-          <p className="t-compact mt-1 text-slate">{note}</p>
+    <article className="rounded-2xl border border-hairline-silver bg-gallery-white p-5 sm:p-7">
+      <h3 className="t-product-kicker text-ink">{platform.label}</h3>
+      {platform.note !== platform.label && <p className="t-compact mt-1 text-slate">{platform.note}</p>}
+      {platform.assets.length > 0 ? (
+        <div className="mt-4 flex flex-wrap gap-2">
+          {platform.assets.map((asset, index) => (
+            <a
+              key={asset.href}
+              href={asset.href}
+              className={index === 0
+                ? "t-compact inline-flex min-h-11 items-center gap-2 rounded-full bg-pricing-blue px-4 text-white hover:bg-[var(--cta-blue-hover)]"
+                : "t-compact inline-flex min-h-11 items-center rounded-full border border-hairline-silver px-4 text-ink hover:border-ink"}
+            >
+              {index === 0 && <Download className="size-4" aria-hidden="true" />}
+              <bdi>{asset.label}</bdi>
+            </a>
+          ))}
         </div>
-      </div>
-
-      <div className="mt-6 flex flex-col gap-2.5">
-        {primary ? (
-          <a
-            href={primary.href}
-            className={cn(
-              "t-body-small inline-flex h-11 items-center justify-center gap-2 rounded-full px-5 font-medium text-white transition-colors duration-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-apple-blue",
-              detected
-                ? "bg-pricing-blue hover:bg-[var(--cta-blue-hover)]"
-                : "bg-ink/80 hover:bg-ink"
-            )}
-            aria-label={primary.label}
-          >
-            <Download className="size-4" aria-hidden="true" />
-            {/* A real asset name reads LTR; the "via the releases page"
-                fallback is natural copy and must not be forced LTR. */}
-            <span dir={primary.href === releases.page ? undefined : "ltr"}>
-              {primary.label.replace(/^(Windows|macOS|Linux) · /, "")}
-            </span>
-          </a>
-        ) : (
-          <span className="t-compact text-slate">{missingNote}</span>
-        )}
-
-        {rest.map((asset) => (
-          <a
-            key={asset.href}
-            href={asset.href}
-            className="t-compact inline-flex h-9 items-center justify-center gap-2 rounded-full border border-hairline-silver bg-transparent px-5 text-ink transition-colors duration-200 hover:border-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-apple-blue"
-          >
-            <span dir={asset.href === releases.page ? undefined : "ltr"}>
-              {asset.label.replace(/^(Windows|macOS|Linux) · /, "")}
-            </span>
-          </a>
-        ))}
-
-        <a
-          href={releases.page}
-          className="t-compact mt-1 text-apple-blue hover:underline"
-          target="_blank"
-          rel="noreferrer"
-        >
-          {releases.page.replace("https://github.com/", "")} ↗
-        </a>
-      </div>
+      ) : (
+        <p className="t-body-small mt-3 text-slate">{missingNote}</p>
+      )}
     </article>
   );
 }
 
-/** The download section — platform links baked from the latest release at
- *  build time (fetch-release.mjs); no GitHub API call in the visitor's browser. */
 export function DownloadSection() {
   const { t } = useLang();
-  const platform = usePlatform();
+  const [windows, ...other] = t.download.platforms;
 
   return (
     <Section id="download" tone="mist">
-      <div className="mx-auto w-full max-w-[1100px] px-6">
-        <Reveal>
-          <p className="t-product-kicker text-center text-ink">{t.download.kicker}</p>
-          <h2 className="t-feature-heading mt-3 text-center text-ink">
-            {t.download.title}
-          </h2>
-          <p className="t-feature-copy mx-auto mt-4 max-w-lg text-center text-pretty text-slate">
-            {t.download.sub}
-          </p>
-        </Reveal>
+      <div className="mx-auto w-full max-w-[800px] px-6">
+        <h2 className="t-feature-heading text-center text-ink">{t.download.title}</h2>
+        <p className="t-feature-copy mx-auto mt-3 max-w-xl text-center text-slate">{t.download.sub}</p>
 
-        <div className="mt-12 grid gap-5 md:grid-cols-3">
-          {t.download.platforms.map((plat, i) => (
-            <Reveal key={plat.key} delay={i * 90} className="h-full">
-              <DownloadCard
-                keyName={plat.key}
-                label={plat.label}
-                note={plat.note}
-                assets={plat.assets}
-                detected={platform === plat.key}
-                missingNote={t.download.missingNote}
-              />
-            </Reveal>
-          ))}
+        <div className="mt-8">
+          <DownloadCard platform={windows} missingNote={t.download.missingNote} />
         </div>
-
-        <Reveal delay={220} className="mt-10">
-          <div className="mx-auto flex max-w-2xl flex-col items-center gap-3 rounded-[22px] border border-hairline-silver bg-gallery-white px-6 py-5 text-center">
-            <p className="text-[15px] font-medium text-ink">
-              {t.download.supportLabel}
-            </p>
-            <p className="t-body-small text-pretty text-slate">
-              {t.download.supportCopy}
-            </p>
-            <div className="flex flex-wrap items-center justify-center gap-x-5 gap-y-2">
-              <a
-                href={releases.source}
-                className="t-compact inline-flex h-9 items-center gap-2 rounded-full border border-hairline-silver bg-transparent px-4 text-ink transition-colors hover:border-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-apple-blue"
-              >
-                <FileCode2 className="size-4 text-apple-blue" aria-hidden="true" />
-                <span>{t.download.sourceLabel}</span>
-              </a>
-              <a
-                href={releases.page}
-                target="_blank"
-                rel="noreferrer"
-                className="t-compact inline-flex h-9 items-center gap-2 rounded-full border border-hairline-silver bg-transparent px-4 text-ink transition-colors hover:border-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-apple-blue"
-              >
-                <Download className="size-4 text-apple-blue" aria-hidden="true" />
-                <span>{t.download.pageLabel}</span>
-              </a>
-            </div>
-            <p className="t-compact text-slate">{t.download.checksumLabel}</p>
+        <details className="group mt-3 rounded-2xl border border-hairline-silver bg-gallery-white">
+          <summary className="flex min-h-12 cursor-pointer list-none items-center justify-between gap-4 rounded-2xl px-5 text-sm font-medium text-ink hover:bg-ink/5 [&::-webkit-details-marker]:hidden">
+            {t.download.otherLabel}
+            <ChevronDown className="size-4 shrink-0 transition-transform group-open:rotate-180 motion-reduce:transition-none" aria-hidden="true" />
+          </summary>
+          <div className="grid gap-3 px-3 pb-3 sm:grid-cols-2">
+            {other.map((platform) => <DownloadCard key={platform.key} platform={platform} missingNote={t.download.missingNote} />)}
           </div>
-        </Reveal>
+        </details>
+
+        <div className="mt-5 flex flex-wrap gap-x-5 gap-y-2 text-sm">
+          <a href={releases.page} className="text-apple-blue underline">{t.download.pageLabel}</a>
+          <a href={installGuide} className="text-apple-blue underline">{t.download.installGuide}</a>
+          {checksumHref && <a href={checksumHref} className="text-apple-blue underline">{t.download.checksumLabel}</a>}
+        </div>
+        <p className="t-compact mt-2 text-slate">{t.download.verifyNote}</p>
+
+        <div className="mt-10 border-t border-hairline-silver pt-7">
+          <h3 className="text-lg font-semibold text-ink">{t.quickStart.title}</h3>
+          <ol className="mt-4 grid gap-5 sm:grid-cols-3">
+            {t.quickStart.steps.map((step) => (
+              <li key={step.title}>
+                <h4 className="text-sm font-semibold text-ink">{step.title}</h4>
+                <p className="t-body-small mt-1 text-slate">{step.copy}</p>
+              </li>
+            ))}
+          </ol>
+        </div>
       </div>
     </Section>
   );

@@ -64,31 +64,20 @@ On first use the app asks for two permissions:
 
 ## Windows
 
-The v0.31.9 portable build is a single `.exe`: copy it anywhere and run it, no
-installer or administrator rights required. It embeds the `dvv` sidecar, so an
-optional separate `dvv-x86_64-pc-windows-msvc.exe` is published alongside it for
-agents that need to launch `dvv` directly. It is **unsigned**, so SmartScreen may
-warn on first run. The signed installers on the same release carry a signed
-`latest.json`, so installations made with them keep the in-app updater. They
-were built from an earlier source state, though: they do **not** include the
-SA Hazm typeface, the removed sort chooser or the relocated help entry. Use the
-portable build if you want those changes now.
+Open the [latest release](https://github.com/Mohammedorax/OraxDesk/releases/latest).
+Choose the setup executable for a normal installation or the MSI for managed
+deployment. Use the portable executable on releases that include it when you
+prefer to run without installing.
 
-From 0.27.10 the installer, the MSI and the app inside them are code signed by
-**Open Source Developer Godwin Josh**, with a certificate from Certum. Windows
-shows that name as the publisher when it asks to install.
+For v0.31.9, the Windows setup and MSI have updater signature files alongside
+them. Windows Authenticode is a separate signature. The public v0.31.9 setup
+executable has no Authenticode signature.
 
-The certificate is new, and SmartScreen builds reputation from a certificate
-plus download volume. Until it has seen enough downloads it may still show
-"Windows protected your PC". The publisher line in that dialog should read
-Open Source Developer Godwin Josh. Click **More info**, then **Run anyway**.
+Compare the SHA-256 checksum with the release manifest when the asset is listed.
 
-To check a download yourself, right click it, open **Properties**, then
-**Digital Signatures**, or compare the checksum published with the release:
-`certutil -hashfile OraxDesk_<version>_x64-setup.exe SHA256`
-
-The MSI is provided for Group Policy and other deployment tooling, and is
-signed the same way. Releases before 0.27.10 are unsigned.
+```powershell
+Get-FileHash -Algorithm SHA256 .\OraxDesk_<version>_x64-setup.exe
+```
 
 ## Linux
 
