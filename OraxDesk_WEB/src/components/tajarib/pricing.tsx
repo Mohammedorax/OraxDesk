@@ -1,6 +1,6 @@
 "use client";
 
-import { ChevronDown, Download } from "lucide-react";
+import { ChevronDown, Download, Monitor } from "lucide-react";
 import { checksumHref, type PlatformItem } from "@/lib/tajarib/content";
 import { releases } from "@/lib/tajarib/releases";
 import { useLang } from "./lang";
@@ -9,10 +9,20 @@ import { Section } from "./shared";
 const installGuide = "https://github.com/Mohammedorax/OraxDesk/blob/main/docs/INSTALL.md";
 
 function DownloadCard({ platform, missingNote }: { platform: PlatformItem; missingNote: string }) {
+  const primary = platform.key === "windows";
   return (
-    <article className="rounded-2xl border border-hairline-silver bg-gallery-white p-5 sm:p-7">
-      <h3 className="t-product-kicker text-ink">{platform.label}</h3>
-      {platform.note !== platform.label && <p className="t-compact mt-1 text-slate">{platform.note}</p>}
+    <article className={`rounded-2xl border border-hairline-silver p-5 sm:p-7 ${primary ? "site-glass-download" : "bg-gallery-white"}`}>
+      <div className="flex items-center gap-3">
+        {primary && (
+          <span className="grid size-11 shrink-0 place-items-center rounded-xl border border-hairline-silver bg-gallery-white/60 text-apple-blue">
+            <Monitor className="size-5" aria-hidden="true" />
+          </span>
+        )}
+        <div>
+          <h3 className="t-product-kicker text-ink">{platform.label}</h3>
+          {platform.note !== platform.label && <p className="t-compact mt-1 text-slate">{platform.note}</p>}
+        </div>
+      </div>
       {platform.assets.length > 0 ? (
         <div className="mt-4 flex flex-wrap gap-2">
           {platform.assets.map((asset, index) => (
@@ -20,8 +30,8 @@ function DownloadCard({ platform, missingNote }: { platform: PlatformItem; missi
               key={asset.href}
               href={asset.href}
               className={index === 0
-                ? "t-compact inline-flex min-h-11 items-center gap-2 rounded-full bg-pricing-blue px-4 text-white hover:bg-[var(--cta-blue-hover)]"
-                : "t-compact inline-flex min-h-11 items-center rounded-full border border-hairline-silver px-4 text-ink hover:border-ink"}
+                ? "t-compact inline-flex min-h-11 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-apple-blue items-center gap-2 rounded-full bg-pricing-blue px-4 text-white hover:bg-[var(--cta-blue-hover)]"
+                : "t-compact inline-flex min-h-11 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-apple-blue items-center rounded-full border border-hairline-silver px-4 text-ink hover:border-ink"}
             >
               {index === 0 && <Download className="size-4" aria-hidden="true" />}
               <bdi>{asset.label}</bdi>

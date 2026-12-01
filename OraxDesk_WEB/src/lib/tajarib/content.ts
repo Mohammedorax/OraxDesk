@@ -38,25 +38,16 @@ export interface Dict {
   navLabel: string;
   nav: LinkItem[];
   localNav: {
-    newLabel: string;
     download: string;
   };
   hero: {
-    kicker: string;
-    newLabel: string;
     titleLines: [string, string];
     sub: string;
     cta: string;
     more: string;
-    avail: string;
     img: string;
     imgDark?: string;
     alt: string;
-    callout: {
-      price: string;
-      detail: string;
-      cta: string;
-    };
   };
   highlights: {
     title: string;
@@ -94,22 +85,21 @@ export interface Dict {
     checksumLabel: string;
     platforms: PlatformItem[];
   };
-  footer: {
-    tagline: string;
-    emailLabel: string;
-    downloadProject: string;
-    columns: { title: string; links: LinkItem[] }[];
-    legal: string;
-    license: string;
-    note: string;
+  pricing: {
+    title: string;
+    price: string;
+    summary: string;
+    comparison: string;
+    columns: [string, string, string, string];
+    rows: [string, string, string, string][];
   };
+  footer: { emailLabel: string; links: LinkItem[] };
 }
 
 /* ------------------------------------------------------------------ */
 /* Shared honest strings, built from the baked release data.           */
 /* ------------------------------------------------------------------ */
 
-const RELEASE_TAG = releases.tag;
 const RELEASE_VERSION = releases.version;
 
 /* Public assets are served under the Pages project path. next/image with
@@ -133,7 +123,7 @@ const WEBP = {
 type AssetEntry = { name: string } | null;
 
 function releaseAssetUrl(name: string): string {
-  return `https://github.com/Mohammedorax/OraxDesk/releases/download/${encodeURIComponent(RELEASE_TAG)}/${encodeURIComponent(name)}`;
+  return `https://github.com/Mohammedorax/OraxDesk/releases/download/${encodeURIComponent(releases.tag)}/${encodeURIComponent(name)}`;
 }
 
 function assetLinks(
@@ -189,29 +179,20 @@ const ar: Dict = {
     { label: "المزايا", href: "#highlights" },
     { label: "المساعد الذكي", href: "#ai" },
     { label: "تحت الغطاء", href: "#facts" },
-    { label: "التنزيل", href: "#download" },
+    { label: "الأسعار", href: "#pricing" },
     { label: "الدعم", href: "#support" },
   ],
   localNav: {
-    newLabel: "جديد",
     download: "تنزيل",
   },
   hero: {
-    kicker: "أوراكس ديسك",
-    newLabel: "جديد",
-    titleLines: ["كل أجهزتك.", "في نافذة واحدة."],
-    sub: "أوراكس ديسك يجمع أجهزتك التي تعتني بها في مكتبة واحدة — عبر VNC وRDP وSSH. مكتوب بلغة Rust على Tauri، يعمل على Windows وmacOS وLinux، وبلا حساب ولا تتبّع.",
+    titleLines: ["اتصـل بأجهزتك", "من مكانٍ واحد"],
+    sub: "رتّب أجهزتك في مكتبة واحدة وافتح جلسات VNC وRDP وSSH بسهولة، من دون حساب.",
     cta: "نزّله مجانًا",
     more: "اكتشف المزيد",
-    avail: `الإصدار ${RELEASE_VERSION} · مجاني ومفتوح المصدر`,
     img: WEBP.libLight,
     imgDark: WEBP.libDark,
     alt: "مكتبة الأجهزة في تطبيق أوراكس ديسك بالوضع الفاتح: قائمة بالأجهزة مع المجموعات والبروتوكولات ووقت آخر اتصال",
-    callout: {
-      price: "مجاني ومفتوح المصدر",
-      detail: "‏MIT OR Apache-2.0 — بلا خطط مدفوعة ولا ميزة محجوزة",
-      cta: "احصل عليه",
-    },
   },
   highlights: {
     title: "أبرز المزايا",
@@ -293,7 +274,7 @@ const ar: Dict = {
   download: {
     kicker: "التنزيل",
     title: "احصل على أوراكس ديسك.",
-    sub: `الإصدار ${RELEASE_VERSION} (${RELEASE_TAG}) — نُزل ملف المنصة التي تستعملها، أو من صفحة الإصدارات مباشرة.`,
+    sub: `اختر حزمة جهازك من الإصدار ${RELEASE_VERSION}.`,
     otherLabel: "أنظمة أخرى",
     missingNote: "لا توجد حزمة عامة لهذا النظام في هذا الإصدار.",
     pageLabel: "صفحة الإصدارات",
@@ -322,31 +303,24 @@ const ar: Dict = {
       },
     ],
   },
-  footer: {
-    tagline: "نافذة واحدة لكل جهاز تعتني به — عبر VNC وRDP وSSH.",
-    emailLabel: "راسلنا عبر البريد",
-    downloadProject: "المصدر (ZIP)",
-    columns: [
-      {
-        title: "المشروع",
-        links: [
-          { label: "المستودع على GitHub", href: "https://github.com/Mohammedorax/OraxDesk" },
-          { label: "صفحة الإصدارات", href: releases.page },
-          { label: "الإبلاغ عن مشكلة", href: "https://github.com/Mohammedorax/OraxDesk/issues" },
-        ],
-      },
-      {
-        title: "الوثائق",
-        links: [
-          { label: "دليل التثبيت", href: "https://github.com/Mohammedorax/OraxDesk/blob/main/docs/INSTALL.md" },
-          { label: "بنية المشروع", href: "https://github.com/Mohammedorax/OraxDesk/blob/main/docs/ARCHITECTURE.md" },
-          { label: "قيادة الجهاز بواسطة وكيل", href: "https://github.com/Mohammedorax/OraxDesk/blob/main/docs/AGENTS.md" },
-        ],
-      },
+  pricing: {
+    title: "الأسعار",
+    price: "مجاني",
+    summary: "استخدم التطبيق بلا اشتراك، واطّلع على مصدره بترخيص MIT أو Apache 2.0.",
+    comparison: "مقارنة مع نوعين شائعين من البدائل",
+    columns: ["الميزة", "أوراكس ديسك", "أداة لبروتوكول واحد", "خدمة مرتبطة بحساب"],
+    rows: [
+      ["الاتصال", "VNC وRDP وSSH", "بروتوكول واحد", "حسب الخدمة"],
+      ["الحساب", "غير مطلوب", "حسب الأداة", "مطلوب"],
+      ["السعر", "مجاني", "حسب الأداة", "حسب الخطة"],
     ],
-    legal: "© 2026 OraxDesk. جميع الحقوق محفوظة.",
-    license: "‏MIT OR Apache-2.0",
-    note: "صُنع بحب في اليمن.",
+  },
+  footer: {
+    emailLabel: "البريد",
+    links: [
+      { label: "المصدر على GitHub", href: "https://github.com/Mohammedorax/OraxDesk" },
+      { label: "الإبلاغ عن مشكلة", href: "https://github.com/Mohammedorax/OraxDesk/issues" },
+    ],
   },
 };
 
@@ -368,29 +342,20 @@ const en: Dict = {
     { label: "Highlights", href: "#highlights" },
     { label: "Agent Plane", href: "#ai" },
     { label: "Under the hood", href: "#facts" },
-    { label: "Download", href: "#download" },
+    { label: "Pricing", href: "#pricing" },
     { label: "Support", href: "#support" },
   ],
   localNav: {
-    newLabel: "New",
     download: "Download",
   },
   hero: {
-    kicker: "OraxDesk",
-    newLabel: "New",
-    titleLines: ["All your machines.", "One window."],
-    sub: "OraxDesk gathers the machines you look after into a single library — over VNC, RDP and SSH. Written in Rust on Tauri, running on Windows, macOS and Linux, with no account and no telemetry.",
+    titleLines: ["Connect to your devices", "from one place"],
+    sub: "Organize your devices in one library and open VNC, RDP and SSH sessions without an account.",
     cta: "Download free",
     more: "Discover more",
-    avail: `Version ${RELEASE_VERSION} · free and open source`,
     img: WEBP.libLight,
     imgDark: WEBP.libDark,
     alt: "The OraxDesk device library in light mode: a detailed list of machines with groups, protocols and last contact",
-    callout: {
-      price: "Free and open source",
-      detail: "MIT OR Apache-2.0 — no paid tier holding a feature back",
-      cta: "Get it",
-    },
   },
   highlights: {
     title: "Highlights",
@@ -472,7 +437,7 @@ const en: Dict = {
   download: {
     kicker: "Download",
     title: "Get OraxDesk.",
-    sub: `Version ${RELEASE_VERSION} (${RELEASE_TAG}) — grab the file for your platform, or visit the releases page directly.`,
+    sub: `Choose the package for your device from version ${RELEASE_VERSION}.`,
     otherLabel: "Other operating systems",
     missingNote: "There is no public package for this platform in this release.",
     pageLabel: "Releases page",
@@ -501,31 +466,24 @@ const en: Dict = {
       },
     ],
   },
-  footer: {
-    tagline: "One window for every machine you look after — over VNC, RDP and SSH.",
-    emailLabel: "Write to us by email",
-    downloadProject: "Source (ZIP)",
-    columns: [
-      {
-        title: "Project",
-        links: [
-          { label: "Repository on GitHub", href: "https://github.com/Mohammedorax/OraxDesk" },
-          { label: "Releases page", href: releases.page },
-          { label: "Report an issue", href: "https://github.com/Mohammedorax/OraxDesk/issues" },
-        ],
-      },
-      {
-        title: "Documentation",
-        links: [
-          { label: "Install guide", href: "https://github.com/Mohammedorax/OraxDesk/blob/main/docs/INSTALL.md" },
-          { label: "Architecture", href: "https://github.com/Mohammedorax/OraxDesk/blob/main/docs/ARCHITECTURE.md" },
-          { label: "Driving a machine by agent", href: "https://github.com/Mohammedorax/OraxDesk/blob/main/docs/AGENTS.md" },
-        ],
-      },
+  pricing: {
+    title: "Pricing",
+    price: "Free",
+    summary: "Use the app without a subscription. The source is available under MIT or Apache 2.0.",
+    comparison: "Compare two common types of alternatives",
+    columns: ["Feature", "OraxDesk", "Single-protocol tool", "Account-based service"],
+    rows: [
+      ["Connection", "VNC, RDP, SSH", "One protocol", "Depends on service"],
+      ["Account", "Not required", "Depends on tool", "Required"],
+      ["Price", "Free", "Depends on tool", "Depends on plan"],
     ],
-    legal: "© 2026 OraxDesk. All rights reserved.",
-    license: "MIT OR Apache-2.0",
-    note: "Crafted with love in Yemen.",
+  },
+  footer: {
+    emailLabel: "Email",
+    links: [
+      { label: "Source on GitHub", href: "https://github.com/Mohammedorax/OraxDesk" },
+      { label: "Report an issue", href: "https://github.com/Mohammedorax/OraxDesk/issues" },
+    ],
   },
 };
 

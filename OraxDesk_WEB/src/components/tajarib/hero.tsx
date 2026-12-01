@@ -9,19 +9,9 @@ export function Hero() {
   return (
     <section id="top" className="bg-gallery-white">
       <div className="mx-auto w-full max-w-[1200px] px-6 pt-12 text-center">
-        {/* Product label + launch marker */}
-        <p className="t-product-kicker anim-rise text-ink">
-          {t.hero.kicker}
-          <span className="t-compact ms-3 align-middle font-medium text-launch-orange">
-            {t.hero.newLabel}
-          </span>
-        </p>
-
-        {/* Display statement */}
-        <h1 className="t-hero-display anim-rise mt-4 max-w-[900px] text-balance text-ink [animation-delay:100ms]">
+        <h1 className="t-hero-display anim-rise mx-auto max-w-[900px] text-balance text-ink [animation-delay:100ms]">
           {t.hero.titleLines[0]}
-          <br />
-          {t.hero.titleLines[1]}
+          <span className="mt-1 block text-apple-blue">{t.hero.titleLines[1]}</span>
         </h1>
 
         <p className="t-feature-copy anim-rise mx-auto mt-5 max-w-[620px] text-pretty text-slate [animation-delay:200ms]">
@@ -32,10 +22,6 @@ export function Hero() {
           <BluePill href="#download">{t.hero.cta}</BluePill>
           <TextLink href="#highlights">{t.hero.more}</TextLink>
         </div>
-
-        <p className="t-body-small anim-rise mt-4 text-slate [animation-delay:400ms]">
-          {t.hero.avail}
-        </p>
       </div>
 
       {/* Hero product stage — no containing card */}

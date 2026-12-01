@@ -1,16 +1,17 @@
 "use client";
 
 import { Menu } from "lucide-react";
-import { useRef } from "react";
+import { useRef, useSyncExternalStore } from "react";
 import { LanguageLink, useLang } from "./lang";
 import { BrandMark, BluePill } from "./shared";
 
-/**
- * One floating glass capsule — detached from the viewport edges, softly
- * rounded, and the single persistent bar for the whole page.
- */
+function subscribeToHash(onChange: () => void) {
+  window.addEventListener("hashchange", onChange);
+  return () => window.removeEventListener("hashchange", onChange);
+}
 export function SiteHeader() {
   const { t } = useLang();
+  const hash = useSyncExternalStore(subscribeToHash, () => window.location.hash, () => "");
   const mobileMenu = useRef<HTMLDetailsElement>(null);
   const mobileTrigger = useRef<HTMLElement>(null);
 
@@ -18,7 +19,7 @@ export function SiteHeader() {
     <header className="sticky top-0 z-40 px-4 pt-4 pb-3 sm:px-6">
       <nav
         aria-label={t.navLabel}
-        className="glass-strong float-shadow mx-auto flex h-14 w-full max-w-[1024px] items-center justify-between gap-3 rounded-full border border-hairline-silver/60 pe-2 ps-4 sm:pe-3"
+        className="site-glass-nav glass-strong mx-auto flex h-14 w-full max-w-[1024px] items-center justify-between gap-3 rounded-full border border-hairline-silver/60 pe-2 ps-4 sm:pe-3"
       >
         <a
           href="#top"
@@ -31,12 +32,13 @@ export function SiteHeader() {
           </span>
         </a>
 
-        <ul className="hidden items-center gap-7 md:flex">
+        <ul className="hidden items-center gap-1 md:flex lg:gap-2">
           {t.nav.map((item) => (
             <li key={item.href}>
               <a
                 href={item.href}
-                className="t-global-nav text-ink/80 transition-colors hover:text-ink"
+                aria-current={hash === item.href ? "location" : undefined}
+                className="site-glass-link t-global-nav inline-flex min-h-10 items-center rounded-full px-3 text-ink/80 hover:text-ink focus-visible:outline-2 focus-visible:outline-apple-blue"
               >
                 {item.label}
               </a>
@@ -68,7 +70,8 @@ export function SiteHeader() {
                 <li key={item.href}>
                   <a
                     href={item.href}
-                    className="t-global-nav block rounded-lg px-3 py-2 text-ink/80 hover:bg-ink/5 focus-visible:outline-2 focus-visible:outline-apple-blue"
+                    aria-current={hash === item.href ? "location" : undefined}
+                    className="site-glass-link t-global-nav block rounded-lg px-3 py-2 text-ink/80 focus-visible:outline-2 focus-visible:outline-apple-blue"
                     onClick={() => {
                       if (mobileMenu.current) mobileMenu.current.open = false;
                     }}
