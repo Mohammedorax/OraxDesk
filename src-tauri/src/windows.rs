@@ -214,7 +214,10 @@ pub fn set_fullscreen_on_monitor(
 pub fn set_menu_visible(window: &WebviewWindow, visible: bool) {
     #[cfg(not(target_os = "macos"))]
     {
-        if window.is_menu_visible().is_ok_and(|current| current == visible) {
+        if window
+            .is_menu_visible()
+            .is_ok_and(|current| current == visible)
+        {
             return;
         }
         let r = if visible {
