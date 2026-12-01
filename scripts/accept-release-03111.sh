@@ -76,7 +76,8 @@ if [[ "$mode" == dmg ]]; then
   lipo -archs "$app/Contents/MacOS/deskvncviewer" | tee "$output/bundle-architectures.txt"
   if [[ -n "$expected_arch" ]]; then
     test "$(uname -m)" = "$expected_arch"
-    lipo -verify_arch "$expected_arch" "$app/Contents/MacOS/deskvncviewer"
+    lipo "$app/Contents/MacOS/deskvncviewer" -verify_arch "$expected_arch"
+    lipo "$app/Contents/MacOS/dvv" -verify_arch "$expected_arch"
     echo "PASS: running on $expected_arch macOS hardware"
   fi
   installed_version=$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")
