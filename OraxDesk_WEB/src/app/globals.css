@@ -237,6 +237,9 @@
     @apply bg-gallery-white font-sans text-ink antialiased;
     text-rendering: optimizeLegibility;
   }
+  [lang="ar"] body {
+    word-spacing: 0.1em;
+  }
 }
 
 /* ---------- Typography utilities (SA Hazm / Apple scale) ----------
