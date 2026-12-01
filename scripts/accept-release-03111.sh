@@ -89,7 +89,7 @@ elif [[ "$mode" == rpm ]]; then
   cat /etc/os-release
   test "$(uname -m)" = x86_64
   rpm_package=$(rpm -qp --qf '%{NAME}' "$asset")
-  dnf install -y "$asset" xorg-x11-server-Xvfb xorg-x11-utils dbus-daemon xauth shadow-utils
+  dnf install -y "$asset" xorg-x11-server-Xvfb xdpyinfo dbus-daemon xorg-x11-xauth shadow-utils
   installed_version=$(rpm -q --qf '%{VERSION}' "$rpm_package")
   rpm -ql "$rpm_package" | tee "$output/package-files.txt"
   app=/usr/bin/deskvncviewer
