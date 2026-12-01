@@ -90,7 +90,7 @@ APT
     -o Acquire::ForceIPv4=true -o Acquire::https::Timeout=20 -o Acquire::Retries=2)
   "${apt[@]}" -o APT::Update::Error-Mode=any update
   if [[ "$mode" == deb ]]; then
-    "${apt[@]}" install -y "$asset" xvfb xauth dbus-x11
+    "${apt[@]}" install -y "$asset" xvfb xauth x11-utils dbus-x11
     package=$(dpkg-deb --field "$asset" Package)
     installed_version=$(dpkg-query -W -f='${Version}' "$package")
     dpkg -L "$package" | tee "$output/package-files.txt"
@@ -99,7 +99,7 @@ APT
     ldd "$app" > "$output/runtime-libraries.txt"
     if grep 'not found' "$output/runtime-libraries.txt"; then exit 1; fi
   else
-    "${apt[@]}" install -y xvfb xauth dbus-x11 libfuse2t64 libwebkit2gtk-4.1-0
+    "${apt[@]}" install -y xvfb xauth x11-utils dbus-x11 libfuse2t64 libwebkit2gtk-4.1-0
     chmod +x "$asset"
     app="$asset"
     dvv="$HOME/.local/share/OraxDesk/bin/dvv"
