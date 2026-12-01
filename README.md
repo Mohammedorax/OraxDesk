@@ -15,23 +15,21 @@ No account, no telemetry, no paid tier.
 
 ![AI agents settings](docs/images/settings-ai.png)
 
-<sub>Screenshots come from the current site build against demo servers on
-loopback; the machines are invented and the desktops credited in
-[docs/images/CREDITS.md](docs/images/CREDITS.md).</sub>
+<sub>Current development interface with demo devices. Downloadable builds are listed on the release page.</sub>
 
 ## Get started in about a minute
 
-1. Download the current build:
-   **[OraxDesk_0.31.9_x64-portable.exe](https://github.com/Mohammedorax/OraxDesk/releases/download/v0.31.9/OraxDesk_0.31.9_x64-portable.exe)**.
-   Copy it anywhere and run it — no installer or admin rights needed. It is
-   unsigned, so SmartScreen may ask once: choose **More info**, then
-   **Run anyway**. Signed installers, the checksums and all other platforms
-   are on the same [release page](https://github.com/Mohammedorax/OraxDesk/releases/latest).
-   If **DeskVNCViewer** is installed, uninstall it first so the two apps do not
-   contend for the same data and single-instance lock.
+1. Open the [latest release](https://github.com/Mohammedorax/OraxDesk/releases/latest).
+   On Windows, choose the setup executable or MSI for desktop and Start menu shortcuts.
+   Check the release assets for a portable build or downloads for other platforms.
 2. Open it and press **New Host**, or paste an address straight into the bar at
    the top and press **Connect**, which saves nothing.
-3. Double click a tile. That is the whole flow.
+3. Double-click a saved tile to reconnect to that device.
+
+In the current source, OraxDesk checks GitHub for updates once every 24 hours
+while running. **Preferences → Appearance** contains language and theme.
+**Preferences → Other settings** includes Runbooks and the session menu bar.
+Press **Alt** by itself during a session to reveal the menu on Windows and Linux.
 
 ### Need to support someone outside your network?
 
@@ -68,8 +66,6 @@ are in [docs/INSTALL.md](docs/INSTALL.md).
 
 ## In a session
 
-![A live VNC session with the floating toolbar](docs/images/session.png)
-
 The toolbar floats over the desktop and stays out of the way until you reach for
 it. From left to right it carries the measured round trip time, scaling, display
 and pointer choices, quality, keyboard and clipboard behaviour, file transfer,
@@ -81,8 +77,9 @@ Things that matter once you actually use it all day:
 * The picture is decoded in Rust and painted through WebGL2, so whole frames
   never cross the process boundary. H.264 decodes with hardware acceleration
   where the webview offers it.
-* Your scroll wheel and trackpad behave on the remote exactly the way they
-  behave on your own machine, whichever direction your system is set to.
+* By default, remote scrolling follows the wheel and trackpad direction
+  delivered by your system. Turn off **Match my scroll direction** in
+  Preferences to reverse the direction for remote sessions.
 * Dead keys, CJK input methods and dictation reach the remote intact.
   Physical keys follow the remote machine's layout by default; switch on
   **Match my local keyboard layout** in Preferences to type the characters
@@ -95,7 +92,6 @@ Things that matter once you actually use it all day:
 
 ## Several machines at once
 
-![Two desktops side by side in one window, Ubuntu GNOME and Kubuntu KDE](docs/images/split.png)
 
 Sessions open as tabs, and any tab splits into panes that can each hold a
 different machine and a different protocol. A Windows desktop over RDP next to a
@@ -104,7 +100,6 @@ special mode.
 
 ## Let an agent drive it
 
-![An agent holding the wheel on two machines at once](docs/images/agent.png)
 
 This is the part that does not exist anywhere else. OraxDesk ships `dvv`, an MCP
 server that hands an AI agent the same connections you use by hand. The agent
