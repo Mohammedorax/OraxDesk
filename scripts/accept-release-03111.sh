@@ -113,7 +113,6 @@ WRAPPER
   display_pid=$!
   start_app() {
     runuser -u acceptance -- env HOME="$HOME" USER=acceptance DISPLAY="$DISPLAY" WEBKIT_DISABLE_DMABUF_RENDERER=1 dbus-run-session -- "$app" >>"$output/app.log" 2>&1 &
-      WEBKIT_DISABLE_DMABUF_RENDERER=1 dbus-run-session -- "$app" >>"$output/app.log" 2>&1 &
     app_pid=$!
   }
   stop_app() { pkill -TERM -x deskvncviewer; }
