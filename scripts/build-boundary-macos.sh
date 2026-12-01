@@ -109,9 +109,15 @@ PLIST
 # possible.
 if identity=$(resolve_signing_identity); then
     echo "==> Signing with: $identity"
-    scripts/sign-macos.sh "$bundle"
-    if ! is_apple_identity "$identity"; then
-        fail_or_warn "signed with '$identity', which other Macs will not accept"
+    if [ "$identity" = "-" ]; then
+        fail_or_warn "using an ad-hoc signature without a Developer ID"
+        codesign --force --sign - "$bundle"
+        codesign --verify --strict "$bundle"
+    else
+        bash scripts/sign-macos.sh "$bundle"
+        if ! is_apple_identity "$identity"; then
+            fail_or_warn "signed with '$identity', which other Macs will not accept"
+        fi
     fi
 else
     fail_or_warn "no signing identity found; falling back to an ad-hoc signature"
