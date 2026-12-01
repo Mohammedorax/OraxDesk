@@ -1,0 +1,43 @@
+name: Published OraxDesk 0.31.11 acceptance
+on:
+  push:
+    branches: [codex/acceptance-03111]
+permissions:
+  contents: read
+jobs:
+  package:
+    name: ${{ matrix.package }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: macos-latest, package: dmg}
+          - {runner: ubuntu-24.04, package: deb}
+          - {runner: ubuntu-24.04, package: appimage}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: published-acceptance
+      - name: Build only the local VNC fixture
+        run: cargo build --locked -p vnc-core --example mock_vnc_server
+      - name: Install image verification tooling
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/image-check"
+          "$RUNNER_TEMP/image-check/bin/python" -m pip install --disable-pip-version-check Pillow
+      - name: Install the public artifact and accept a VNC frame
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/acceptance-output"
+          bash scripts/accept-release-03111.sh "${{ matrix.package }}" 2>&1 | tee "$RUNNER_TEMP/acceptance-output/test.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: acceptance-${{ matrix.package }}
+          path: ${{ runner.temp }}/acceptance-output/
+          if-no-files-found: warn
