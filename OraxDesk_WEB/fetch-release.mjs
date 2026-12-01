@@ -3,9 +3,8 @@
  * page's download links are generated at build time — never by calling the
  * GitHub API from a visitor's browser (rate limits, latency, no token).
  *
- * Only the assets that actually exist are recorded. A platform with no asset
- * in the latest release gets `null` and the UI falls back to the releases
- * page instead of a 404 deep link.
+ * Only uploaded assets are recorded. Published previews have their own labels
+ * and the primary Windows download follows the latest stable release.
  *
  * CI supplies GITHUB_TOKEN automatically; locally it runs unauthenticated.
  * On any failure the previous releases.json is kept and the build proceeds —
@@ -26,10 +25,56 @@ function pick(assets, re) {
   return hit ? { name: hit.name } : null;
 }
 
+function desktopAssetsOf(release) {
+  return (release.assets ?? []).filter((asset) =>
+    asset.state === "uploaded" && /^OraxDesk(?:[._ -]|$)/i.test(asset.name)
+    && !/^OraxDesk[._ -]+Support(?:[._ -]|$)/i.test(asset.name)
+  );
+}
+
+function linuxPackages(assets) {
+  return {
+    deb: pick(assets, /\.deb$/i),
+    rpm: pick(assets, /\.rpm$/i),
+    appImage: pick(assets, /\.AppImage$/i),
+  };
+}
+
+async function lookupPreviews(headers, stableTag, includeLinux) {
+  const stable = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(stableTag)?.slice(1).map(Number);
+  const response = await fetch(`https://api.github.com/repos/${REPO}/releases?per_page=12`, {
+    headers,
+    signal: AbortSignal.timeout(6_000),
+  });
+  if (!response.ok) throw new Error(`GitHub API ${response.status}`);
+  const previews = { linuxPreview: null, windowsPreview: null };
+  for (const release of await response.json()) {
+    if (release.draft || !release.prerelease) continue;
+    const match = /^preview-(\d+)\.(\d+)\.(\d+)$/.exec(release.tag_name);
+    if (!match) continue;
+    const parts = match.slice(1);
+    const difference = stable && parts.map((part, index) => Number(part) - stable[index]).find(Boolean);
+    if (stable && !(difference > 0)) continue;
+
+    const descriptor = { tag: release.tag_name, version: parts.join(".") };
+    const assets = desktopAssetsOf(release);
+    if (!previews.windowsPreview && assets.some(({ name }) => /(?:-setup\.exe|\.msi)$/i.test(name))) {
+      previews.windowsPreview = descriptor;
+    }
+    if (includeLinux && !previews.linuxPreview) {
+      const packages = linuxPackages(assets);
+      if (Object.values(packages).some(Boolean)) previews.linuxPreview = { ...descriptor, packages };
+    }
+    if (previews.windowsPreview && (!includeLinux || previews.linuxPreview)) break;
+  }
+  return previews;
+}
+
 try {
   const headers = {
     "User-Agent": "oraxdesk-website",
     Accept: "application/vnd.github+json",
+    "Cache-Control": "no-cache",
   };
   if (process.env.GITHUB_TOKEN) {
     headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
@@ -42,15 +87,18 @@ try {
   const rel = await res.json();
 
   const assets = rel.assets ?? [];
-  const desktopAssets = assets.filter((asset) =>
-    asset.state === "uploaded" && /^OraxDesk(?:[._ -]|$)/i.test(asset.name)
-    && !/^OraxDesk[._ -]+Support(?:[._ -]|$)/i.test(asset.name)
-  );
+  const desktopAssets = desktopAssetsOf(rel);
+  const linux = linuxPackages(desktopAssets);
+  const previews = await lookupPreviews(headers, rel.tag_name, !Object.values(linux).some(Boolean)).catch((error) => {
+    console.warn(`Preview lookup failed (${error.message}).`);
+    return { linuxPreview: null, windowsPreview: null };
+  });
   const data = {
     tag: rel.tag_name,
     version: rel.tag_name.replace(/^v/, ""),
     page: RELEASES_PAGE,
     source: `https://github.com/${REPO}/archive/refs/heads/main.zip`,
+    ...previews,
     checksums: pick(assets, /^SHA256SUMS\.txt$/i),
     platforms: {
       windows: {
@@ -59,11 +107,7 @@ try {
         msi: pick(desktopAssets, /\.msi$/i),
       },
       macos: { dmg: pick(desktopAssets, /\.dmg$/i) },
-      linux: {
-        deb: pick(desktopAssets, /\.deb$/i),
-        rpm: pick(desktopAssets, /\.rpm$/i),
-        appImage: pick(desktopAssets, /\.AppImage$/i),
-      },
+      linux,
     },
   };
 

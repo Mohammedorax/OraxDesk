@@ -1,6 +1,6 @@
 "use client";
 
-import { Reveal, Section, TextLink } from "./shared";
+import { Reveal, Section } from "./shared";
 import { useLang } from "./lang";
 
 /** Technical facts — an honest grid, every claim traced to README.md. */
@@ -30,9 +30,6 @@ export function Comparison() {
           ))}
         </div>
 
-        <Reveal delay={200} className="mt-8">
-          <TextLink href="#download">{t.download.title}</TextLink>
-        </Reveal>
       </div>
     </Section>
   );

@@ -77,11 +77,13 @@ export function BluePill({
   children,
   className,
   onClick,
+  current = false,
 }: {
   href?: string;
   children: ReactNode;
   className?: string;
   onClick?: () => void;
+  current?: boolean;
 }) {
   const classes = cn(
     "t-compact inline-flex h-9 items-center justify-center rounded-full bg-pricing-blue px-5 font-normal text-white transition-colors duration-200 hover:bg-[var(--cta-blue-hover)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-apple-blue",
@@ -89,7 +91,7 @@ export function BluePill({
   );
   if (href) {
     return (
-      <a href={href} className={classes} onClick={onClick}>
+      <a href={href} className={classes} onClick={onClick} aria-current={current ? "location" : undefined}>
         {children}
       </a>
     );
@@ -162,8 +164,9 @@ export function Section({
   return (
     <section
       id={id}
+      tabIndex={id ? -1 : undefined}
       className={cn(
-        "scroll-mt-[100px] py-[90px]",
+        "scroll-mt-[100px] py-12 sm:py-[72px] lg:py-[90px]",
         tone === "mist" ? "bg-studio-mist" : "bg-gallery-white",
         className
       )}

@@ -6,6 +6,7 @@ import { Highlights } from "@/components/tajarib/highlights";
 import { Comparison } from "@/components/tajarib/comparison";
 import { AIFeature } from "@/components/tajarib/features";
 import { DownloadSection } from "@/components/tajarib/pricing";
+import { PricingSection } from "@/components/tajarib/plan";
 import { SiteFooter } from "@/components/tajarib/footer";
 
 export function Home({ lang }: { lang: Lang }) {
@@ -21,6 +22,7 @@ export function Home({ lang }: { lang: Lang }) {
         <AIFeature />
         <Comparison />
         <DownloadSection />
+        <PricingSection />
       </main>
       <SiteFooter />
     </LangProvider>

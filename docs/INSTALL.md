@@ -3,16 +3,17 @@
 Download the file for your platform from the
 [latest release](https://github.com/Mohammedorax/OraxDesk/releases/latest).
 
-The current release is **v0.31.9**, a Windows x64 portable build:
-[OraxDesk_0.31.9_x64-portable.exe](https://github.com/Mohammedorax/OraxDesk/releases/download/v0.31.9/OraxDesk_0.31.9_x64-portable.exe).
-It is unsigned and needs no installer. Signed NSIS and MSI installers for the
-same version are on the [same release page](https://github.com/Mohammedorax/OraxDesk/releases/latest).
+The file names below describe the available package formats. Check the assets
+on the release page to see the platforms and formats published for that release.
+The v0.31.9 release contains Windows x64 packages, including an unsigned
+portable executable. Updater signatures and Windows publisher signatures are
+separate.
 
 | Platform | File |
 |---|---|
 | Windows 10 or 11, x64 (portable, unsigned) | `OraxDesk_<version>_x64-portable.exe` |
 | macOS 12 or newer, Apple Silicon or Intel | `OraxDesk_<version>_universal.dmg` |
-| Windows 10 or 11, x64 (signed installer) | `OraxDesk_<version>_x64-setup.exe` |
+| Windows 10 or 11, x64 (installer) | `OraxDesk_<version>_x64-setup.exe` |
 | Windows, for deployment tooling | `OraxDesk_<version>_x64_en-US.msi` |
 | Debian, Ubuntu | `OraxDesk_<version>_amd64.deb` |
 | Fedora, RHEL | `OraxDesk-<version>-1.x86_64.rpm` |
