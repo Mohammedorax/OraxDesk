@@ -54,7 +54,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install build and display prerequisites
         run: |
-          dnf install -y gcc gcc-c++ cmake pkgconf-pkg-config openssl-devel zlib-devel sqlite-devel python3 python3-pip xorg-x11-server-Xvfb xdpyinfo dbus-daemon xauth
+          dnf install -y gcc gcc-c++ cmake pkgconf-pkg-config openssl-devel zlib-devel sqlite-devel python3 python3-pip xorg-x11-server-Xvfb xdpyinfo dbus-daemon xauth procps-ng
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
