@@ -181,6 +181,8 @@ struct Pending {
     tools: bool,
     /// What the person ticked for them. Off until they tick it.
     allow_tools: bool,
+    separate_grants: bool,
+    grants: boundary_session::Grants,
     answer: oneshot::Sender<Approval>,
 }
 /// How many lines of what a helper's tools did the sharing screen keeps.
@@ -199,6 +201,7 @@ struct App {
     control: bool,
     /// Whether this helper can send commands and file requests at all.
     tools_offered: bool,
+    separate_grants: bool,
     /// Whether the person allows them now.
     tools: bool,
     /// What they did, newest last.
@@ -283,6 +286,7 @@ impl App {
             connected: false,
             control: false,
             tools_offered: false,
+            separate_grants: false,
             tools: false,
             activity: Vec::new(),
             invitation: String::new(),
@@ -450,6 +454,7 @@ impl App {
                         name,
                         peer,
                         tools,
+                        separate_grants,
                         answer,
                     } => {
                         self.approved_name = name.clone();
@@ -458,11 +463,13 @@ impl App {
                             peer,
                             tools,
                             allow_tools: false,
+                            separate_grants,
+                            grants: boundary_session::Grants::default(),
                             answer,
                         });
                         show(ctx);
                     }
-                    Event::Connected { peer, control } => {
+                    Event::Connected { peer, control, .. } => {
                         self.codes.clear();
                         self.pending = None;
                         self.connected = true;
@@ -476,7 +483,14 @@ impl App {
                     }
                     // On the helper's side. This app sends no commands of its
                     // own, so there is nothing to show.
-                    Event::Tools(_) => {}
+                    Event::Tools(_) | Event::Clipboard(_) => {}
+                    Event::ClipboardTooLong(too_long) => {
+                        // The clipboard could not be shared; say so in the
+                        // status line rather than silently copying nothing.
+                        if too_long {
+                            self.status = "Clipboard too large to share".into();
+                        }
+                    }
                     Event::Activity(line) => {
                         self.activity.push(line);
                         let excess = self.activity.len().saturating_sub(ACTIVITY_LINES);
@@ -900,12 +914,19 @@ impl App {
                 }
             }
             if self.tools_offered {
-                let before = self.tools;
-                ui.checkbox(
-                    &mut self.tools,
-                    "Allow the helper's tools to run commands and copy files",
-                );
-                if before != self.tools
+                if self.separate_grants {
+                    if let Some(session) = &self.session {
+                        let mut grants = session.grants();
+                        if theme::boundary_permissions(ui, &mut grants) {
+                            session.set_grants(grants);
+                        }
+                    }
+                } else if ui
+                    .checkbox(
+                        &mut self.tools,
+                        "Allow the helper's tools to run commands and copy files",
+                    )
+                    .changed()
                     && let Some(session) = &self.session
                 {
                     session.set_tools(self.tools);
@@ -924,7 +945,7 @@ impl App {
                     .clicked()
                 {
                     // What they may do later starts as what they may do now.
-                    self.unattended.pair(session, &peer, &name, self.tools);
+                    self.unattended.pair(session, &peer, &name, self.control);
                 }
             }
             ui.add_space(14.0);
@@ -1229,7 +1250,10 @@ impl App {
                     ui.add_space(6.0);
                     theme::caption(ui, "Helper connection identity");
                     ui.monospace(&pending.peer);
-                    if pending.tools {
+                    if pending.tools && pending.separate_grants {
+                        ui.add_space(10.0);
+                        theme::boundary_permissions(ui, &mut pending.grants);
+                    } else if pending.tools {
                         ui.add_space(10.0);
                         ui.checkbox(
                             &mut pending.allow_tools,
@@ -1262,14 +1286,20 @@ impl App {
             if let Some(decision) = decision
                 && let Some(pending) = self.pending.take()
             {
-                let allow = pending.allow_tools && !matches!(decision, Approval::Deny);
+                let approved = !matches!(decision, Approval::Deny);
+                let grants = if !approved || !pending.tools {
+                    boundary_session::Grants::default()
+                } else if pending.separate_grants {
+                    pending.grants
+                } else {
+                    boundary_session::Grants::legacy(pending.allow_tools)
+                };
                 if let Some(session) = &self.session {
-                    // Set before the answer, so the grant the helper reads
-                    // already says it.
-                    session.set_tools(allow);
+                    session.set_grants(grants);
                 }
-                self.tools_offered = pending.tools;
-                self.tools = allow;
+                self.separate_grants = pending.separate_grants;
+                self.tools_offered = approved && pending.tools;
+                self.tools = grants.tools;
                 let _ = pending.answer.send(decision);
             }
         }

@@ -1332,6 +1332,15 @@ fn limb_detach(ctx: &Ctx, peer: &Peer, params: &Value) -> Result<Value, RpcError
     // another attachment holds would renegotiate that holder's wire.
     let restored = release_mirror(ctx, &session_id);
     if removed {
+        // The plane honours releases on the agent's next tool call, but a
+        // detached agent may never make one. Release here so a modifier or
+        // button it held cannot stay down on the remote machine.
+        if let Some(entry) = ctx.sessions.lock().get(&session_id) {
+            let _ = entry
+                .handle
+                .commands
+                .try_send(vnc_core::ClientCommand::ReleaseAllKeys);
+        }
         (ctx.emit)(json!({
             "type": "detached",
             "sessionId": session_id,
@@ -3078,6 +3087,7 @@ mod tests {
             },
             window_label: "session-s1".into(),
             profile_id: None,
+            dedup_key: None,
             address: "10.0.0.5".into(),
             port: 5900,
             started_at: Instant::now(),
@@ -4421,6 +4431,12 @@ mod tests {
         )
         .await;
         assert_eq!(again["qualityRestored"], Value::Null);
+        // The first detach releases held input; the second (already gone) is
+        // a no-op, so no further command is queued.
+        assert!(matches!(
+            fixture.commands.try_recv(),
+            Ok(ClientCommand::ReleaseAllKeys)
+        ));
         assert!(fixture.commands.try_recv().is_err());
     }
 

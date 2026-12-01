@@ -431,8 +431,14 @@ pub(crate) async fn handshake(
                 actual: actual.clone(),
             });
         }
-        // No CA path exists for a bare RSA key.
-        TrustDecision::VerifiedByCa => unreachable!("RA2 has no certificate authority"),
+        // No CA path exists for a bare RSA key. A future change that routes a
+        // decision from another scheme here must fail the handshake, not panic
+        // the shared process.
+        TrustDecision::VerifiedByCa => {
+            return Err(VncError::Protocol(
+                "a CA-verified trust decision reached the RA2 path, which has no CA".into(),
+            ));
+        }
     }
 
     // --- 2. our public key -------------------------------------------------
@@ -773,9 +779,13 @@ impl AsyncWrite for Ra2Stream {
         this.out = frame;
         this.out_pos = 0;
 
-        // Opportunistic flush; whatever is left goes out on the next call.
-        let _ = this.poll_drain(cx);
-        Poll::Ready(Ok(take))
+        // Opportunistic flush; whatever is left goes out on the next call. A
+        // failed drain is reported rather than swallowed: otherwise a caller
+        // that writes once and never flushes loses the error entirely.
+        match this.poll_drain(cx) {
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            _ => Poll::Ready(Ok(take)),
+        }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {

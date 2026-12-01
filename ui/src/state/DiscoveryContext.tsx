@@ -10,6 +10,7 @@ import {
 import type { DiscoveredHost, DiscoveryEventPayload, ScanProgress } from "../lib/types";
 import { inTauri, mustInvoke, safeListen } from "../lib/tauri";
 import { MOCK_DISCOVERED, useMockData } from "../lib/mock";
+import { tNow } from "../lib/i18n";
 
 interface DiscoveryContextValue {
   discovered: DiscoveredHost[];
@@ -99,7 +100,7 @@ export function DiscoveryProvider({ children }: { children: ReactNode }): ReactN
       // fails leaves no events to finish it and the button would read
       // "Scanning…" for the rest of the session. Say it failed and stop.
       setScan({ running: false, done: 0, total: 0 });
-      throw new Error("The network scan could not be started");
+      throw new Error(tNow()("error.scanStartFailed"));
     }
   }, [mock]);
 

@@ -4,16 +4,25 @@ version.workspace = true
 edition = "2024"
 license.workspace = true
 
+# boundary-session also has an example named `probe`; two targets with the
+# same name collide on `target/debug/examples/probe.exe`. Keep the file name
+# and give the built example a unique one.
+[[example]]
+name = "platform_probe"
+path = "examples/probe.rs"
+
 [dependencies]
 anyhow.workspace = true
 boundary-session.workspace = true
 image.workspace = true
 xcap = "0.9.8"
 enigo = "0.6.1"
+arboard = { version = "3", default-features = false }
 
 # Per monitor DPI awareness, so a pointer position and a captured pixel are
 # the same coordinate on a scaled Windows display.
 [target.'cfg(windows)'.dependencies]
+cpal.workspace = true
 windows-sys = { version = "0.59", features = [
     "Win32_UI_HiDpi",
     # The service and the copy it starts at the sign in screen.

@@ -13,7 +13,7 @@
  */
 import { BoundaryConnect } from "./BoundaryConnect";
 import { GetHelp } from "./GetHelp";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import type { DiscoveredHost, HostProfile, ProtocolKind } from "../lib/types";
 import { DEFAULT_PORT, PROTOCOLS, hostProtocol, protocolLabel, protocolName } from "../lib/types";
 import {
@@ -30,13 +30,8 @@ import { enterAction, modeToggle, type QuickMode } from "../lib/quickConnect";
 import { IconArrowRight, IconClock, IconMonitor, IconSearch, IconZap } from "./icons";
 
 /** Matches the Rust side's `normalize_address`, so both agree on "same machine". */
-function sameAddress(a: string, b: string): boolean {
-  const norm = (s: string): string =>
-    s
-      .trim()
-      .replace(/\.+$/, "")
-      .replace(/[A-Z]/g, (c) => c.toLowerCase()); // ASCII only, as Rust does
-  return norm(a) === norm(b);
+function normalizeAddress(address: string): string {
+  return address.trim().replace(/\.+$/, "").replace(/[A-Z]/g, (c) => c.toLowerCase());
 }
 
 /**
@@ -182,6 +177,7 @@ export function QuickConnect({
   const savedMatch = useMemo((): HostProfile | null => {
     if (!parsed.ok) return null;
     const { address, port, explicitPort, protocol } = parsed.target;
+    const normalized = normalizeAddress(address);
     // A bare hostname means "that machine", not "that machine on 5900", so it
     // should still find a host saved on 5901 rather than sit above it in the
     // list as a near-identical second row.
@@ -192,7 +188,7 @@ export function QuickConnect({
     return (
       hosts.find(
         (h) =>
-          sameAddress(h.address, address) &&
+          normalizeAddress(h.address) === normalized &&
           (!explicitPort || h.port === port) &&
           (protocol === null || hostProtocol(h) === protocol),
       ) ?? null
@@ -267,7 +263,12 @@ export function QuickConnect({
     setOpen(false);
   };
 
+  const savedEndpoints = useMemo(
+    () => new Set(hosts.map(({ address, port }) => `${normalizeAddress(address)}:${port}`)),
+    [hosts],
+  );
   const suggestions = useMemo((): Suggestion[] => {
+    if (!open) return [];
     const out: Suggestion[] = [];
 
     if (trimmed !== "" && parsed.ok) {
@@ -338,7 +339,7 @@ export function QuickConnect({
       }
 
       const nearby = discovered
-        .filter((d) => !hosts.some((h) => sameAddress(h.address, d.address) && h.port === d.port))
+        .filter((d) => !savedEndpoints.has(`${normalizeAddress(d.address)}:${d.port}`))
         .filter((d) => fuzzyMatch(trimmed, `${d.name} ${d.address}`) !== null)
         .slice(0, MAX_NEARBY_SUGGESTIONS);
       for (const d of nearby) {
@@ -393,7 +394,7 @@ export function QuickConnect({
     }
 
     return out;
-  }, [trimmed, parsed, resolved, resolvedPort, savedMatch, hosts, discovered, recents, onConnectHost, onConnectAddress, onRemember, t]);
+  }, [open, trimmed, parsed, resolved, resolvedPort, savedMatch, savedEndpoints, hosts, discovered, recents, onConnectHost, onConnectAddress, onRemember, t]);
 
   useEffect(() => {
     setSelected(-1);
@@ -442,12 +443,17 @@ export function QuickConnect({
   };
 
   const invalid = trimmed !== "" && !parsed.ok;
+  const feedbackId = useId();
+  const showError = !searchMode && invalid;
 
   return (
-    <div className={embedded ? "flex min-w-0 flex-1 items-center gap-2" : "flex items-center gap-2 border-b border-subtle bg-surface/40 px-4 py-2"}>
+    <div className={classNames(
+      embedded ? "flex min-w-0 flex-1 items-center gap-2" : "flex items-center gap-2 border-b border-subtle bg-surface/40 px-4 py-2",
+      showError && "flex-wrap",
+    )}>
       {showSupport ? <BoundaryConnect /> : null}
       {showSupport ? <GetHelp /> : null}
-      <div className="relative min-w-[17rem] flex-1 md:max-w-xl">
+      <div className={embedded ? "relative min-w-36 flex-1 md:max-w-xl" : "relative min-w-[17rem] flex-1 md:max-w-xl"}>
         {searchMode ? (
           <IconSearch
             size={15}
@@ -478,11 +484,11 @@ export function QuickConnect({
           style={searchMode ? undefined : { unicodeBidi: "isolate" }}
           role="combobox"
           aria-expanded={showList}
-          aria-controls="quick-connect-list"
+          aria-controls={showList ? "quick-connect-list" : undefined}
           aria-autocomplete="list"
           /*
             The option the arrow keys have reached.
-            
+
             The combobox pattern keeps the DOM focus in the text field and
             points at the active option with `aria-activedescendant`, so a
             screen reader says which row is highlighted. Without it the field
@@ -492,7 +498,8 @@ export function QuickConnect({
           aria-activedescendant={
             showList && selected >= 0 ? `quick-connect-option-${selected}` : undefined
           }
-          aria-invalid={!searchMode && invalid}
+          aria-invalid={showError || undefined}
+          aria-describedby={showError ? feedbackId : undefined}
           value={value}
           onChange={(e) => {
             const next = e.target.value;
@@ -555,7 +562,7 @@ export function QuickConnect({
                   aria-selected={i === selected}
                   /*
                     Out of the tab order.
-                    
+
                     The options live inside a listbox, and the combobox
                     pattern says the list is reached with the arrow keys
                     while the focus stays in the field. A focusable option
@@ -640,11 +647,11 @@ export function QuickConnect({
             savedMatch
               ? t("quick.chipSavedTitle", {
                   name: savedMatch.friendlyName,
-                  protocol: protocolName(hostProtocol(savedMatch)),
+                  protocol: protocolName(hostProtocol(savedMatch), t),
                 })
               : t("quick.chipTitle", {
-                  protocol: protocolName(resolved),
-                  next: protocolName(nextProtocol(resolved)),
+                  protocol: protocolName(resolved, t),
+                  next: protocolName(nextProtocol(resolved), t),
                 })
           }
           onPointerDown={(e) => e.preventDefault()}
@@ -676,13 +683,14 @@ export function QuickConnect({
       >{t("quick.connect")}</button>
       {invalid ? (
         <span
-          className={classNames("truncate text-xs", attempted ? "text-danger" : "text-tertiary")}
+          id={feedbackId}
+          className={classNames("min-w-0 basis-full break-words text-xs", attempted ? "text-danger" : "text-secondary")}
           role={attempted ? "alert" : undefined}
         >
           {parsed.ok ? null : addressErrorText(parsed, t)}
         </span>
       ) : (
-        <span className="truncate text-xs text-tertiary">
+        <span className={classNames("truncate text-xs text-tertiary", embedded && "hidden lg:block")}>
           {savedMatch
             ? t("quick.viaSaved", { name: savedMatch.friendlyName })
             : t("quick.remembered")}

@@ -143,6 +143,7 @@ pub async fn connect_boundary(
         Some(true),
         Some(false),
         None,
+        None,
     )
     .await;
     if result.is_err() {

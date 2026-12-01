@@ -100,30 +100,12 @@ interface HostsContextValue {
   deleteGroup: (id: string) => Promise<void>;
   saveTag: (tag: Partial<HostTag> & { name: string }) => Promise<HostTag>;
   deleteTag: (id: string) => Promise<void>;
-  setHostTags: (hostId: string, tagIds: string[]) => Promise<void>;
   /** Move a set of hosts into a group, or out of every group with `null`. */
   setHostsGroup: (hostIds: string[], groupId: string | null) => Promise<void>;
   /** Add one tag to a set of hosts, leaving their other tags alone. */
   addTagToHosts: (hostIds: string[], tagId: string) => Promise<void>;
   removeTagFromHosts: (hostIds: string[], tagId: string) => Promise<void>;
   savePassword: (hostId: string, password: string) => Promise<void>;
-  /**
-   * Save the SSH passphrase/password used by the Files panel and the SSH
-   * tunnel. `save_password` merges per field on the Rust side, so this never
-   * disturbs a stored VNC password (nor the reverse).
-   */
-  saveSshPassphrase: (hostId: string, passphrase: string) => Promise<void>;
-  /**
-   * The RDP identity: user name, domain and password together.
-   *
-   * One call rather than three because the three are one credential, and
-   * because `save_password` merges per field on the Rust side, so writing
-   * them never disturbs a VNC password or an SSH passphrase on the same host.
-   */
-  saveRdpCredentials: (
-    hostId: string,
-    creds: { user: string; domain: string; password: string },
-  ) => Promise<void>;
   deletePassword: (hostId: string) => Promise<void>;
   wakeHost: (hostId: string) => Promise<void>;
   /**
@@ -547,18 +529,6 @@ export function HostsProvider({ children }: { children: ReactNode }): ReactNode 
     [mock, refresh],
   );
 
-  const setHostTags = useCallback(
-    async (hostId: string, tagIds: string[]): Promise<void> => {
-      if (mock || !inTauri()) {
-        setHosts((prev) => prev.map((h) => (h.id === hostId ? { ...h, tags: tagIds } : h)));
-        return;
-      }
-      await mustInvoke("set_host_tags", { hostId, tagIds });
-      await refresh();
-    },
-    [mock, refresh],
-  );
-
   /**
    * Move a selection of hosts into a group in one call.
    *
@@ -627,37 +597,6 @@ export function HostsProvider({ children }: { children: ReactNode }): ReactNode 
       // connect asked for a password the user believed was saved.
       await mustInvoke("save_password", { hostId, creds: { vncPassword: password } });
       setHosts((prev) => prev.map((h) => (h.id === hostId ? { ...h, hasPassword: true } : h)));
-    },
-    [],
-  );
-
-  const saveSshPassphrase = useCallback(
-    async (hostId: string, passphrase: string): Promise<void> => {
-      // Deliberately does NOT flip `hasPassword`: that flag (and the key
-      // icon) means "a VNC password is saved", and the connect flow reads it
-      // to decide whether to expect a prompt.
-      await mustInvoke("save_password", { hostId, creds: { sshPassphrase: passphrase } });
-    },
-    [],
-  );
-
-  const saveRdpCredentials = useCallback(
-    async (
-      hostId: string,
-      creds: { user: string; domain: string; password: string },
-    ): Promise<void> => {
-      // Only non-empty fields are sent: `save_password` fills in rather than
-      // overwrites, so an empty box in the editor means "keep what is
-      // stored" exactly as the password box already does.
-      const payload: Record<string, string> = {};
-      if (creds.user.trim()) payload.rdpUser = creds.user.trim();
-      if (creds.domain.trim()) payload.rdpDomain = creds.domain.trim();
-      if (creds.password) payload.rdpPassword = creds.password;
-      if (Object.keys(payload).length === 0) return;
-      await mustInvoke("save_password", { hostId, creds: payload });
-      if (payload.rdpPassword) {
-        setHosts((prev) => prev.map((h) => (h.id === hostId ? { ...h, hasPassword: true } : h)));
-      }
     },
     [],
   );
@@ -747,14 +686,14 @@ export function HostsProvider({ children }: { children: ReactNode }): ReactNode 
   const value = useMemo(
     () => ({
       hosts, groups, tags, loading, loadFailed, refresh, reload, saveHost, deleteHost, saveGroup,
-      deleteGroup, saveTag, deleteTag, setHostTags, setHostsGroup, addTagToHosts,
-      removeTagFromHosts, savePassword, saveSshPassphrase, saveRdpCredentials, deletePassword,
+      deleteGroup, saveTag, deleteTag, setHostsGroup, addTagToHosts,
+      removeTagFromHosts, savePassword, deletePassword,
       wakeHost, toggleFavorite, thumbnailUrl, requestThumbnail, refreshThumbnail,
     }),
     [
       hosts, groups, tags, loading, loadFailed, refresh, reload, saveHost, deleteHost, saveGroup,
-      deleteGroup, saveTag, deleteTag, setHostTags, setHostsGroup, addTagToHosts,
-      removeTagFromHosts, savePassword, saveSshPassphrase, saveRdpCredentials, deletePassword,
+      deleteGroup, saveTag, deleteTag, setHostsGroup, addTagToHosts,
+      removeTagFromHosts, savePassword, deletePassword,
       wakeHost, toggleFavorite, thumbnailUrl, requestThumbnail, refreshThumbnail,
     ],
   );

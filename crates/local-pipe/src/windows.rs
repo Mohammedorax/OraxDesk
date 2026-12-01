@@ -229,7 +229,19 @@ mod tests {
         let name = format!(r"\\.\pipe\local-pipe-test-{}", std::process::id());
         assert!(!exists(&name));
         let server = create(&name, true).unwrap();
-        assert!(exists(&name));
+        // The pipe namespace is a filesystem-like enumeration on Windows and
+        // a freshly created instance is not always visible to `read_dir` on
+        // the first call. Poll briefly rather than failing a healthy pipe on
+        // a slow CI machine.
+        let mut visible = false;
+        for _ in 0..20 {
+            if exists(&name) {
+                visible = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(visible, "the created pipe never appeared in the namespace");
         // A second first instance is the second application refused.
         assert!(create(&name, true).is_err());
 

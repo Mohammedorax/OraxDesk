@@ -55,7 +55,7 @@ use crate::session::settings::RdpSessionSettings;
 /// input with `try_send`, so a full channel drops a keystroke rather than
 /// delaying it, on the reasoning that a keystroke delivered four seconds late
 /// is worse than one not delivered.
-pub const COMMAND_QUEUE: usize = 256;
+pub const COMMAND_QUEUE: usize = remote_core::pump::COMMAND_QUEUE;
 
 /// An RDP session. Spawns a task that connects and runs the protocol loop.
 pub struct RdpSession;
@@ -150,6 +150,11 @@ pub struct Continuity {
     /// In: the `LoadBalanceInfo` a redirection told us to present in the next
     /// X.224 Connection Request's routing token (MS-RDPBCGR 3.2.5.3.1).
     pub routing_token: Option<Vec<u8>>,
+    /// In/out: credentials a person typed at a prompt. The supervisor reuses
+    /// them after a link drop: without this a working password had to be typed
+    /// again after every reconnect, and a session with intermittent links
+    /// produced a dialog forever. A rejected password is never stored here.
+    pub credentials: Option<remote_core::credentials::Credentials>,
     /// Out: the redirection this attempt was told to follow
     /// (MS-RDPBCGR 2.2.13.1).
     pub redirect: Option<Redirection>,

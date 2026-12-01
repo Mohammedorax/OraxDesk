@@ -313,3 +313,16 @@ pub fn value_box(ui: &mut egui::Ui, value: &str, size: f32) -> bool {
         })
         .inner
 }
+
+pub(crate) fn boundary_permissions(
+    ui: &mut egui::Ui,
+    grants: &mut boundary_session::Grants,
+) -> bool {
+    let old = *grants;
+    ui.checkbox(&mut grants.files, "Allow file transfer and management");
+    ui.checkbox(&mut grants.clipboard, "Allow text clipboard sharing");
+    #[cfg(windows)]
+    ui.checkbox(&mut grants.audio, "Allow sharing system sound");
+    ui.checkbox(&mut grants.tools, "Allow running commands");
+    *grants != old
+}

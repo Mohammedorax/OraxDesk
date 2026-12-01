@@ -89,13 +89,14 @@ export const OVERFLOW_BUTTON_PX = 96;
 export function collapseToolbarGroups(
   widths: Readonly<Partial<Record<ToolbarGroupId, number>>>,
   room: number,
+  alwaysOverflow = false,
 ): Set<ToolbarGroupId> {
   const width = (id: ToolbarGroupId): number => {
     const w = widths[id];
     return typeof w === "number" && Number.isFinite(w) && w > 0 ? w : 0;
   };
 
-  let total = 0;
+  let total = alwaysOverflow ? OVERFLOW_BUTTON_PX : 0;
   for (const id of TOOLBAR_GROUPS) total += width(id) + GROUP_GAP_PX;
 
   const collapsed = new Set<ToolbarGroupId>();
@@ -108,7 +109,7 @@ export function collapseToolbarGroups(
     // than the gap it saves, so it is skipped rather than folded.
     if (w === 0) continue;
     total -= w + GROUP_GAP_PX;
-    if (collapsed.size === 0) total += OVERFLOW_BUTTON_PX;
+    if (!alwaysOverflow && collapsed.size === 0) total += OVERFLOW_BUTTON_PX;
     collapsed.add(id);
     if (total <= room) break;
   }

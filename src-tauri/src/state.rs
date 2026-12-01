@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use parking_lot::Mutex;
+use tauri::ipc::{Channel, InvokeResponseBody};
 use vnc_core::{ProtocolDriver, ProtocolKind, SessionHandle, SessionState, VncDriver};
 
 use crate::agent::{AgentPlane, ExecConsent, HostAccess};
@@ -86,6 +87,13 @@ pub struct AppState {
     /// Empty unless a person picked "ask every command"; a question nobody
     /// answers is removed by the socket when its window closes.
     pub agent_exec_approvals: Arc<crate::agent::server::ExecApprovals>,
+    /// Library windows subscribed to live tile previews, keyed by window label.
+    ///
+    /// One channel per window, replaced on re-subscribe. A failed send means
+    /// that webview is gone: the entry is dropped so later frames cost neither
+    /// an encode nor a send. Previews are decorative, so a dead or absent
+    /// subscriber is never an error to the session window.
+    pub preview_channels: Arc<Mutex<HashMap<String, Channel<InvokeResponseBody>>>>,
 }
 
 /// A session window that exists but has not registered a session yet.
@@ -93,6 +101,7 @@ pub struct PendingWindow {
     pub key: MachineKey,
     pub window_label: String,
     pub opened_at: Instant,
+    pub boundary_password: Option<String>,
 }
 
 /// Identity of "the same machine" for session de-duplication.
@@ -269,6 +278,11 @@ pub struct SessionEntry {
     /// Saved host profile backing this session, if any (ad-hoc connects have
     /// none).
     pub profile_id: Option<String>,
+    /// The identity this session was opened under, frozen at connect time.
+    /// An ad-hoc session that later adopts a saved profile must keep matching
+    /// the endpoint for de-duplication, or a second quick-connect to the same
+    /// address opens a duplicate window.
+    pub dedup_key: Option<MachineKey>,
     /// Remote endpoint, needed to persist (host, port)-keyed TOFU cert pins.
     pub address: String,
     pub port: u16,
@@ -320,6 +334,11 @@ pub struct SessionFacts {
     /// agent needs to attach to the session, because the person agreed to a
     /// helper and not, until they say so, to that helper's agents.
     pub tools: bool,
+    pub files: bool,
+    pub clipboard: bool,
+    pub audio_allowed: bool,
+    pub audio_muted: bool,
+    pub presentation_visible: bool,
     /// A Boundary session only: whether the person at that computer lets the
     /// helper use the mouse and keyboard. `None` until the computer has said.
     /// Kept so a window that started listening after it was said can ask.
@@ -335,6 +354,11 @@ impl Default for SessionFacts {
             state: SessionState::Idle,
             size: None,
             tools: false,
+            files: false,
+            clipboard: false,
+            audio_allowed: false,
+            audio_muted: false,
+            presentation_visible: true,
             control: None,
         }
     }
@@ -352,6 +376,9 @@ impl SessionEntry {
 
     /// Which machine this session is talking to (see [`MachineKey`]).
     pub fn machine_key(&self) -> MachineKey {
+        if let Some(key) = &self.dedup_key {
+            return key.clone();
+        }
         MachineKey::new(
             self.protocol(),
             self.profile_id.as_deref(),
@@ -666,6 +693,7 @@ impl AppState {
             agent_exec_consent: Arc::new(AtomicU8::new(exec_consent.as_u8())),
             agent_exec_approvals: Arc::new(crate::agent::server::ExecApprovals::default()),
             agent_host_access: Arc::new(Mutex::new(host_access)),
+            preview_channels: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -697,35 +725,50 @@ impl AppState {
 
     /// Record a session window that has just been built (see
     /// [`AppState::opening_windows`]).
-    pub fn note_opening_window(&self, session_id: &str, key: MachineKey, window_label: String) {
+    pub fn note_opening_window(
+        &self,
+        session_id: &str,
+        key: MachineKey,
+        window_label: String,
+        boundary_password: Option<String>,
+    ) {
         self.opening_windows.lock().insert(
             session_id.to_string(),
             PendingWindow {
                 key,
                 window_label,
                 opened_at: Instant::now(),
+                boundary_password,
             },
         );
     }
 
-    /// Clone the command sender for a session, or a user-facing error.
+    /// Clone the command sender for a session owned by `window_label`.
+    ///
+    /// A session is bound to the window that opened it. Without this check any
+    /// `session-*` webview could name another window's session id and drive it:
+    /// inject input, push credentials, or disconnect a machine it never opened.
+    /// The binding is the same one `claim_thumbnail` enforces.
     pub fn command_sender(
         &self,
         session_id: &str,
+        window_label: &str,
     ) -> Result<tokio::sync::mpsc::Sender<vnc_core::ClientCommand>, String> {
         self.sessions
             .lock()
             .get(session_id)
+            .filter(|e| e.window_label == window_label)
             .map(|e| e.handle.commands.clone())
             .ok_or_else(|| format!("unknown session: {session_id}"))
     }
 
-    /// Clone the command sender for a session together with its shared
-    /// last-pointer-button-mask cell (see [`SessionEntry::last_pointer_mask`]),
-    /// or a user-facing error.
+    /// Clone the command sender for a session owned by `window_label` together
+    /// with its shared last-pointer-button-mask cell (see
+    /// [`SessionEntry::last_pointer_mask`]), or a user-facing error.
     pub fn command_channel(
         &self,
         session_id: &str,
+        window_label: &str,
     ) -> Result<
         (
             tokio::sync::mpsc::Sender<vnc_core::ClientCommand>,
@@ -736,6 +779,7 @@ impl AppState {
         self.sessions
             .lock()
             .get(session_id)
+            .filter(|e| e.window_label == window_label)
             .map(|e| (e.handle.commands.clone(), e.last_pointer_mask.clone()))
             .ok_or_else(|| format!("unknown session: {session_id}"))
     }
@@ -743,19 +787,25 @@ impl AppState {
     /// Claim the right to store a thumbnail for a session right now, returning
     /// the host profile it belongs to.
     ///
-    /// `None` is the normal "do nothing" answer for an unknown session, an
-    /// ad-hoc session (nothing to attach the image to) or a capture that
-    /// arrived inside the debounce window, see
+    /// `None` is the normal answer for a session outside the calling window
+    /// or a capture inside the debounce window. See
     /// [`crate::thumbnail::ThumbnailPolicy`].
-    pub fn claim_thumbnail(&self, session_id: &str, now: Instant) -> Option<String> {
+    pub fn claim_thumbnail(
+        &self,
+        session_id: &str,
+        window_label: &str,
+        now: Instant,
+    ) -> Option<String> {
         let mut sessions = self.sessions.lock();
         let entry = sessions.get_mut(session_id)?;
-        let profile_id = entry.profile_id.clone();
-        let address = entry.address.clone();
-        let port = entry.port;
-        entry
-            .thumbnails
-            .claim(profile_id.as_deref(), Some((address.as_str(), port)), now)
+        if entry.window_label != window_label {
+            return None;
+        }
+        entry.thumbnails.claim(
+            entry.profile_id.as_deref(),
+            Some((entry.address.as_str(), entry.port)),
+            now,
+        )
     }
 
     /// Cancel every session bound to `window_label` (session window closing).
@@ -1033,6 +1083,7 @@ mod tests {
                     },
                     window_label: format!("session-{id}"),
                     profile_id: profile_id.map(str::to_string),
+                    dedup_key: None,
                     address: address.to_string(),
                     port,
                     started_at: Instant::now(),
@@ -1252,6 +1303,7 @@ mod tests {
                 key,
                 window_label: format!("session-{id}"),
                 opened_at: Instant::now() - age,
+                boundary_password: None,
             },
         )
     }

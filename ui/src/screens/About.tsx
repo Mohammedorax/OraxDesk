@@ -20,6 +20,7 @@ const TAB_LABEL: Record<Tab, MessageKey> = {
 /** Mirror of the Rust `AboutInfo` struct (src-tauri/src/commands/about.rs). */
 interface AboutInfo {
   appVersion: string;
+  ipcContractVersion: number;
   gitDescribe: string;
   gitHash: string;
   gitHashShort: string;

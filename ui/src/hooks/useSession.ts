@@ -14,6 +14,8 @@ import {
   safeInvoke,
   safeListen,
 } from "../lib/tauri";
+import { tNow } from "../lib/i18n";
+import { updateConnectionQuality, type ConnectionQuality } from "../lib/connectionQuality";
 import {
   mockCredentialRequest,
   mockDisconnectReason,
@@ -26,6 +28,8 @@ import {
   messageType,
   parseCursorMessage,
   parseFrameMessage,
+  bindDetachedRgba,
+  MSG_RGBA_HEADER,
   type FrameMessage,
 } from "../render/frameProtocol";
 import { encodeTerminalInput, encodeTerminalResize } from "../render/input";
@@ -120,6 +124,11 @@ export interface SshHostKeyPromptState {
 
 export interface SessionApi {
   boundaryControl: boolean | null;
+  boundaryFiles: boolean;
+  boundaryClipboard: boolean;
+  boundaryAudio: boolean;
+  boundaryScreenQuality: boolean;
+  audioReady: boolean;
   state: SessionState;
   desktopName: string;
   /**
@@ -129,6 +138,7 @@ export interface SessionApi {
    */
   screens: RemoteScreen[];
   stats: SessionStats | null;
+  connectionQuality: ConnectionQuality | null;
   certPrompt: CertPromptState | null;
   /** The SSH tunnel gateway needs a trust decision before connecting. */
   sshHostKeyPrompt: SshHostKeyPromptState | null;
@@ -170,6 +180,7 @@ export interface SessionApi {
   reconnectNow: () => void;
   setQuality: (preset: QualityPreset) => void;
   setViewOnly: (viewOnly: boolean) => void;
+  setPresentationVisible: (visible: boolean) => Promise<void>;
   /** Re-fetch the whole screen every second (manual staleness override). */
   setAlwaysRefresh: (enabled: boolean) => void;
   refreshScreen: () => void;
@@ -181,7 +192,7 @@ export interface SessionApi {
    * Resolves once the shell has taken the pixels, so a window that is closing
    * can wait for it.
    */
-  captureThumbnail: (width: number, height: number, rgba: Uint8Array) => Promise<void>;
+  captureThumbnail: (width: number, height: number, rgba: Uint8Array) => Promise<boolean>;
   trustCertificate: (permanent: boolean) => void;
   dismissCertPrompt: () => void;
   /** Pin the gateway key shown in `sshHostKeyPrompt` and connect again. */
@@ -209,7 +220,7 @@ export interface SessionApi {
    * so a credential the server has already rejected is not silently replayed, * the interactive prompt comes up instead and the user can type a new one
    * (and tick "Remember" to replace what is in the keychain).
    */
-  retryConnect: (options?: { reprompt?: boolean }) => void;
+  retryConnect: (options?: { reprompt?: boolean; boundaryPassword?: string }) => void;
 }
 
 /**
@@ -241,11 +252,12 @@ function normalizeState(raw: unknown): SessionState | null {
         attempt: num(s.attempt, 1),
         next_retry_ms: num(s.next_retry_ms, 0),
         reason: text(s.reason),
+        symbol: typeof s.symbol === "string" && s.symbol !== "" ? s.symbol : undefined,
       };
     case "disconnected":
       return {
         state: "disconnected",
-        reason: text(s.reason, "The connection ended."),
+        reason: text(s.reason, tNow()("session.connectionEnded")),
         can_retry: s.can_retry !== false,
         // The symbol is what the protocol calls the failure, and it is the
         // only stable way to tell one failure from another: the reason is a
@@ -337,12 +349,21 @@ export function useSession(
    * about to be shown in, then resize the moment the canvas measured itself.
    */
   available?: { width: number; height: number },
+  audioMuted = false,
 ): SessionApi {
+  const audioMutedRef = useRef(audioMuted);
+  audioMutedRef.current = audioMuted;
   const [state, setState] = useState<SessionState>({ state: "connecting" });
   const [desktopName, setDesktopName] = useState(params.name);
+  const [boundaryFiles, setBoundaryFiles] = useState(false);
+  const [boundaryAudio, setBoundaryAudio] = useState(false);
+  const [boundaryScreenQuality, setBoundaryScreenQuality] = useState(false);
+  const [audioReady, setAudioReady] = useState(false);
+  const [boundaryClipboard, setBoundaryClipboard] = useState(false);
   const [boundaryControl, setBoundaryControl] = useState<boolean | null>(params.protocol === "boundary" ? false : null);
   const [screens, setScreens] = useState<RemoteScreen[]>([]);
   const [stats, setStats] = useState<SessionStats | null>(null);
+  const [connectionQuality, setConnectionQuality] = useState<ConnectionQuality | null>(null);
   const [certPrompt, setCertPrompt] = useState<CertPromptState | null>(null);
   const [sshHostKeyPrompt, setSshHostKeyPrompt] = useState<SshHostKeyPromptState | null>(null);
   const [credentialRequest, setCredentialRequest] = useState<CredentialRequest | null>(null);
@@ -368,6 +389,7 @@ export function useSession(
   const inputWarned = useRef(false);
   /** Set by `retryConnect({ reprompt: true })`; consumed by the next connect. */
   const repromptRef = useRef(false);
+  const temporaryPassword = useRef<string | undefined>(undefined);
   /** Set by `acceptSshHostKey`; consumed (and cleared) by the next connect. */
   const acceptSshHostKeyRef = useRef<string | null>(null);
   /** Browser dev only: the synthetic handshake waiting for an answer. */
@@ -419,9 +441,24 @@ export function useSession(
     // (msg_type 2). Anything else is ignored for forward compatibility.
     void initTrace();
     const channel = new Channel<ArrayBuffer>();
+    let pendingRgba: ArrayBuffer | null = null;
     channel.onmessage = (data: ArrayBuffer) => {
       if (cancelled) return;
+      if (pendingRgba !== null) {
+        const header = pendingRgba;
+        pendingRgba = null;
+        const frame = bindDetachedRgba(header, data);
+        if (frame) {
+          traceMark("frame_rx", header.byteLength + data.byteLength);
+          bridgeRef.current.onFrame(frame);
+          return;
+        }
+        console.warn("[render] detached RGBA payload did not match its descriptor");
+      }
       switch (messageType(data)) {
+        case MSG_RGBA_HEADER:
+          if (data.byteLength === 26) pendingRgba = data;
+          break;
         case MSG_FRAMEBUFFER: {
           traceMark("frame_rx", data.byteLength);
           const msg = parseFrameMessage(data);
@@ -470,6 +507,16 @@ export function useSession(
           const next = normalizeState(ev.state);
           if (!next) break; // unknown/garbled, never render it
           setState(next);
+          if (next.state === "connecting" || next.state === "reconnecting" || next.state === "disconnected") {
+            setConnectionQuality(null);
+            setStats(null);
+            setBoundaryFiles(false);
+            setBoundaryClipboard(false);
+            setBoundaryAudio(false);
+            setBoundaryScreenQuality(false);
+            setAudioReady(false);
+            setRemoteClipboard(null);
+          }
           // The prompt's own lifetime is the pause it caused: once the
           // handshake moved on (accepted, or given up on) it must not linger.
           if (next.state === "connected" || next.state === "disconnected") {
@@ -482,6 +529,15 @@ export function useSession(
           break;
         case "boundary-control":
           setBoundaryControl(ev.control);
+          setBoundaryFiles(ev.files);
+          setBoundaryClipboard(ev.clipboard);
+          setBoundaryAudio(ev.audio);
+          setBoundaryScreenQuality(ev.screenQuality === true);
+          if (!ev.audio) setAudioReady(false);
+          if (!ev.clipboard) setRemoteClipboard(null);
+          break;
+        case "audio-format":
+          setAudioReady(true);
           break;
         case "desktop-name":
           setDesktopName(ev.name);
@@ -533,9 +589,13 @@ export function useSession(
         case "stats":
           setStats(ev.stats);
           break;
+        case "boundary-network":
+          setConnectionQuality((quality) => updateConnectionQuality(quality, ev));
+          break;
         case "error": {
           setCredentialRequest(null);
-          const message = typeof ev.message === "string" && ev.message ? ev.message : "The connection failed.";
+          const message =
+            typeof ev.message === "string" && ev.message ? ev.message : tNow()("diagnose.connectionFailed");
           // `Error` is emitted immediately BEFORE the terminal `state-changed`
           // that carries the real `can_retry` (see session/reconnect.rs). Only
           // fill in a state we do not have yet, forcing `can_retry: true` here
@@ -554,7 +614,7 @@ export function useSession(
           setState((prev) =>
             prev.state === "disconnected"
               ? prev
-              : { state: "disconnected", reason: "The connection ended.", can_retry: true },
+              : { state: "disconnected", reason: tNow()("diagnose.connectionEnded"), can_retry: true },
           );
           break;
         default:
@@ -586,7 +646,7 @@ export function useSession(
         if (!cancelled) {
           setState({
             state: "disconnected",
-            reason: "Could not subscribe to session events.",
+            reason: tNow()("diagnose.subscribeFailed"),
             can_retry: true,
           });
         }
@@ -599,6 +659,8 @@ export function useSession(
       try {
         const acceptSshHostKey = acceptSshHostKeyRef.current;
         acceptSshHostKeyRef.current = null;
+        const boundaryPassword = temporaryPassword.current;
+        temporaryPassword.current = undefined;
         const outcome = await invoke<SessionConnectOutcome>("connect_session", {
           sessionId: params.sessionId,
           profileId: params.profileId,
@@ -609,6 +671,8 @@ export function useSession(
           ignoreStoredCredentials: repromptRef.current,
           // Answers a previous ssh-host-key-prompt outcome, once.
           acceptSshHostKey,
+          audioMuted: audioMutedRef.current,
+          boundaryPassword,
           // The viewport in physical pixels, so an RDP session can ask for a
           // desktop that fits rather than the specification's 1024 by 768.
           // The canvas is not mounted yet at this point, so the measurement
@@ -659,8 +723,8 @@ export function useSession(
             setState({
               state: "disconnected",
               reason: outcome.gateway
-                ? "The SSH gateway's host key has changed."
-                : "This machine's SSH host key has changed.",
+                ? tNow()("session.sshGatewayKeyChanged")
+                : tNow()("session.sshHostKeyChanged"),
               can_retry: false,
             });
           }
@@ -680,12 +744,17 @@ export function useSession(
         // The same safety net for Boundary's permission: it is announced once,
         // and a window that missed it would stay view only for good.
         if (params.protocol === "boundary") {
-          const permission = await safeInvoke<{ control: boolean } | null>(
+          const permission = await safeInvoke<{ control: boolean; files: boolean; clipboard: boolean; audio: boolean } | null>(
             "boundary_permission",
             { sessionId: sessionIdRef.current },
             null,
           );
-          if (!cancelled && permission) setBoundaryControl(permission.control);
+          if (!cancelled && permission) {
+            setBoundaryControl(permission.control);
+            setBoundaryFiles(permission.files);
+            setBoundaryClipboard(permission.clipboard);
+            setBoundaryAudio(permission.audio);
+          }
         }
 
         // Safety net for a prompt raised between the session starting and this
@@ -867,8 +936,20 @@ export function useSession(
   );
 
   const disconnect = useCallback((): void => {
-    void safeInvoke("disconnect_session", { sessionId: sid() }, null);
-    setState({ state: "disconnected", reason: "Disconnected", can_retry: true });
+    // `safeInvoke` swallows every rejection, including the new ownership
+    // error. Setting local state first made the UI say "disconnected" while
+    // the real session kept running. Only report the state the shell accepted.
+    void mustInvoke("disconnect_session", { sessionId: sid() })
+      .then(() =>
+        setState({
+          state: "disconnected",
+          reason: tNow()("session.disconnected"),
+          can_retry: true,
+        }),
+      )
+      .catch((err: unknown) => {
+        console.warn("disconnect_session failed:", err);
+      });
   }, []);
 
   const reconnectNow = useCallback((): void => {
@@ -895,6 +976,10 @@ export function useSession(
 
   const setViewOnly = useCallback((viewOnly: boolean): void => {
     void safeInvoke("set_view_only", { sessionId: sid(), viewOnly }, null);
+  }, []);
+
+  const setPresentationVisible = useCallback(async (visible: boolean): Promise<void> => {
+    await safeInvoke("set_session_presentation", { sessionId: sid(), visible }, null);
   }, []);
 
   const refreshScreen = useCallback((): void => {
@@ -928,15 +1013,15 @@ export function useSession(
    * another host's tile.
    */
   const captureThumbnail = useCallback(
-    async (width: number, height: number, rgba: Uint8Array): Promise<void> => {
-      if (width === 0 || height === 0) return;
-      if (rgba.byteLength !== width * height * 4) return;
+    async (width: number, height: number, rgba: Uint8Array): Promise<boolean> => {
+      if (width === 0 || height === 0) return false;
+      if (rgba.byteLength !== width * height * 4) return false;
       if (!inTauri()) {
         // Browser dev: same journey, minus the IPC (see mock.ts). Ad-hoc
         // sessions fall back to the endpoint key the shell uses.
         const key = mockThumbnailKey(params.profileId, params.address, params.port);
         if (key) saveMockThumbnail(key, width, height, rgba);
-        return;
+        return key !== null;
       }
       try {
         await invoke("capture_thumbnail", rgba, {
@@ -946,8 +1031,10 @@ export function useSession(
             "x-height": String(height),
           },
         });
+        return true;
       } catch (err: unknown) {
         console.warn("capture_thumbnail failed:", err);
+        return false;
       }
     },
     [params.profileId, params.address, params.port],
@@ -995,8 +1082,8 @@ export function useSession(
     setState({
       state: "disconnected",
       reason: gateway
-        ? "The SSH gateway's host key was not accepted."
-        : "This machine's SSH host key was not accepted.",
+        ? tNow()("session.sshHostKeyRejectedGateway")
+        : tNow()("session.sshHostKeyRejectedDirect"),
       can_retry: true,
     });
   }, [sshHostKeyPrompt]);
@@ -1017,7 +1104,9 @@ export function useSession(
       void provideCredentials(sid(), username, domain, password, save).catch((err: unknown) => {
         setState({
           state: "disconnected",
-          reason: err instanceof Error ? err.message : String(err),
+          reason: tNow()("session.credentialsProvideFailed", {
+            reason: err instanceof Error ? err.message : String(err),
+          }),
           can_retry: true,
         });
       });
@@ -1031,12 +1120,13 @@ export function useSession(
     void cancelCredentials(sid());
     setState({
       state: "disconnected",
-      reason: "Authentication was cancelled.",
+      reason: tNow()("diagnose.authCancelled"),
       can_retry: true,
     });
   }, []);
 
-  const retryConnect = useCallback((options?: { reprompt?: boolean }): void => {
+  const retryConnect = useCallback((options?: { reprompt?: boolean; boundaryPassword?: string }): void => {
+    temporaryPassword.current = options?.boundaryPassword;
     repromptRef.current = options?.reprompt === true;
     // Clear anything left over from the attempt that failed, so the fresh
     // connect starts from a clean screen rather than a stale prompt.
@@ -1044,6 +1134,7 @@ export function useSession(
     setSshHostKeyPrompt(null);
     setCredentialRequest(null);
     setStats(null);
+    setConnectionQuality(null);
     setScreens([]);
     setSshAttached(null);
     setSshNotice(null);
@@ -1052,9 +1143,9 @@ export function useSession(
   }, []);
 
   return {
-    state, desktopName, boundaryControl, screens, stats, certPrompt, sshHostKeyPrompt, credentialRequest, lastCredentialAnswer, remoteClipboard, bellTick,
-    sshAttached, sshNotice,
-    sendInput, sendTerminalInput, sendTerminalResize, disconnect, reconnectNow, setQuality, setViewOnly, refreshScreen,
+    state, desktopName, boundaryControl, boundaryFiles, boundaryClipboard, boundaryAudio, audioReady, screens, stats, certPrompt, sshHostKeyPrompt, credentialRequest, lastCredentialAnswer, remoteClipboard, bellTick,
+    sshAttached, sshNotice, connectionQuality, boundaryScreenQuality,
+    sendInput, sendTerminalInput, sendTerminalResize, disconnect, reconnectNow, setQuality, setViewOnly, setPresentationVisible, refreshScreen,
     requestResize, sendClipboard, releaseAllKeys, captureThumbnail, trustCertificate, setAlwaysRefresh,
     dismissCertPrompt, acceptSshHostKey, dismissSshHostKeyPrompt,
     submitCredentials, dismissCredentialPrompt, retryConnect,
@@ -1113,7 +1204,7 @@ function runMockAuth(
         set.setCredentialRequest(null);
         set.setState({
           state: "disconnected",
-          reason: "The password was not accepted.",
+          reason: tNow()("session.passwordNotAccepted"),
           can_retry: false,
         });
         return;
@@ -1121,7 +1212,7 @@ function runMockAuth(
       set.setCredentialRequest({
         ...first,
         attempt,
-        error: "The server rejected that password.",
+        error: tNow()("session.serverRejectedPassword"),
       });
     },
     cancel: () => {
@@ -1146,7 +1237,7 @@ function runMockSession(
   let raf = 0;
   let interval = 0;
   const t0 = window.setTimeout(() => {
-    setDesktopName("Demo desktop (no backend)");
+    setDesktopName(tNow()("session.demoDesktop"));
     setState({ state: "connected" });
     bridgeRef.current.onDesktopResize(W, H);
     // Two side-by-side "monitors", so the Displays menu is drivable without

@@ -41,6 +41,8 @@ pub enum TerminalState {
         attempt: u32,
         delay_ms: u64,
         reason: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        symbol: Option<&'static str>,
     },
     /// The session is over.
     Disconnected {
@@ -176,11 +178,13 @@ mod tests {
             attempt: 2,
             delay_ms: 500,
             reason: "connection reset".into(),
+            symbol: Some("peer-reset"),
         })
         .unwrap();
         assert_eq!(json["state"], "reconnecting");
         assert_eq!(json["attempt"], 2);
         assert_eq!(json["delayMs"], 500);
+        assert_eq!(json["symbol"], "peer-reset");
         assert!(json.get("delay_ms").is_none(), "snake_case leaked: {json}");
     }
 

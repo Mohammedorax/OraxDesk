@@ -94,6 +94,13 @@ export const IconMaximize = (p: IconProps): ReactNode => (
 export const IconMinimize = (p: IconProps): ReactNode => (
   <Icon {...p}><path d="M9 3v4a2 2 0 0 1-2 2H3" /><path d="M15 3v4a2 2 0 0 0 2 2h4" /><path d="M9 21v-4a2 2 0 0 0-2-2H3" /><path d="M15 21v-4a2 2 0 0 1 2-2h4" /></Icon>
 );
+export const IconVolume = ({ muted, ...p }: IconProps & { muted?: boolean }): ReactNode => (
+  <Icon {...p}>
+    <path d="M11 5 6 9H3v6h3l5 4z" />
+    {muted ? <path d="m16 10 5 5m0-5-5 5" /> : <path d="M15 9a4 4 0 0 1 0 6m3-9a8 8 0 0 1 0 12" />}
+  </Icon>
+);
+
 export const IconEye = (p: IconProps): ReactNode => (
   <Icon {...p}><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z" /><circle cx="12" cy="12" r="3" /></Icon>
 );

@@ -1,4 +1,4 @@
-import type { MessageKey } from "./i18n";
+import { tNow, type MessageKey } from "./i18n";
 
 /**
  * Connecting an agent: the button that does it, and the lines behind it.
@@ -372,23 +372,24 @@ export function parseRegisterResult(raw: unknown): RegisterResult {
  * their own.
  */
 export function registerLine(result: RegisterResult): string {
+  const t = tNow();
   switch (result.outcome) {
     case "registered":
-      return "Registered. If Claude Code is already running, restart it so it picks this up.";
+      return t("agent.register.registered");
     case "already":
-      return "Already registered. There was nothing left to do.";
+      return t("agent.register.already");
     case "no-claude":
-      return "Claude Code is not on this computer, so there was nothing to register with. Install it, or copy the line below into whichever agent you use.";
+      return t("agent.register.noClaude");
     case "no-binary":
-      return "This build has no dvv inside it to register, which is what a development build looks like. An installed copy carries one, and the line below does it by hand.";
+      return t("agent.register.noBinary");
     case "timed-out":
-      return "Claude Code did not finish and has been stopped. Press it again, or run the line below yourself and watch what it says.";
+      return t("agent.register.timedOut");
     case "failed":
       return result.detail
-        ? `It did not go through. ${result.detail}`
-        : "It did not go through, and the shell did not say why. The line below does the same thing by hand.";
+        ? t("agent.register.failedWithDetail", { detail: result.detail })
+        : t("agent.register.failed");
     case "unsupported":
-      return "This build cannot do it for you. Copy the line below and run it instead.";
+      return t("agent.register.unsupported");
   }
 }
 

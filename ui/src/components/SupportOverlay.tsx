@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { BoundaryPermissions } from "./BoundaryPermissions";
 import { useT } from "../lib/i18n";
 import {
   rememberedCodeService,
@@ -6,6 +7,8 @@ import {
   support,
   useSupport,
   type SupportView,
+  type BoundaryGrants,
+  noBoundaryGrants,
 } from "../lib/support";
 
 /**
@@ -16,6 +19,11 @@ import {
  * Mounted once, in the main window. Rust brings that window forward when a
  * helper knocks or comes in unattended, so neither waits unseen.
  */
+/** A refused backend call still reaches the person instead of an unhandled rejection. */
+function reportSupportError(err: unknown): void {
+  console.error("[support] the action failed:", err);
+}
+
 export function SupportOverlay(): ReactNode {
   const t = useT();
   const view = useSupport();
@@ -31,17 +39,19 @@ export function SupportOverlay(): ReactNode {
           key={view.pending.peer}
           asking={view.pending}
           inputPermission={view.inputPermission}
+          audioAvailable={view.audioAvailable}
           note={t("support.noteInvited")}
-          onDecide={(decision, allowTools) => support.answer(decision, allowTools)}
+          onDecide={(decision, allowTools, _pair, grants) => support.answer(decision, allowTools, grants)}
         />
       ) : view.unattended.ask ? (
         <Approval
           key={view.unattended.ask.peer}
           asking={view.unattended.ask}
           inputPermission={view.inputPermission}
+          audioAvailable={view.audioAvailable}
           note={t("support.noteUnpaired")}
           pairable
-          onDecide={(decision, allowTools, pair) => support.answerAsk(decision, allowTools, pair)}
+          onDecide={(decision, allowTools, pair, grants) => support.answerAsk(decision, allowTools, pair, grants)}
         />
       ) : null}
       {view.sharing && view.connected ? <SharingBanner view={view} /> : null}
@@ -62,20 +72,24 @@ type Decision = "control" | "view" | "deny";
 function Approval({
   asking,
   inputPermission,
+  audioAvailable,
   note,
   pairable = false,
   onDecide,
 }: {
-  asking: { name: string; peer: string; tools: boolean };
+  asking: { name: string; peer: string; tools: boolean; separateGrants: boolean };
   inputPermission: boolean;
+  audioAvailable: boolean;
   note: string;
   pairable?: boolean;
-  onDecide: (decision: Decision, allowTools: boolean, pair: boolean) => Promise<unknown>;
+  onDecide: (decision: Decision, allowTools: boolean, pair: boolean, grants?: BoundaryGrants) => Promise<unknown>;
 }): ReactNode {
   const dialog = useRef<HTMLDialogElement>(null);
   const [allowTools, setAllowTools] = useState(false);
+  const [grants, setGrants] = useState(noBoundaryGrants);
   const [pair, setPair] = useState(false);
   const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
   const t = useT();
   useEffect(() => {
     const el = dialog.current;
@@ -86,7 +100,10 @@ function Approval({
   const initial = pending.name.trim().slice(0, 1) || "?";
   const decide = (decision: Decision) => {
     setError("");
-    onDecide(decision, allowTools, pair).catch((err) => setError(String(err)));
+    if (busy) return;
+    setBusy(true);
+    onDecide(decision, allowTools, pair, pending.separateGrants ? grants : undefined)
+      .catch((err) => setError(String(err))).finally(() => setBusy(false));
   };
   return (
     <dialog
@@ -111,7 +128,11 @@ function Approval({
         <p className="mt-1 text-xs">{t("support.connectionIdentity")}</p>
         <p className="mono break-all text-xs">{pending.peer}</p>
       </details>
-      {pending.tools ? (
+      {pending.tools && pending.separateGrants ? (
+        <div className="mt-4">
+          <BoundaryPermissions grants={grants} audioAvailable={audioAvailable} onChange={setGrants} />
+        </div>
+      ) : pending.tools ? (
         <div className="mt-4">
           <label className="flex items-start gap-2 text-sm">
             <input
@@ -140,15 +161,15 @@ function Approval({
         <button
           type="button"
           className="btn-primary"
-          disabled={!inputPermission}
+          disabled={busy || !inputPermission}
           onClick={() => decide("control")}
         >
           {t("support.allowControl")}
         </button>
-        <button type="button" className="btn-secondary" onClick={() => decide("view")}>
+        <button type="button" className="btn-secondary" disabled={busy} onClick={() => decide("view")}>
           {t("support.allowView")}
         </button>
-        <button type="button" className="btn-danger" onClick={() => decide("deny")}>
+        <button type="button" className="btn-danger" disabled={busy} onClick={() => decide("deny")}>
           {t("support.decline")}
         </button>
       </div>
@@ -197,22 +218,28 @@ function SharingBanner({ view }: { view: SupportView }): ReactNode {
         </span>
         <div className="ms-auto flex gap-2">
           {view.control ? (
-            <button type="button" className="btn-secondary px-3 py-1 text-xs" onClick={() => void support.setControl(false)}>
+            <button type="button" className="btn-secondary px-3 py-1 text-xs" onClick={() => void support.setControl(false).catch(reportSupportError)}>
               {t("support.stopControl")}
             </button>
           ) : null}
-          {view.tools ? (
-            <button type="button" className="btn-secondary px-3 py-1 text-xs" onClick={() => void support.setTools(false)}>
-              {t("support.stopCommands")}
+          {Object.values(view.grants ?? {}).some(Boolean) ? (
+            <button type="button" className="btn-secondary px-3 py-1 text-xs" onClick={() => void support.setTools(false).catch(reportSupportError)}>
+              {t("support.stopAdditionalPermissions")}
             </button>
           ) : null}
-          <button type="button" className="btn-secondary px-3 py-1 text-xs" onClick={() => void support.stop()}>
+          <button type="button" className="btn-secondary px-3 py-1 text-xs" onClick={() => void support.stop().catch(reportSupportError)}>
             {t("gethelp.endSession")}
           </button>
         </div>
       </div>
-      {view.tools ? <p className="text-xs">{t("support.toolsCanAct")}</p> : null}
+      {view.separateGrants && (
+        <GrantedPermissions grants={view.grants} onRevoke={(permission) => {
+          const next = { ...view.grants, [permission]: false };
+          return support.setTools(next.tools, next);
+        }} />
+      )}
       <Activity lines={view.activity.slice(-3)} />
+      {view.grants?.clipboard && view.clipboardTooLong ? <ClipboardSizeNotice /> : null}
     </Banner>
   );
 }
@@ -229,18 +256,57 @@ function UnattendedBanner({ active }: { active: SupportView["unattended"]["activ
             : t("support.isConnectedWatching", { name: active.name })}
         </span>
         <div className="ms-auto flex gap-2">
-          {active.tools ? (
-            <button type="button" className="btn-secondary px-3 py-1 text-xs" onClick={() => void support.stopUnattendedTools(active.id)}>
-              {t("support.stopCommands")}
+          {Object.values(active.grants ?? {}).some(Boolean) ? (
+            <button type="button" className="btn-secondary px-3 py-1 text-xs" onClick={() => void support.stopUnattendedTools(active.id).catch(reportSupportError)}>
+              {t("support.stopAdditionalPermissions")}
             </button>
           ) : null}
-          <button type="button" className="btn-secondary px-3 py-1 text-xs" onClick={() => void support.endUnattended(active.id)}>
+          <button type="button" className="btn-secondary px-3 py-1 text-xs" onClick={() => void support.endUnattended(active.id).catch(reportSupportError)}>
             {t("support.endTheirSession")}
           </button>
         </div>
       </div>
-      {active.tools ? <p className="text-xs">{t("support.toolsCanAct")}</p> : null}
+      <GrantedPermissions grants={active.grants} onRevoke={(permission) => support.stopUnattendedTools(active.id, permission)} />
       <Activity lines={active.activity} />
+      {active.grants?.clipboard && active.clipboardTooLong ? <ClipboardSizeNotice /> : null}
     </Banner>
+  );
+}
+
+function ClipboardSizeNotice(): ReactNode {
+  const t = useT();
+  return <p role="status" className="text-xs text-warning">{t("session.clipboardTooLong")}</p>;
+}
+
+function GrantedPermissions({ grants, onRevoke }: {
+  grants: BoundaryGrants;
+  onRevoke: (key: keyof BoundaryGrants) => Promise<unknown>;
+}): ReactNode {
+  const t = useT();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const labels = {
+    files: "session.fileTransfer", clipboard: "session.sendClipboard",
+    audio: "gethelp.allowAudio", tools: "gethelp.allowCommands",
+  } as const;
+  const active = (Object.keys(labels) as (keyof BoundaryGrants)[]).filter((key) => grants[key]);
+  if (!active.length && !error) return null;
+  return (
+    <div className="space-y-1">
+      <div className="flex flex-wrap items-center gap-1.5 text-xs">
+        <span>{t("support.currentPermissions")}</span>
+        {active.map((key) => (
+          <button key={key} type="button" className="btn-secondary min-h-8 px-2 text-xs" disabled={busy}
+            onClick={() => {
+              setBusy(true);
+              setError("");
+              void onRevoke(key).catch((err) => setError(String(err))).finally(() => setBusy(false));
+            }}>
+            {t("support.revokePermission", { permission: t(labels[key]) })}
+          </button>
+        ))}
+      </div>
+      {error && <p role="alert">{error}</p>}
+    </div>
   );
 }

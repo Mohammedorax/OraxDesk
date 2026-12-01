@@ -233,7 +233,7 @@ export function EmptyState({
   icon?: ReactNode;
   title: string;
   body?: string;
-  primary?: { label: string; onClick: () => void };
+  primary?: { label: string; onClick: () => void; disabled?: boolean };
   secondary?: { label: string; onClick: () => void };
   /** Role buttons or other composed actions, shown after the plain ones. */
   extra?: ReactNode;
@@ -246,7 +246,7 @@ export function EmptyState({
       {extra ? <div className="mt-2">{extra}</div> : null}
       <div className="mt-2 flex items-center gap-3">
         {primary ? (
-          <button type="button" className="btn-primary" onClick={primary.onClick}>
+          <button type="button" className="btn-primary" onClick={primary.onClick} disabled={primary.disabled}>
             {primary.label}
           </button>
         ) : null}
@@ -329,7 +329,7 @@ export function Dialog({
       : el.querySelector<HTMLElement>("[data-autofocus]") ??
         el.querySelector<HTMLElement>("form input, form select, form textarea") ??
         el.querySelector<HTMLElement>("input, select, button");
-    target?.focus();
+    (target ?? el).focus();
     return () => {
       const back = opener.current;
       opener.current = null;
@@ -353,20 +353,27 @@ export function Dialog({
         // the trap never fires: Tab walks out of the dialog instead.
         const focusables = Array.from(
           ref.current.querySelectorAll<HTMLElement>(
-            // `[tabindex="-1"]` is excluded from the element selectors as well
-            // as from the catch-all: an option row is a button out of the tab
-            // order on purpose, and counting it as the last stop would let Tab
-            // walk straight past the end of the dialog.
-            'button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])',
+            "button, input, select, textarea, a[href], summary, [contenteditable=true], [tabindex]",
           ),
-        ).filter((element) => element.offsetParent !== null || element === document.activeElement);
-        if (focusables.length === 0) return;
+        ).filter((element) => {
+          const inTabOrder = element.tabIndex >= 0 ||
+            (!element.hasAttribute("tabindex") && element.matches("summary, [contenteditable=true]"));
+          return inTabOrder && !element.matches(":disabled")
+            && !element.closest("[inert]") && element.getClientRects().length > 0
+            && getComputedStyle(element).visibility === "visible";
+        });
+        if (focusables.length === 0) {
+          e.preventDefault();
+          ref.current.focus();
+          return;
+        }
         const first = focusables[0];
         const last = focusables[focusables.length - 1];
-        if (e.shiftKey && document.activeElement === first) {
+        const focusOutside = !ref.current.contains(document.activeElement) || document.activeElement === ref.current;
+        if (e.shiftKey && (focusOutside || document.activeElement === first)) {
           e.preventDefault();
           last.focus();
-        } else if (!e.shiftKey && document.activeElement === last) {
+        } else if (!e.shiftKey && (focusOutside || document.activeElement === last)) {
           e.preventDefault();
           first.focus();
         }
@@ -387,16 +394,17 @@ export function Dialog({
     >
       <div
         ref={ref}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-label={title}
         className={classNames(
-          "max-h-[85vh] overflow-y-auto rounded-lg border bg-surface shadow-(--shadow-pop)",
+          "max-h-[85vh] overflow-y-auto scroll-pt-14 rounded-lg border bg-surface shadow-(--shadow-pop)",
           danger ? "border-danger" : "border-subtle",
         )}
         style={style}
       >
-        <div className="flex items-center justify-between border-b border-subtle px-5 py-3.5">
+        <div className="sticky top-0 z-10 flex items-center justify-between border-b border-subtle bg-surface px-5 py-3.5">
           <h2 className={classNames("text-base font-semibold", danger ? "text-danger" : "text-primary")}>
             {title}
           </h2>

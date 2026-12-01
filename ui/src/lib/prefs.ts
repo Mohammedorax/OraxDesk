@@ -12,6 +12,8 @@
  * means a toggle applies to the very next action with no plumbing at all.
  */
 
+import { defaultMatchLocalLayout } from "./keyboardLayout";
+
 const PREFIX = "deskvnc.pref.";
 
 /** Send the local clipboard to the remote automatically (master switch). */
@@ -27,9 +29,10 @@ export const PREF_CLIPBOARD_ON_FOCUS = "clipboardOnFocus";
 export const PREF_NATURAL_SCROLL = "naturalScroll";
 /**
  * Keys type what they type on THIS keyboard's layout, rather than what the
- * remote machine's layout assigns to the same physical key. Off by default:
- * scancode mode is what makes remote shortcuts and games behave, and the two
- * only disagree when the machines' layouts differ.
+ * remote machine's layout assigns to the same physical key. Scancode mode is
+ * the default for Latin keyboards, where it keeps remote shortcuts and games
+ * behaving; on a non-Latin local layout the effective default is on, because
+ * scancodes would type Latin letters instead. See `readMatchLocalLayout`.
  */
 export const PREF_MATCH_LOCAL_LAYOUT = "matchLocalKeyboardLayout";
 /**
@@ -74,6 +77,9 @@ export const PREF_EDGE_PAN = "edgePan";
  * and no way to find one. Off by default.
  */
 export const PREF_HIDE_TOOLBAR = "hideToolbar";
+
+/** Fold the floating toolbar after idle time. */
+export const PREF_AUTO_HIDE_TOOLBAR = "autoHideToolbar";
 
 /**
  * Marker for the one-time repair of that older "gone completely" state.
@@ -172,6 +178,26 @@ export function readBoolPref(key: string, fallback: boolean): boolean {
   } catch {
     return fallback;
   }
+}
+
+/** Has the person ever explicitly set this preference? */
+export function hasBoolPref(key: string): boolean {
+  try {
+    return localStorage.getItem(prefStorageKey(key)) !== null;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Read the keyboard-layout preference with its adaptive default.
+ *
+ * Every reader goes through here — the session applies the value on the wire
+ * and Preferences shows it in the toggle — so a detected non-Latin layout and
+ * an explicit choice can never disagree between two call sites.
+ */
+export function readMatchLocalLayout(): boolean {
+  return readBoolPref(PREF_MATCH_LOCAL_LAYOUT, defaultMatchLocalLayout());
 }
 
 export function writeBoolPref(key: string, value: boolean): void {

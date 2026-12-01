@@ -35,6 +35,7 @@ import {
   type RemoteEntry,
 } from "../lib/tauri";
 import { describeError } from "../lib/util";
+import { canAutoResume, readRecovery, recoveryKey, updateRecovery, type TransferRecovery } from "../lib/transferRecovery";
 
 export type SortKey = "name" | "size" | "date";
 export type Pane = "local" | "remote";
@@ -68,11 +69,17 @@ export interface Transfer {
   total: number;
   transferred: number;
   bytesPerSec: number;
-  state: "running" | "completed" | "failed" | "cancelled";
+  state: "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted";
   error: string | null;
   startedAt: number;
   endedAt: number | null;
+  restarted?: boolean;
+  checkpointAvailable?: boolean;
+  destinationConflict?: boolean;
 }
+
+type RecoveryStatus = "queueUnavailable" | "checkpointPending" | "checkpointUnavailable"
+  | "downloadCheckpoint" | "uploadCheckpoint";
 
 export type FilesConnState =
   | { state: "idle" }
@@ -87,12 +94,15 @@ export interface FilesApi {
   local: PaneState;
   remote: PaneState;
   transfers: Transfer[];
-  /** Transfers that are still moving bytes. */
+  /** Transfers waiting for a slot or moving bytes. */
   active: Transfer[];
+  recoveryStatus: (rows: Transfer[]) => Map<string, RecoveryStatus>;
+  hasPendingRequest: () => boolean;
   connect: (config: FilesConnectConfig, acceptHostKey?: string) => Promise<void>;
   /** Re-run the last connect, pinning the fingerprint the user just accepted. */
   acceptHostKey: (fingerprint: string) => void;
-  disconnect: () => void;
+  disconnect: (keepCheckpoints?: boolean) => Promise<null>;
+  suspend: () => void;
   navigate: (pane: Pane, path: string) => void;
   goUp: (pane: Pane) => void;
   refresh: (pane: Pane) => void;
@@ -103,12 +113,17 @@ export interface FilesApi {
   setSelection: (pane: Pane, paths: string[]) => void;
   setSort: (pane: Pane, key: SortKey) => void;
   setShowHidden: (pane: Pane, show: boolean) => void;
-  upload: (localPaths: string[], remoteDir?: string) => Promise<void>;
-  download: (remotePaths: string[], localDir?: string) => Promise<void>;
+  upload: (localPaths: string[], remoteDir?: string) => Promise<boolean>;
+  download: (remotePaths: string[], localDir?: string) => Promise<boolean>;
   mkdir: (pane: Pane, name: string) => Promise<void>;
   rename: (pane: Pane, from: string, newName: string) => Promise<void>;
   remove: (pane: Pane, paths: string[]) => Promise<void>;
   cancel: (transferId: string) => void;
+  /** Re-issue a finished (failed) transfer. Interrupted files resume: the
+   *  backend's conflict policy picks up where the byte count stopped. */
+  retry: (transferId: string) => void;
+  retryAs: (transferId: string, name: string) => Promise<boolean>;
+  skipConflict: (transferId: string) => void;
   clearFinished: () => void;
 }
 
@@ -187,13 +202,14 @@ const toPaneEntry = (e: RemoteEntry | LocalEntry): PaneEntry => ({
   isSymlink: e.isSymlink,
 });
 
-export function useFiles(sessionId: string, enabled: boolean): FilesApi {
+export function useFiles(sessionId: string, enabled: boolean, boundary = false, profileId: string | null = null): FilesApi {
   const [conn, setConn] = useState<FilesConnState>({ state: "idle" });
   const [local, setLocal] = useState<PaneState>(emptyPane());
   const [remote, setRemote] = useState<PaneState>(emptyPane());
   const [transfers, setTransfers] = useState<Transfer[]>([]);
   const connected = conn.state === "connected";
   const connectedRef = useRef(false);
+  const connectionVersion = useRef(0);
   /** Last config passed to `connect`, so a TOFU accept can retry it verbatim. */
   const lastConfig = useRef<FilesConnectConfig | null>(null);
   connectedRef.current = connected;
@@ -224,6 +240,46 @@ export function useFiles(sessionId: string, enabled: boolean): FilesApi {
    * global flag so different work can still overlap.
    */
   const inFlight = useRef(new Set<string>());
+  /** How to re-issue each transfer, keyed by its id. A failed row's Retry
+   *  replays the same request; the backend's resume policy continues a
+   *  partial file instead of starting it over. */
+  const retryArgs = useRef(
+    new Map<string, { record: TransferRecovery; generation: number; key: string | null; persisted: boolean }>(),
+  );
+  const currentRecoveryKey = useRef<string | null>(null);
+  const loadedRecoveryKeys = useRef(new Set<string>());
+  const attempted = useRef(new Map<string, number>());
+  const recoveryStatus = useCallback((rows: Transfer[]) => {
+    const stored = new Map<string, Set<string>>();
+    const statuses = new Map<string, RecoveryStatus>();
+    for (const row of rows) {
+      const key = retryArgs.current.get(row.id)?.key;
+      if (key && !stored.has(key)) stored.set(key, new Set(readRecovery(key).map(({ id }) => id)));
+      if (!key || !stored.get(key)?.has(row.id)) {
+        statuses.set(row.id, "queueUnavailable");
+      } else if (row.checkpointAvailable === undefined) {
+        statuses.set(row.id, "checkpointPending");
+      } else if (!row.checkpointAvailable) {
+        statuses.set(row.id, "checkpointUnavailable");
+      } else {
+        statuses.set(row.id, row.direction === "download" ? "downloadCheckpoint" : "uploadCheckpoint");
+      }
+    }
+    return statuses;
+  }, []);
+  const remember = useCallback((
+    id: string, path: string, dir: string, direction: Transfer["direction"],
+    resumeId: string | undefined, generation: number, key: string | null, retryId?: string,
+    destinationName?: string,
+  ): void => {
+    const record = { id, path, dir, direction, resumeId: resumeId ?? id, savedAt: Date.now(), destinationName };
+    retryArgs.current.set(id, { record, generation, key, persisted: key !== null });
+    if (key) updateRecovery(key, retryId, record);
+    if (retryId) {
+      retryArgs.current.delete(retryId);
+      attempted.current.delete(retryId);
+    }
+  }, []);
   const claim = (op: string): boolean => {
     if (inFlight.current.has(op)) return false;
     inFlight.current.add(op);
@@ -235,8 +291,9 @@ export function useFiles(sessionId: string, enabled: boolean): FilesApi {
 
   // --------------------------------------------------------------- events
 
+  const listenEnabled = enabled || boundary;
   useEffect(() => {
-    if (!enabled) return;
+    if (!listenEnabled) return;
     let unlisten: (() => void) | undefined;
     let cancelled = false;
     void listenFiles((ev: FilesEventPayload) => {
@@ -251,11 +308,11 @@ export function useFiles(sessionId: string, enabled: boolean): FilesApi {
       cancelled = true;
       unlisten?.();
     };
-  }, [enabled, sessionId]);
+  }, [listenEnabled, sessionId]);
 
   // A finished transfer changes the remote (or local) directory: refresh the
   // affected pane once things go quiet rather than on every event.
-  const settledCount = transfers.filter((t) => t.state !== "running").length;
+  const settledCount = transfers.filter((t) => !isActiveTransfer(t)).length;
   const runningCount = transfers.length - settledCount;
 
   // ------------------------------------------------------------- listings
@@ -349,11 +406,27 @@ export function useFiles(sessionId: string, enabled: boolean): FilesApi {
   const connect = useCallback(
     async (config: FilesConnectConfig, acceptHostKey?: string): Promise<void> => {
       lastConfig.current = config;
+      const version = ++connectionVersion.current;
       setConn({ state: "connecting" });
       try {
         const outcome: FilesConnectOutcome = await filesConnect(sessionId, config, acceptHostKey);
+        if (version !== connectionVersion.current) return;
         switch (outcome.status) {
           case "connected":
+            currentRecoveryKey.current = boundary && profileId && outcome.peer
+              ? recoveryKey(profileId, outcome.peer) : null;
+            if (currentRecoveryKey.current && !loadedRecoveryKeys.current.has(currentRecoveryKey.current)) {
+              const key = currentRecoveryKey.current;
+              loadedRecoveryKeys.current.add(key);
+              const recovered = readRecovery(key).filter((record) => !retryArgs.current.has(record.id));
+              for (const record of recovered) {
+                retryArgs.current.set(record.id, { record, generation: version, key, persisted: true });
+              }
+              setTransfers((previous) => {
+                const ids = new Set(previous.map((row) => row.id));
+                return [...previous, ...recovered.filter((record) => !ids.has(record.id)).map(recoverTransfer)];
+              });
+            }
             connectedRef.current = true;
             setConn({
               state: "connected",
@@ -383,10 +456,11 @@ export function useFiles(sessionId: string, enabled: boolean): FilesApi {
             break;
         }
       } catch (err) {
+        if (version !== connectionVersion.current) return;
         setConn({ state: "error", message: describe(err) });
       }
     },
-    [sessionId, loadRemote],
+    [sessionId, loadRemote, profileId, boundary],
   );
 
   const acceptHostKey = useCallback(
@@ -397,12 +471,27 @@ export function useFiles(sessionId: string, enabled: boolean): FilesApi {
     [connect],
   );
 
-  const disconnect = useCallback((): void => {
+  const suspend = useCallback((): void => {
+    connectionVersion.current += 1;
+    remoteGeneration.current += 1;
     connectedRef.current = false;
-    void filesDisconnect(sessionId);
     setConn({ state: "idle" });
     setRemote(emptyPane());
-  }, [sessionId]);
+  }, []);
+
+  const disconnect = useCallback((keepCheckpoints = false): Promise<null> => {
+    if (!keepCheckpoints) {
+      for (const saved of retryArgs.current.values()) {
+        if (saved.key) updateRecovery(saved.key, saved.record.id);
+        saved.persisted = false;
+      }
+    }
+    suspend();
+    setTransfers((prev) => prev.map((transfer) => isActiveTransfer(transfer) || transfer.state === "interrupted"
+      ? { ...transfer, state: "cancelled", endedAt: Date.now() }
+      : transfer));
+    return filesDisconnect(sessionId, keepCheckpoints);
+  }, [sessionId, suspend]);
 
   // ------------------------------------------------------------- actions
 
@@ -462,35 +551,73 @@ export function useFiles(sessionId: string, enabled: boolean): FilesApi {
   }, []);
 
   const upload = useCallback(
-    async (localPaths: string[], remoteDir?: string): Promise<void> => {
+    async (localPaths: string[], remoteDir?: string, retryId?: string, newName?: string): Promise<boolean> => {
       const dir = remoteDir || remote.path;
-      if (!connectedRef.current || localPaths.length === 0 || !dir) return;
-      if (!claim("upload")) return;
+      if (!connectedRef.current || localPaths.length === 0 || !dir) return false;
+      if (!claim("upload")) return false;
+      const version = connectionVersion.current;
+      const key = currentRecoveryKey.current;
       try {
-        await filesUpload(sessionId, localPaths, dir);
+        const saved = boundary && retryId ? retryArgs.current.get(retryId)?.record : undefined;
+        const destinationName = newName ?? saved?.destinationName;
+        const resumeId = newName === undefined ? saved?.resumeId : undefined;
+        const ids = await filesUpload(sessionId, localPaths, dir, resumeId, destinationName);
+        ids.forEach((id, index) => {
+          // The shell returns one id per requested path, in request order. A
+          // row's Retry must replay only that row, not the whole batch.
+          remember(id, localPaths[index], dir, "upload", resumeId, version, key, boundary ? retryId : undefined,
+            destinationName);
+        });
+        const replaced = boundary && retryId && ids.length > 0;
+        setTransfers((prev) => recordQueuedTransfers(
+          replaced ? prev.filter((row) => row.id !== retryId) : prev,
+          ids, destinationName ? [destinationName] : localPaths, "upload",
+          boundary || (connectedRef.current && version === connectionVersion.current),
+        ));
+        return ids.length > 0;
       } catch (err) {
         setRemote((p) => ({ ...p, error: describe(err) }));
+        return false;
       } finally {
         release("upload");
       }
     },
-    [sessionId, remote.path],
+    [sessionId, remote.path, boundary, remember],
   );
 
   const download = useCallback(
-    async (remotePaths: string[], localDir?: string): Promise<void> => {
+    async (remotePaths: string[], localDir?: string, retryId?: string, newName?: string): Promise<boolean> => {
       const dir = localDir || local.path;
-      if (!connectedRef.current || remotePaths.length === 0 || !dir) return;
-      if (!claim("download")) return;
+      if (!connectedRef.current || remotePaths.length === 0 || !dir) return false;
+      if (!claim("download")) return false;
+      const version = connectionVersion.current;
+      const key = currentRecoveryKey.current;
       try {
-        await filesDownload(sessionId, remotePaths, dir);
+        const saved = boundary && retryId ? retryArgs.current.get(retryId)?.record : undefined;
+        const destinationName = newName ?? saved?.destinationName;
+        const resumeId = newName === undefined ? saved?.resumeId : undefined;
+        const ids = await filesDownload(sessionId, remotePaths, dir, resumeId, destinationName);
+        ids.forEach((id, index) => {
+          // One backend id per path; retrying a failed row must not restart
+          // every other file that shared the original request.
+          remember(id, remotePaths[index], dir, "download", resumeId, version, key, boundary ? retryId : undefined,
+            destinationName);
+        });
+        const replaced = boundary && retryId && ids.length > 0;
+        setTransfers((prev) => recordQueuedTransfers(
+          replaced ? prev.filter((row) => row.id !== retryId) : prev,
+          ids, destinationName ? [destinationName] : remotePaths, "download",
+          boundary || (connectedRef.current && version === connectionVersion.current),
+        ));
+        return ids.length > 0;
       } catch (err) {
         setLocal((p) => ({ ...p, error: describe(err) }));
+        return false;
       } finally {
         release("download");
       }
     },
-    [sessionId, local.path],
+    [sessionId, local.path, boundary, remember],
   );
 
   const mkdir = useCallback(
@@ -566,26 +693,85 @@ export function useFiles(sessionId: string, enabled: boolean): FilesApi {
 
   const cancel = useCallback(
     (transferId: string): void => {
+      const saved = retryArgs.current.get(transferId);
+      if (saved?.key) updateRecovery(saved.key, transferId);
+      if (saved) saved.persisted = false;
       void filesCancel(sessionId, transferId);
     },
     [sessionId],
   );
 
-  const clearFinished = useCallback((): void => {
-    setTransfers((prev) => prev.filter((t) => t.state === "running"));
+  const retry = useCallback(
+    (transferId: string): void => {
+      const saved = retryArgs.current.get(transferId);
+      if (!saved || (saved.key && saved.key !== currentRecoveryKey.current)) return;
+      const args = saved.record;
+      if (args.direction === "upload") void upload([args.path], args.dir, transferId);
+      else void download([args.path], args.dir, transferId);
+    },
+    [upload, download],
+  );
+
+  const retryAs = useCallback(async (id: string, name: string): Promise<boolean> => {
+    const saved = retryArgs.current.get(id);
+    if (!boundary || !saved || (saved.key && saved.key !== currentRecoveryKey.current)) return false;
+    const transfer = saved.record.direction === "upload" ? upload : download;
+    return transfer([saved.record.path], saved.record.dir, id, name);
+  }, [boundary, download, upload]);
+
+  const skipConflict = useCallback((id: string): void => {
+    const saved = retryArgs.current.get(id);
+    if (saved?.key) updateRecovery(saved.key, id);
+    retryArgs.current.delete(id);
+    attempted.current.delete(id);
+    setTransfers((prev) => prev.filter((row) => row.id !== id || !row.destinationConflict));
   }, []);
 
-  const active = useMemo(() => transfers.filter((t) => t.state === "running"), [transfers]);
+  useEffect(() => {
+    for (const row of transfers) {
+      const saved = retryArgs.current.get(row.id);
+      if (!saved?.key || !saved.persisted) continue;
+      if (row.state === "completed" || row.state === "failed") {
+        updateRecovery(saved.key, row.id);
+        saved.persisted = false;
+      } else if (isActiveTransfer(row) && Date.now() - saved.record.savedAt > 60_000) {
+        saved.record.savedAt = Date.now();
+        updateRecovery(saved.key, undefined, saved.record);
+      }
+    }
+  }, [transfers]);
+
+  useEffect(() => {
+    if (!boundary || !connected || !enabled) return;
+    const generation = connectionVersion.current;
+    for (const row of transfers) {
+      const saved = retryArgs.current.get(row.id);
+      if (!saved || !canAutoResume(row.state === "interrupted", saved.generation, generation,
+        attempted.current.get(row.id), inFlight.current.has(saved.record.direction),
+        !saved.key || saved.key === currentRecoveryKey.current)) continue;
+      attempted.current.set(row.id, generation);
+      retry(row.id);
+    }
+  }, [boundary, connected, enabled, transfers, retry, local.error, remote.error]);
+
+  const clearFinished = useCallback((): void => {
+    const waitingForIds = inFlight.current.has("upload") || inFlight.current.has("download");
+    setTransfers((prev) => prev.filter((t) => isActiveTransfer(t) || t.state === "interrupted" || (waitingForIds && !t.name)));
+  }, []);
+
+  const active = useMemo(() => transfers.filter((transfer) => transfer.name && isActiveTransfer(transfer)), [transfers]);
 
   return {
     conn,
     local,
     remote,
-    transfers,
+    transfers: transfers.filter((transfer) => transfer.name),
     active,
+    hasPendingRequest: () => inFlight.current.has("upload") || inFlight.current.has("download"),
     connect,
     acceptHostKey,
     disconnect,
+    suspend,
     navigate,
     goUp,
     refresh,
@@ -600,51 +786,91 @@ export function useFiles(sessionId: string, enabled: boolean): FilesApi {
     rename,
     remove,
     cancel,
+    retry,
+    retryAs,
+    skipConflict,
+    recoveryStatus,
     clearFinished,
   };
 }
 
 /** Reduce one `files://event` into the queue. Exported for tests. */
-export function applyEvent(prev: Transfer[], ev: FilesEventPayload): Transfer[] {
-  switch (ev.type) {
-    case "started": {
-      const row: Transfer = {
-        id: ev.id,
-        name: ev.name,
-        direction: ev.direction,
-        total: ev.total,
-        transferred: 0,
-        bytesPerSec: 0,
-        state: "running",
-        error: null,
-        startedAt: Date.now(),
-        endedAt: null,
-      };
-      return [row, ...prev.filter((t) => t.id !== ev.id)];
+export function isActiveTransfer(transfer: Transfer): boolean {
+  return transfer.state === "queued" || transfer.state === "running";
+}
+
+function emptyTransfer(id: string): Transfer {
+  return {
+    id, name: "", direction: "upload", total: 0, transferred: 0, bytesPerSec: 0,
+    state: "queued", error: null, startedAt: Date.now(), endedAt: null,
+  };
+}
+
+function recoverTransfer(record: TransferRecovery): Transfer {
+  return {
+    ...emptyTransfer(record.id),
+    direction: record.direction,
+    name: record.destinationName ?? (record.path.split(/[/\\]/).filter(Boolean).at(-1) ?? record.path),
+    state: "interrupted",
+  };
+}
+
+export function recordQueuedTransfers(
+  previous: Transfer[], ids: string[], paths: string[], direction: Transfer["direction"], connected = true,
+): Transfer[] {
+  const byId = new Map(previous.map((row) => [row.id, row]));
+  const added = ids.map((id, index): Transfer => {
+    const row = byId.get(id) ?? emptyTransfer(id);
+    const path = paths[index] ?? "";
+    const name = path.split(/[/\\\\]/).filter(Boolean).at(-1) ?? "";
+    const result: Transfer = { ...row, name: row.name || name, direction };
+    if (!connected && isActiveTransfer(result)) {
+      return { ...result, state: "cancelled", endedAt: Date.now() };
     }
+    return result;
+  });
+  const accepted = new Set(ids);
+  return [...added, ...previous.filter((row) => !accepted.has(row.id))];
+}
+
+export function applyEvent(prev: Transfer[], ev: FilesEventPayload): Transfer[] {
+  const existing = prev.find((row) => row.id === ev.id);
+  const row = existing ?? emptyTransfer(ev.id);
+  // An older started/progress event must not reopen a settled row.
+  if (!isActiveTransfer(row) && (ev.type === "started" || ev.type === "progress")) return prev;
+  let next: Transfer;
+  switch (ev.type) {
+    case "started":
+      next = { ...row, name: ev.name, direction: ev.direction, total: ev.total, state: "running" };
+      break;
     case "progress":
-      return prev.map((t) =>
-        t.id === ev.id
-          ? { ...t, transferred: ev.transferred, total: ev.total, bytesPerSec: ev.bytesPerSec }
-          : t,
-      );
+      next = { ...row, transferred: ev.transferred, total: ev.total, bytesPerSec: ev.bytesPerSec, state: "running" };
+      break;
     case "completed":
-      return prev.map((t) =>
-        t.id === ev.id
-          ? { ...t, state: "completed", transferred: t.total, endedAt: Date.now() }
-          : t,
-      );
+      next = { ...row, state: "completed", transferred: row.total, endedAt: Date.now() };
+      break;
     case "failed":
-      return prev.map((t) =>
-        t.id === ev.id ? { ...t, state: "failed", error: ev.error, endedAt: Date.now() } : t,
-      );
+      next = { ...row, state: "failed", error: ev.error, endedAt: Date.now() };
+      break;
+    case "destination-conflict":
+      next = { ...row, name: ev.name, direction: ev.direction, state: "failed", destinationConflict: true, endedAt: Date.now() };
+      break;
+    case "interrupted":
+      next = { ...row, state: "interrupted", error: ev.error, endedAt: Date.now() };
+      break;
+    case "restarted":
+      next = { ...row, restarted: true };
+      break;
+    case "checkpoint":
+      next = { ...row, checkpointAvailable: ev.available };
+      break;
     case "cancelled":
-      return prev.map((t) =>
-        t.id === ev.id ? { ...t, state: "cancelled", endedAt: Date.now() } : t,
-      );
+      next = { ...row, state: "cancelled", endedAt: Date.now() };
+      break;
     default:
       return prev;
   }
+  return existing ? prev.map((item) => item.id === ev.id ? next : item) : [next, ...prev];
 }
 
 function describe(err: unknown): string {

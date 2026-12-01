@@ -598,17 +598,20 @@ fn build(app: &AppHandle, lang: Lang) -> tauri::Result<(Menu<Wry>, SessionMenu)>
         builder = builder.item(&app_menu);
     }
 
+    // A native accelerator is claimed by the OS before the webview receives a
+    // keydown. Ctrl+N/T are what a remote browser or editor uses for a new
+    // window/tab; keeping them here steals those chords from EVERY remote
+    // session for the life of the app. On macOS Cmd+N/T are expected and a
+    // WKWebView relies on the menu, so keep them there only.
+    let new_host = MenuItemBuilder::with_id("menu:new-host", t.new_host);
+    #[cfg(target_os = "macos")]
+    let new_host = new_host.accelerator("CmdOrCtrl+N");
+    let quick_connect = MenuItemBuilder::with_id("menu:quick-connect", t.quick_connect);
+    #[cfg(target_os = "macos")]
+    let quick_connect = quick_connect.accelerator("CmdOrCtrl+T");
     let file = SubmenuBuilder::new(app, t.file)
-        .item(
-            &MenuItemBuilder::with_id("menu:new-host", t.new_host)
-                .accelerator("CmdOrCtrl+N")
-                .build(app)?,
-        )
-        .item(
-            &MenuItemBuilder::with_id("menu:quick-connect", t.quick_connect)
-                .accelerator("CmdOrCtrl+T")
-                .build(app)?,
-        )
+        .item(&new_host.build(app)?)
+        .item(&quick_connect.build(app)?)
         .separator()
         .close_window()
         .build()?;
@@ -629,11 +632,17 @@ fn build(app: &AppHandle, lang: Lang) -> tauri::Result<(Menu<Wry>, SessionMenu)>
         .undo()
         .redo()
         .separator()
-        .cut()
-        .copy()
-        .paste()
-        .select_all()
-        .build()?;
+        .cut();
+    // On Windows the predefined Copy/Paste items carry the Ctrl+C/V
+    // accelerators. The OS claims them before WebView2 ever sees the keydown,
+    // so a user trying to paste into a session copied LOCALLY instead — and a
+    // paste chord never reached the remote. On macOS they are required: a
+    // WKWebView cannot perform Cmd+C/V without them. Keep them only there.
+    #[cfg(not(target_os = "macos"))]
+    let edit = edit;
+    #[cfg(target_os = "macos")]
+    let edit = edit.copy().paste();
+    let edit = edit.select_all().build()?;
 
     let connection = SubmenuBuilder::new(app, t.connection)
         .item(&MenuItemBuilder::with_id("menu:connect", t.connect).build(app)?)
@@ -698,8 +707,9 @@ fn build(app: &AppHandle, lang: Lang) -> tauri::Result<(Menu<Wry>, SessionMenu)>
         .build()?;
     gated_menus.push(pointers.clone());
 
+    // No accelerator: Ctrl+Shift+M is a chord remote applications use, and a
+    // native item would claim it before the session's webview ever saw it.
     let toggle_toolbar = MenuItemBuilder::with_id("menu:toggle-toolbar", t.toggle_toolbar)
-        .accelerator("CmdOrCtrl+Shift+M")
         .enabled(false)
         .build(app)?;
 
@@ -1164,7 +1174,7 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
                     let _ = app.emit_to("main", "menu://action", payload);
                 }
                 None => {
-                    let _ = app.emit("menu://action", payload);
+                    tracing::warn!("a menu action arrived with no focused window; ignored");
                 }
             }
         }
@@ -1182,7 +1192,7 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
                     let _ = app.emit_to(window.label(), "menu://action", payload);
                 }
                 None => {
-                    let _ = app.emit("menu://action", payload);
+                    tracing::warn!("a menu action arrived with no focused window; ignored");
                 }
             }
         }

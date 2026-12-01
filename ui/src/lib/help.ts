@@ -15,7 +15,16 @@ export function isLegacyInvitation(text: string): boolean {
 
 /** A nine-digit device number, which is a different thing from a help code. */
 export function isDeviceNumber(text: string): boolean {
-  return /^\d{9}$/.test(compact(text));
+  return normalizeDeviceNumber(text) !== null;
+}
+
+export function normalizeDeviceNumber(text: string): string | null {
+  const digits = text
+    .replace(/[\s.\u061c\u200e\u200f\u2066-\u2069-]/g, "")
+    .replace(/[\u0660-\u0669\u06f0-\u06f9]/g, (digit) =>
+      String(digit.charCodeAt(0) & 0xf),
+    );
+  return /^\d{9}$/.test(digits) ? digits : null;
 }
 
 function compact(text: string): string {
@@ -46,6 +55,18 @@ export function helpCodeFromText(text: string): string {
 /** Whether this looks like a code we can send to the registry. */
 export function looksLikeHelpCode(text: string): boolean {
   return /^[0-9A-Za-z_-]{6,32}$/.test(helpCodeFromText(text));
+}
+
+export function classifyBoundaryTarget(text: string): "machine" | "invite" | null {
+  const value = text.trim();
+  if (isDeviceNumber(value) || /^[0-9a-f]{64}$/i.test(value)) return "machine";
+  // A shared `oraxdesk://join/250739098` link carries a DEVICE NUMBER, not a
+  // short help code. Sending it to resolve_code made a perfectly good shared
+  // link fail as an unknown code.
+  if (/^oraxdesk:\/\//i.test(value) && isDeviceNumber(helpCodeFromText(value))) {
+    return "machine";
+  }
+  return isLegacyInvitation(value) || looksLikeHelpCode(value) ? "invite" : null;
 }
 
 /** The `oraxdesk://` link a host can send instead of reading twelve digits. */

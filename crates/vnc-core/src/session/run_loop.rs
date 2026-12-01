@@ -29,6 +29,7 @@ use crate::types::{
     encoding, ClientCommand, DecodedRect, PixelFormat, QualityPreset, QualitySettings, Rect,
     ServerCapabilities, SessionEvent, SessionStats,
 };
+use remote_core::pump::{stats_interval, LivenessProbe, StatsWindow};
 use vnc_transport::BoxedStream;
 
 use super::connection::{pixel_format_for, RunOutcome, SessionSettings};
@@ -39,9 +40,9 @@ use super::emit;
 ///
 /// One budget for both probe shapes: the Fence probe (`probe`), and — on a
 /// Fence-less server — the one-pixel probe streak anchored at
-/// `probe_unanswered_since`. Both are messages the server's RFB loop must
+/// `LivenessProbe::deadline_anchor`. Both are messages the server's RFB loop must
 /// answer; silence past the budget is a wedged loop, not a quiet desktop.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const PROBE_TIMEOUT: Duration = remote_core::pump::PROBE_TIMEOUT;
 
 /// How often the stats/observation tick runs.
 ///
@@ -49,7 +50,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// `tokio::time::interval` in `run`, and the mid-update overdue test in
 /// `read_framebuffer_update` that keeps the observation running while a long
 /// update streams (see `maybe_tick_mid_update`).
-const TICK_INTERVAL: Duration = Duration::from_secs(1);
+const TICK_INTERVAL: Duration = remote_core::pump::STATS_TICK;
 
 /// Hard ceiling on one update's decoded bytes.
 ///
@@ -104,13 +105,13 @@ const PROBE_IDLE: Duration = Duration::from_millis(300);
 /// Abandon an unanswered no-Fence probe after this, so one lost answer does
 /// not stop the reading updating for the rest of the session.
 ///
-/// Abandoning here means only the ANSWER clock (`probe_request_at`) is
+/// Abandoning here means only the ANSWER clock (`LivenessProbe::answer_clock`) is
 /// forgotten so the re-send can time a fresh round trip. It is NOT a
 /// verdict on the peer: the dead-peer deadline is anchored separately at
-/// `probe_unanswered_since` and deliberately does not reset here, so probes
+/// `LivenessProbe::deadline_anchor` and deliberately does not reset here, so probes
 /// may keep being re-sent every streak while one unanswered streak still
 /// reaches [`PROBE_TIMEOUT`].
-const PROBE_STALE: Duration = Duration::from_secs(5);
+const PROBE_STALE: Duration = remote_core::pump::PROBE_STALE;
 
 /// Weight of a new sample in the reported round trip. Even a well-timed
 /// probe carries the server's own scheduling delay, so a single sample is
@@ -121,24 +122,19 @@ const RTT_SMOOTHING: f32 = 0.3;
 /// may round a request out to a small tile, so this is not exactly 1.
 const PROBE_ANSWER_MAX_AREA: usize = 16 * 16;
 
-/// Consecutive one-pixel probes answered with a repaint of at least half the
-/// screen before the probe is switched off for the rest of the session.
-///
-/// Measured on a Windows TightVNC-family server (1920x1080, no Fence): every
-/// non-incremental request, however small, came back as the whole desktop in
-/// 136 rects, 3.7 MB decoded, and the pipelined incremental request behind it
-/// was answered with the whole desktop a second time. With the probe going
-/// out every quiet second that was two full-screen repaints a second on a
-/// still text screen, each one costing the webview about 100 ms of JPEG
-/// decode on the thread that also has to notice the next keystroke. Typing
-/// into a terminal on a LAN felt like typing over a satellite link, and the
-/// round-trip readout the probe exists for was wrong anyway, since a full
-/// repaint is not the answer to a one-pixel question. The passive readout
-/// (`passive_rtt`) carries the figure once the probe is off.
-///
-/// Two strikes rather than one, so a window that genuinely opened at the
-/// moment a probe went out does not switch the readout off for good.
-const PROBE_FULL_REPAINT_STRIKES: u8 = 2;
+// The strike rule and its 10-second budget now live in
+// `remote_core::pump::LivenessProbe`; this is the measurement behind it.
+// Measured on a Windows TightVNC-family server (1920x1080, no Fence): every
+// non-incremental request, however small, came back as the whole desktop in
+// 136 rects, 3.7 MB decoded, and the pipelined incremental request behind it
+// was answered with the whole desktop a second time. With the probe going
+// out every quiet second that was two full-screen repaints a second on a
+// still text screen, each one costing the webview about 100 ms of JPEG
+// decode on the thread that also has to notice the next keystroke. Typing
+// into a terminal on a LAN felt like typing over a satellite link, and the
+// round-trip readout the probe exists for was wrong anyway, since a full
+// repaint is not the answer to a one-pixel question. The passive readout
+// (`passive_rtt`) carries the figure once the probe is off.
 
 /// Longest gap between finishing one update and the arrival of the next
 /// update's header that still counts as a "busy streak", for the passive
@@ -570,20 +566,12 @@ pub(crate) struct RunLoop {
 
     // stats
     bytes_counter: Arc<AtomicU64>,
-    last_bytes: u64,
     /// Bytes written to the transport, incremented by [`CountingWriter`], /// the TX mirror of `bytes_counter`.
     sent_counter: Arc<AtomicU64>,
-    last_sent: u64,
     frames_since_tick: u32,
     rects_decoded: u64,
     decode_ms_tick: f32,
-    /// When the last stats tick actually ran, so per-second rates can divide
-    /// by the REAL elapsed time rather than assume exactly 1 s.
-    /// `MissedTickBehavior::Skip` makes the interval unbounded whenever one
-    /// update blocks the select loop past a tick, understating throughput
-    /// and fps whenever that happens (dividing a full second's worth of
-    /// bytes by an interval that was actually several seconds long).
-    last_tick_at: Option<Instant>,
+    stats_window: StatsWindow,
     /// Highest stall-anchored burst rate (bits/sec) [`CountingReader`]
     /// measured since the last tick, or 0 if none completed. This is a lower
     /// bound on link capacity regardless of how slowly the server encoded
@@ -608,43 +596,17 @@ pub(crate) struct RunLoop {
     alr_restore_pending: bool,
     current_encoding: i32,
     rtt_ms: f32,
-    /// Outstanding RTT probe for a server with no Fence support: when the
-    /// answering update arrives, the round trip is the elapsed time.
-    ///
-    /// The Fence probe below is exact but needs the extension, and the
-    /// libvncserver family (x11vnc among them) does not implement it, so
-    /// every such session reported a flat 0 ms forever. A non-incremental
-    /// request for a single pixel is the universal equivalent: every RFB
-    /// server must answer one, and one pixel costs nothing.
-    probe_request_at: Option<Instant>,
-    /// When the first still-unanswered one-pixel probe of the current streak
-    /// went out.
-    ///
-    /// `probe_request_at` above is deliberately forgotten at
-    /// [`PROBE_STALE`] so one lost answer cannot poison the round-trip
-    /// readout, and the re-send times its own attempt from scratch. But
-    /// forgetting must not mean giving up: a server whose RFB loop has
-    /// wedged while its kernel still ACKs keepalives answers nothing, and a
-    /// re-send loop with no anchor that never moves is the connected-state
-    /// twin of the mid-connect failure `connect_deadline` was added to end
-    /// in remote-core's options ("went quiet ... no error, no timeout, no
-    /// reconnect attempt"). This is that anchor: armed with the FIRST probe
-    /// of a streak, cleared by the next update header (any answer is proof
-    /// of life), and past [`PROBE_TIMEOUT`] the session ends with
-    /// `VncError::Timeout`, which the supervisor classifies as transient.
-    probe_unanswered_since: Option<Instant>,
+    /// The one-pixel liveness probe: answer clock, dead streak anchor, strike
+    /// count and disabling rule. The shared state machine lives in
+    /// `remote_core::pump::LivenessProbe` so RFB and RDP cannot drift on the
+    /// re-send or timeout rules.
+    liveness: LivenessProbe,
     /// When the one-pixel probe last produced a sample. The probe needs a
     /// quiet screen, so on a busy desktop its reading can be minutes old;
     /// past `RTT_SAMPLE_FRESH` the passive readout takes over.
     probe_sample_at: Option<Instant>,
-    /// Consecutive one-pixel probes answered with at least half the screen.
-    /// See [`PROBE_FULL_REPAINT_STRIKES`].
-    probe_full_answers: u8,
-    /// The one-pixel probe is off for the rest of this session because the
-    /// server answers it with a full repaint. See
-    /// [`PROBE_FULL_REPAINT_STRIKES`].
-    probe_disabled: bool,
-    /// Outstanding fence RTT probe: (payload id, send time).
+    /// Outstanding fence RTT probe: (payload id, send time). Fences are RFB
+    /// specific, so this stays local.
     probe: Option<(u64, Instant)>,
     /// When the currently outstanding pipelined incremental
     /// FramebufferUpdateRequest went out, for the passive round-trip readout.
@@ -787,13 +749,11 @@ impl RunLoop {
             resize_reapplied: false,
             priming_update_pending: true,
             bytes_counter,
-            last_bytes: 0,
             sent_counter,
-            last_sent: 0,
             frames_since_tick: 0,
             rects_decoded: 0,
             decode_ms_tick: 0.0,
-            last_tick_at: None,
+            stats_window: StatsWindow::default(),
             link_peak,
             lossy_damage: Rect::new(0, 0, 0, 0),
             last_update_at: None,
@@ -802,11 +762,8 @@ impl RunLoop {
             current_encoding: encoding::RAW,
             rtt_ms: 0.0,
             probe: None,
-            probe_request_at: None,
-            probe_unanswered_since: None,
+            liveness: LivenessProbe::default(),
             probe_sample_at: None,
-            probe_full_answers: 0,
-            probe_disabled: false,
             pipelined_request_at: None,
             decode_ms_since_request: 0.0,
             last_update_done_at: None,
@@ -856,9 +813,7 @@ impl RunLoop {
         commands: &mut mpsc::Receiver<ClientCommand>,
         cancel: &CancellationToken,
     ) -> Result<RunOutcome> {
-        let mut stats_tick = tokio::time::interval(TICK_INTERVAL);
-        stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        stats_tick.reset(); // don't fire immediately
+        let mut stats_tick = stats_interval();
 
         loop {
             let step = tokio::select! {
@@ -1113,14 +1068,14 @@ impl RunLoop {
         // round trip and not the time spent decoding what came back. Whether
         // this update is really the probe's answer is decided once its size
         // is known, after the rect loop below.
-        let probe_sent = self.probe_request_at.take();
+        let probe_sent = self.liveness.take_answer_clock();
         // Any update header is the server's RFB loop answering us, whether it
         // is the probe's answer or damage that merely spoils the probe's
         // timing — and even a quiet desktop answers the probe with a
         // zero-rect update. So the dead-peer streak ends here, on proof of
         // life, and only an update that never arrives can reach the
         // PROBE_TIMEOUT deadline in `tick`.
-        self.probe_unanswered_since = None;
+        self.liveness.clear_deadline();
         self.record_passive_rtt(header_at);
         let primed_before = !self.priming_update_pending;
 
@@ -1324,20 +1279,20 @@ impl RunLoop {
                     sample
                 };
                 self.probe_sample_at = Some(Instant::now());
-                self.probe_full_answers = 0;
+                self.liveness.note_answer(false);
             } else {
                 tracing::trace!(area = damage.area(), "rtt probe spoiled by real damage");
                 // A spoiled probe is usually a coincidence. A spoiled probe
                 // whose "answer" is most of the screen, twice running, is a
                 // server that repaints everything for any non-incremental
                 // request, and every further probe would cost the person
-                // two whole screens a second (see PROBE_FULL_REPAINT_STRIKES).
+                // two whole screens a second (see the shared strike rule in
+                // `remote_core::pump`).
                 let screen = (self.fb_width as usize * self.fb_height as usize).max(1);
                 if damage.area() * 2 >= screen {
-                    self.probe_full_answers = self.probe_full_answers.saturating_add(1);
-                    if self.probe_full_answers >= PROBE_FULL_REPAINT_STRIKES && !self.probe_disabled
-                    {
-                        self.probe_disabled = true;
+                    let already_disabled = self.liveness.disabled();
+                    self.liveness.note_answer(true);
+                    if !already_disabled && self.liveness.disabled() {
                         tracing::info!(
                             area = damage.area(),
                             "server answers a one-pixel non-incremental request with a full \
@@ -1345,7 +1300,7 @@ impl RunLoop {
                         );
                     }
                 } else {
-                    self.probe_full_answers = 0;
+                    self.liveness.note_answer(false);
                 }
             }
         }
@@ -1966,10 +1921,23 @@ impl RunLoop {
                     self.pending_outcome = Some(RunOutcome::UserDisconnect);
                     return Ok(());
                 }
-                other => self.deferred_cmds.push(other),
+                other => self.defer_command(other),
             }
         }
         Ok(())
+    }
+
+    /// Hold a mid-update command without letting the vector grow without
+    /// bound for the whole duration of a slow or hostile update. The values
+    /// that matter are idempotent settings: a later one supersedes an earlier
+    /// one, so keeping the LAST of each is the correct coalescing, not a loss.
+    fn defer_command(&mut self, cmd: ClientCommand) {
+        use std::mem::discriminant;
+        if self.deferred_cmds.len() >= remote_core::pump::COMMAND_QUEUE {
+            self.deferred_cmds
+                .retain(|held| discriminant(held) != discriminant(&cmd));
+        }
+        self.deferred_cmds.push(cmd);
     }
 
     /// Charge the time spent inside the update being read up to `now`.
@@ -2034,7 +2002,7 @@ impl RunLoop {
         events: &mpsc::Sender<SessionEvent>,
     ) -> Result<()> {
         let now = Instant::now();
-        let since = match self.last_tick_at {
+        let since = match self.stats_window.last_tick() {
             Some(prev) => now.saturating_duration_since(prev),
             // Nothing has ticked yet on this connection, so measure from when
             // the run loop started rather than firing on the first rect.
@@ -2112,7 +2080,7 @@ impl RunLoop {
                             self.pending_outcome = Some(RunOutcome::UserDisconnect);
                             return Ok(());
                         }
-                        other => self.deferred_cmds.push(other),
+                        other => self.defer_command(other),
                     }
                 }
             }
@@ -2169,10 +2137,15 @@ impl RunLoop {
                 }
                 // The clipboard layer returns the message BODY; the
                 // ClientCutText (6) type byte is ours to prepend.
+                let extended = self.clipboard.extended_supported();
                 let body = crate::clipboard::encode_client_cut_text(&self.clipboard, &text);
                 let mut msg = Vec::with_capacity(1 + body.len());
                 msg.push(messages::client_msg::CLIENT_CUT_TEXT);
                 msg.extend_from_slice(&body);
+                // Clipboard sends are rare, so this is always logged: the only
+                // proof a paste reached the wire, without turning on the whole
+                // protocol trace.
+                tracing::info!(bytes = body.len(), extended, "TX ClientCutText");
                 self.send(&msg).await?;
             }
             ClientCommand::ClipboardRequest { formats } => {
@@ -2453,6 +2426,18 @@ impl RunLoop {
         self.send(&guard).await?;
         let msg = messages::set_pixel_format(&new_pf);
         self.send(&msg).await?;
+        // A server that answers fences drains this in order and it never
+        // grows. A server that never answers would grow it on every quality
+        // change for the life of the session — so cap it, and start over
+        // (late responses then take the "unmatched" path below, which is a
+        // warning, not a leak).
+        if self.pending_pf.len() >= 8 {
+            tracing::warn!(
+                "pixel-format fences unanswered; dropping {} stale entries",
+                self.pending_pf.len()
+            );
+            self.pending_pf.clear();
+        }
         self.pending_pf.push_back(new_pf);
         self.colour_map_since_pf = false;
         // Everything on screen is stale once the switch lands; the redraw
@@ -2655,26 +2640,12 @@ impl RunLoop {
     /// behaviour: `tick` can afford to wait for room in the event channel,
     /// the mid-update path must keep servicing input while it waits.
     fn observe_tick(&mut self, settings: &SessionSettings, now: Instant) -> SessionStats {
-        // The tick timer assumes exactly 1 s between fires, but
-        // `MissedTickBehavior::Skip` (see `run`) makes the interval
-        // unbounded whenever one update blocks the select loop past a tick:
-        // dividing by the REAL elapsed time keeps throughput/fps correct
-        // instead of understating them whenever that happens. The same
-        // division is what makes a mid-update observation honest, since it
-        // fires whenever the update loop gets round to it rather than on a
-        // 1 s boundary.
-        let dt_s = match self.last_tick_at {
-            Some(prev) => now.saturating_duration_since(prev).as_secs_f64().max(1e-3),
-            None => 1.0,
-        };
-        self.last_tick_at = Some(now);
-
         let total = self.bytes_counter.load(Ordering::Relaxed);
-        let delta = total - self.last_bytes;
-        self.last_bytes = total;
         let total_sent = self.sent_counter.load(Ordering::Relaxed);
-        let delta_sent = total_sent - self.last_sent;
-        self.last_sent = total_sent;
+        let rates = self
+            .stats_window
+            .sample(now, total, total_sent, self.frames_since_tick);
+        let dt_s = rates.elapsed_secs;
 
         // Fraction of the tick spent inside FramebufferUpdate handling. The
         // clamp guards the one case where the accounting can exceed the
@@ -2688,9 +2659,9 @@ impl RunLoop {
             rtt_ms,
             rtt_source,
             server_duty_cycle: duty,
-            throughput_bps: delta as f64 * 8.0 / dt_s,
-            throughput_up_bps: delta_sent as f64 * 8.0 / dt_s,
-            fps: (self.frames_since_tick as f64 / dt_s) as f32,
+            throughput_bps: rates.received_bps,
+            throughput_up_bps: rates.sent_bps,
+            fps: rates.fps,
             decode_ms: if self.frames_since_tick > 0 {
                 self.decode_ms_tick / self.frames_since_tick as f32
             } else {
@@ -2798,11 +2769,9 @@ impl RunLoop {
         // quiet desktop is never mistaken for a dead peer; only a wedged RFB
         // loop (kernel still ACKing, nothing decoding) stays silent past the
         // budget. The anchor is the first unanswered probe of the streak and
-        // the PROBE_STALE re-send does not move it (see `probe_unanswered_since`).
-        if let Some(since) = self.probe_unanswered_since {
-            if since.elapsed() > PROBE_TIMEOUT {
-                return Err(VncError::Timeout);
-            }
+        // the PROBE_STALE re-send does not move it (see `LivenessProbe`).
+        if self.liveness.is_dead(Instant::now()) {
+            return Err(VncError::Timeout);
         }
 
         let now = Instant::now();
@@ -2867,24 +2836,21 @@ impl RunLoop {
         } else {
             // No Fence: time a one-pixel non-incremental request instead.
             if self
-                .probe_request_at
+                .liveness
+                .answer_clock()
                 .is_some_and(|t| t.elapsed() > PROBE_STALE)
             {
-                self.probe_request_at = None;
+                self.liveness.forget_answer_clock();
             }
             let quiet = self
                 .last_update_at
                 .is_none_or(|t| t.elapsed() >= PROBE_IDLE);
-            if self.probe_request_at.is_none() && quiet && !self.probe_disabled {
+            if self.liveness.answer_clock().is_none() && quiet && !self.liveness.disabled() {
                 let msg = messages::framebuffer_update_request(false, Rect::new(0, 0, 1, 1));
                 self.send(&msg).await?;
-                self.probe_request_at = Some(Instant::now());
-                // Armed with the FIRST probe of a streak only: the
-                // PROBE_STALE re-send above restarts the answer clock but
-                // must not restart the dead-peer budget, or a peer that
-                // never answers would be re-probed forever (see
-                // `probe_unanswered_since`).
-                self.probe_unanswered_since.get_or_insert(Instant::now());
+                // Arms the dead-peer streak with the FIRST probe only; a stale
+                // re-send above restarts the answer clock but not this anchor.
+                self.liveness.note_sent(Instant::now());
             }
         }
 
@@ -3604,7 +3570,8 @@ mod pacing_tests {
     /// apply.
     fn saturated_window(rl: &mut RunLoop, settings: &SessionSettings) {
         let now = Instant::now();
-        rl.last_tick_at = Some(now - Duration::from_secs(1));
+        rl.stats_window
+            .sample(now - Duration::from_secs(1), 0, 0, 0);
         rl.update_busy_tick = Duration::from_secs(1);
         rl.link_peak.store(50_000_000, Ordering::Relaxed);
         let _ = rl.observe_tick(settings, now);
@@ -3785,7 +3752,7 @@ mod pacing_tests {
     ) {
         let (events, _events_rx) = mpsc::channel(8);
         let (_cmd_tx, mut commands) = mpsc::channel(8);
-        rl.probe_request_at = Some(Instant::now());
+        rl.liveness.note_resent(Instant::now());
         server
             .write_all(&copy_rect_update(damage))
             .await
@@ -3810,7 +3777,7 @@ mod pacing_tests {
         let (events, _events_rx) = mpsc::channel(8);
         let (_cmd_tx, mut commands) = mpsc::channel(8);
         rl.last_update_at = None;
-        rl.probe_request_at = None;
+        rl.liveness.forget_answer_clock();
         rl.tick(settings, &events, &mut commands)
             .await
             .expect("tick");
@@ -3844,7 +3811,7 @@ mod pacing_tests {
 
         answer_probe(&mut rl, &mut server, &mut settings, whole).await;
         assert!(
-            !rl.probe_disabled,
+            !rl.liveness.disabled(),
             "one full repaint could be a coincidence"
         );
         let sent = tick_on_a_quiet_screen(&mut rl, &mut server, &mut settings).await;
@@ -3855,7 +3822,7 @@ mod pacing_tests {
 
         answer_probe(&mut rl, &mut server, &mut settings, whole).await;
         assert!(
-            rl.probe_disabled,
+            rl.liveness.disabled(),
             "two full repaints in a row is the server's policy"
         );
         let sent = tick_on_a_quiet_screen(&mut rl, &mut server, &mut settings).await;
@@ -3876,8 +3843,8 @@ mod pacing_tests {
         for _ in 0..4 {
             answer_probe(&mut rl, &mut server, &mut settings, corner).await;
         }
-        assert_eq!(rl.probe_full_answers, 0);
-        assert!(!rl.probe_disabled);
+        assert_eq!(rl.liveness.full_answers(), 0);
+        assert!(!rl.liveness.disabled());
         let sent = tick_on_a_quiet_screen(&mut rl, &mut server, &mut settings).await;
         assert!(sent.contains(&probe()), "{sent:?}");
     }
@@ -3895,10 +3862,10 @@ mod pacing_tests {
             Rect::new(0, 0, 640, 480),
         )
         .await;
-        assert_eq!(rl.probe_full_answers, 1);
+        assert_eq!(rl.liveness.full_answers(), 1);
         answer_probe(&mut rl, &mut server, &mut settings, Rect::new(0, 0, 1, 1)).await;
-        assert_eq!(rl.probe_full_answers, 0);
-        assert!(!rl.probe_disabled);
+        assert_eq!(rl.liveness.full_answers(), 0);
+        assert!(!rl.liveness.disabled());
     }
 
     // -----------------------------------------------------------------------
@@ -3923,12 +3890,13 @@ mod pacing_tests {
         let sent = tick_on_a_quiet_screen(&mut rl, &mut server, &mut settings).await;
         assert!(sent.contains(&probe()), "{sent:?}");
         assert!(
-            rl.probe_unanswered_since.is_some(),
+            rl.liveness.deadline_anchor().is_some(),
             "the first probe of a streak arms the deadline"
         );
 
         // ...and the answer never comes, for longer than the budget.
-        rl.probe_unanswered_since = Some(Instant::now() - PROBE_TIMEOUT - Duration::from_secs(1));
+        rl.liveness
+            .arm_deadline(Instant::now() - PROBE_TIMEOUT - Duration::from_secs(1));
         let err = rl
             .tick(&mut settings, &events, &mut commands)
             .await
@@ -3950,11 +3918,12 @@ mod pacing_tests {
         let (_cmd_tx, mut commands) = mpsc::channel(8);
 
         tick_on_a_quiet_screen(&mut rl, &mut server, &mut settings).await;
-        assert!(rl.probe_unanswered_since.is_some());
+        assert!(rl.liveness.deadline_anchor().is_some());
 
         // The budget has already run out when the server's answer — an
         // update with nothing in it — finally arrives.
-        rl.probe_unanswered_since = Some(Instant::now() - PROBE_TIMEOUT - Duration::from_secs(1));
+        rl.liveness
+            .arm_deadline(Instant::now() - PROBE_TIMEOUT - Duration::from_secs(1));
         server
             .write_all(&[0u8, 0, 0])
             .await
@@ -3968,7 +3937,7 @@ mod pacing_tests {
         .await
         .expect("read the empty update");
         assert!(
-            rl.probe_unanswered_since.is_none(),
+            rl.liveness.deadline_anchor().is_none(),
             "any update header is the peer's RFB loop answering"
         );
 
@@ -3992,24 +3961,30 @@ mod pacing_tests {
 
         tick_on_a_quiet_screen(&mut rl, &mut server, &mut settings).await;
         let anchor = rl
-            .probe_unanswered_since
+            .liveness
+            .deadline_anchor()
             .expect("the first probe arms the deadline");
 
         // The answer clock is stale and the peer still silent: the probe is
         // re-sent, but the anchor stays where the streak began.
-        rl.probe_request_at = Some(Instant::now() - PROBE_STALE - Duration::from_secs(1));
+        rl.liveness
+            .note_resent(Instant::now() - PROBE_STALE - Duration::from_secs(1));
         rl.tick(&mut settings, &events, &mut commands)
             .await
             .expect("tick");
         assert_eq!(
-            rl.probe_unanswered_since,
+            rl.liveness.deadline_anchor(),
             Some(anchor),
             "the re-send must not move the deadline"
         );
-        assert!(rl.probe_request_at.is_some(), "the stale probe is re-sent");
+        assert!(
+            rl.liveness.answer_clock().is_some(),
+            "the stale probe is re-sent"
+        );
 
         // Once the FIRST probe's budget is spent, the session ends.
-        rl.probe_unanswered_since = Some(Instant::now() - PROBE_TIMEOUT - Duration::from_secs(1));
+        rl.liveness
+            .arm_deadline(Instant::now() - PROBE_TIMEOUT - Duration::from_secs(1));
         let err = rl
             .tick(&mut settings, &events, &mut commands)
             .await

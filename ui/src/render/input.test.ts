@@ -45,6 +45,8 @@ function setup() {
   canvas.releasePointerCapture = () => {};
   document.body.appendChild(canvas);
   const sent: Uint8Array[] = [];
+  // Backend-side stuck-modifier releases requested by the input layer.
+  const released: number[] = [];
   // The coalescing key each packet was handed over with, index-aligned with
   // `sent`. Only pure pointer motion is allowed to carry one; anything else
   // has to be undefined or the transport is free to drop it.
@@ -72,13 +74,89 @@ function setup() {
       sent.push(packet.slice());
       keys.push(coalesceKey);
     },
-    releaseAllKeys: () => {},
+    releaseAllKeys: () => { released.push(1); },
     onAppHotkey: () => false,
     onZoomGesture: (z) => zoomed.push(z),
   });
   input.attach();
-  return { canvas, input, sent, keys, zoomed, panned, panRoom };
+  return { canvas, input, sent, keys, released, zoomed, panned, panRoom };
 }
+
+describe("keyboard focus around a remote desktop", () => {
+  it("prevents repeated keydowns from inserting text into the capture element", () => {
+    const { input, sent, canvas } = setup();
+    input.focus();
+    const target = document.activeElement!;
+    const event = new KeyboardEvent("keydown", {
+      key: "a",
+      code: "KeyA",
+      repeat: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    try {
+      target.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(true);
+      expect(sent).toHaveLength(0);
+    } finally {
+      input.detach();
+      canvas.remove();
+    }
+  });
+
+  it("releases a held key on focus loss and ignores the late keyup", () => {
+    // Losing focus while a key is down is the classic stuck-key path: the
+    // matching keyup goes to whichever window took focus, so the remote stays
+    // with the key held unless blur releases it here.
+    const { input, sent, canvas, released } = setup();
+    input.focus();
+    const target = document.activeElement!;
+    target.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "a", code: "KeyA", bubbles: true, cancelable: true }),
+    );
+    expect(keyEvents(sent).filter(([, down]) => down)).toHaveLength(1);
+    sent.length = 0;
+    window.dispatchEvent(new Event("blur"));
+    expect(released).toHaveLength(1);
+    target.dispatchEvent(
+      new KeyboardEvent("keyup", { key: "a", code: "KeyA", bubbles: true, cancelable: true }),
+    );
+    expect(keyEvents(sent)).toEqual([]);
+    input.detach();
+    canvas.remove();
+  });
+
+  it("keeps Tab and activation on local controls while forwarding Tab from the canvas", () => {
+    const { canvas, input, sent } = setup();
+    const button = document.createElement("button");
+    document.body.appendChild(button);
+    const key = (target: Element, value: string, shiftKey = false) => {
+      const event = new KeyboardEvent("keydown", {
+        key: value,
+        code: value,
+        bubbles: true,
+        cancelable: true,
+        shiftKey,
+      });
+      target.dispatchEvent(event);
+      return event;
+    };
+    try {
+      button.focus();
+      expect(key(button, "Enter").defaultPrevented).toBe(false);
+      expect(key(button, "Tab").defaultPrevented).toBe(false);
+      expect(key(button, "Tab", true).defaultPrevented).toBe(false);
+      expect(sent).toHaveLength(0);
+
+      expect(key(canvas, "Tab").defaultPrevented).toBe(true);
+      expect(sent).toHaveLength(1);
+    } finally {
+      input.detach();
+      button.remove();
+      canvas.remove();
+    }
+  });
+});
 
 describe("terminal input/resize encoding", () => {
   // Byte-exact contract: src-tauri/FRAME_FORMAT.md "Input events, continued",
@@ -263,6 +341,14 @@ describe("which way the wheel goes", () => {
 
   it("reverses the remote only when the preference is turned off", () => {
     const { canvas, input, sent } = setup();
+    input.setNaturalScroll(false);
+    wheel(canvas, 40);
+    expect(pointers(sent).map((p) => p.mask)).toEqual([WHEEL_UP, 0]);
+  });
+
+  it("drops a partial scroll left over from the previous direction", () => {
+    const { canvas, input, sent } = setup();
+    wheel(canvas, 30);
     input.setNaturalScroll(false);
     wheel(canvas, 40);
     expect(pointers(sent).map((p) => p.mask)).toEqual([WHEEL_UP, 0]);

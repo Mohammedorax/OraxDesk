@@ -41,6 +41,8 @@ members = [
     "crates/dvv",
     # OraxDesk registry client (Cloudflare Worker + D1 API), no Tauri dependency.
     "crates/orax-registry",
+    # The OS keychain seam every secret-keeping crate shares.
+    "crates/keychain-store",
     "src-tauri",
 ]
 

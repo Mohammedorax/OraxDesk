@@ -57,6 +57,26 @@
 //! even though nothing in `len`'s own encoding requires it, matching the
 //! rect and cursor headers above.
 //!
+//! ## msg_type = 4, live tile preview
+//!
+//! A session window publishes one small JPEG to the Library window through
+//! `publish_live_preview`. The shell, not the webview, decides which tile key
+//! the frame belongs to; the key travels back in the binary message so the
+//! Library can match it without a parallel JSON event.
+//!
+//! ```text
+//!   [u8 msg_type=4][u8 reserved=0][u16 key_len][u16 width][u16 height]
+//!   [u32 payload_len][key bytes][JPEG bytes]
+//! ```
+//! The header is 12 bytes, like the framebuffer header. Both the key and the
+//! JPEG are bounded before encoding; a parse with a lying `payload_len` or an
+//! unknown `msg_type` is ignored by the receiver.
+//!
+//! ## msg_type = 5, detached RGBA frame
+//!
+//! A 26-byte frame descriptor (one RGBA rect, no pixels) is followed by its
+//! exact pixel length in the next message on the same ordered channel.
+//!
 //! ## Input events (JS -> Rust, `send_input` raw body)
 //!
 //! ```text
@@ -73,6 +93,8 @@ use vnc_core::{ClientCommand, CursorShape, DecodedRect, Rect, RectPayload};
 pub const MSG_FRAME: u8 = 1;
 pub const MSG_CURSOR: u8 = 2;
 pub const MSG_PTY: u8 = 3;
+pub const MSG_PREVIEW: u8 = 4;
+pub const MSG_RGBA_HEADER: u8 = 5;
 
 pub const FMT_RGBA: u8 = 0;
 pub const FMT_JPEG: u8 = 1;
@@ -88,9 +110,21 @@ pub const PTY_STREAM_RESET: u8 = 1;
 
 const FRAME_HEADER_LEN: usize = 12;
 const RECT_HEADER_LEN: usize = 14;
+// Small rects benefit more from a single IPC message than from handing off
+// their own buffer. Large, single-rect updates can avoid packing the pixels.
+const DETACHED_RGBA_MIN: usize = 256 * 1024;
 /// `[u32 flags][u32 context_id][u32 ctx_flags]` ahead of the Annex-B data.
 const H264_PREFIX_LEN: usize = 12;
 const PTY_HEADER_LEN: usize = 8;
+const PREVIEW_HEADER_LEN: usize = 12;
+
+/// A tile key is a profile UUID or `discovered:<address>:<port>`; 256 bytes is
+/// far beyond either, and keeps a hostile key from sizing the message.
+pub const MAX_PREVIEW_KEY_LEN: usize = 256;
+/// A 360 px-wide JPEG at quality 0.6 is a few tens of KiB. One MiB leaves room
+/// for a tall tile without letting a lying `payload_len` make the shell encode
+/// an unbounded message.
+pub const MAX_PREVIEW_BYTES: usize = 1024 * 1024;
 
 /// `ctx_flags` bit 0: the webview must rebuild this context's `VideoDecoder`.
 pub const H264_CTX_RESET: u32 = 1 << 0;
@@ -146,7 +180,7 @@ pub fn decode_jpeg_rects(rects: Vec<DecodedRect>) -> Vec<DecodedRect> {
                 // also the ceiling on what the decoder may allocate: a tiny
                 // rect carrying a huge SOF header is refused before the
                 // allocation, not decoded and then discarded.
-                match vnc_core::encodings::tight::decode_jpeg_to_rgba_limited(data, r.rect.area()) {
+                match vnc_core::decode_jpeg_to_rgba_limited(data, r.rect.area()) {
                     Ok((w, h, rgba))
                         if w == u32::from(r.rect.width) && h == u32::from(r.rect.height) =>
                     {
@@ -178,24 +212,67 @@ pub fn decode_jpeg_rects(rects: Vec<DecodedRect>) -> Vec<DecodedRect> {
         .collect()
 }
 
-/// Encode one coalesced framebuffer update (msg_type = 1).
-pub fn encode_frame(rects: &[DecodedRect], damage: &Rect) -> Vec<u8> {
-    let payload_total: usize = rects.iter().map(encoded_rect_len).sum();
-
-    let mut out = Vec::with_capacity(FRAME_HEADER_LEN + payload_total);
-    out.push(MSG_FRAME);
+fn write_frame_header(out: &mut Vec<u8>, kind: u8, count: u16, damage: &Rect) {
+    out.push(kind);
     out.push(0); // reserved
-    out.extend_from_slice(&(rects.len() as u16).to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
     out.extend_from_slice(&damage.x.to_le_bytes());
     out.extend_from_slice(&damage.y.to_le_bytes());
     out.extend_from_slice(&damage.width.to_le_bytes());
     out.extend_from_slice(&damage.height.to_le_bytes());
+}
+
+fn write_rect_bounds(out: &mut Vec<u8>, bounds: &Rect) {
+    out.extend_from_slice(&bounds.x.to_le_bytes());
+    out.extend_from_slice(&bounds.y.to_le_bytes());
+    out.extend_from_slice(&bounds.width.to_le_bytes());
+    out.extend_from_slice(&bounds.height.to_le_bytes());
+}
+
+/// Send a single large, exclusively owned RGBA rect as a descriptor followed
+/// by its existing pixel allocation. Both messages use the same ordered
+/// Tauri channel. Shared buffers and compound frames use the packed format.
+pub fn send_frame<E>(
+    mut rects: Vec<DecodedRect>,
+    damage: &Rect,
+    mut send: impl FnMut(Vec<u8>) -> Result<(), E>,
+) -> Result<usize, E> {
+    if matches!(rects.as_slice(), [DecodedRect { rect, payload: RectPayload::Rgba(bytes) }]
+        if bytes.is_unique() && bytes.len() >= DETACHED_RGBA_MIN
+            && rect.area().checked_mul(4) == Some(bytes.len()))
+    {
+        let Some(DecodedRect {
+            rect,
+            payload: RectPayload::Rgba(bytes),
+        }) = rects.pop()
+        else {
+            unreachable!("single RGBA rectangle checked above");
+        };
+        let mut header = Vec::with_capacity(FRAME_HEADER_LEN + RECT_HEADER_LEN);
+        write_frame_header(&mut header, MSG_RGBA_HEADER, 1, damage);
+        write_rect_bounds(&mut header, &rect);
+        header.extend_from_slice(&[FMT_RGBA, 0]);
+        header.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        let length = header.len() + bytes.len();
+        send(header)?;
+        send(bytes.into())?;
+        return Ok(length);
+    }
+
+    let bytes = encode_frame(&rects, damage);
+    let length = bytes.len();
+    send(bytes)?;
+    Ok(length)
+}
+
+/// Encode one coalesced framebuffer update (msg_type = 1).
+pub fn encode_frame(rects: &[DecodedRect], damage: &Rect) -> Vec<u8> {
+    let payload_total: usize = rects.iter().map(encoded_rect_len).sum();
+    let mut out = Vec::with_capacity(FRAME_HEADER_LEN + payload_total);
+    write_frame_header(&mut out, MSG_FRAME, rects.len() as u16, damage);
 
     for r in rects {
-        out.extend_from_slice(&r.rect.x.to_le_bytes());
-        out.extend_from_slice(&r.rect.y.to_le_bytes());
-        out.extend_from_slice(&r.rect.width.to_le_bytes());
-        out.extend_from_slice(&r.rect.height.to_le_bytes());
+        write_rect_bounds(&mut out, &r.rect);
         match &r.payload {
             RectPayload::Rgba(bytes) => {
                 out.push(FMT_RGBA);
@@ -260,6 +337,26 @@ pub fn encode_pty(stream: u8, payload: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&0u16.to_le_bytes()); // reserved
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     out.extend_from_slice(payload);
+    out
+}
+
+/// Encode one live tile preview (msg_type = 4) for the Library channel.
+///
+/// The caller has already bounded `key` and `jpeg` with [`MAX_PREVIEW_KEY_LEN`]
+/// and [`MAX_PREVIEW_BYTES`]; an out-of-range length is a programming error,
+/// not remote input, so it fails loudly here rather than truncating a header.
+pub fn encode_preview(key: &str, width: u16, height: u16, jpeg: &[u8]) -> Vec<u8> {
+    let key_len = u16::try_from(key.len()).expect("preview key exceeds MAX_PREVIEW_KEY_LEN");
+    let payload_len = u32::try_from(jpeg.len()).expect("preview jpeg exceeds MAX_PREVIEW_BYTES");
+    let mut out = Vec::with_capacity(PREVIEW_HEADER_LEN + key.len() + jpeg.len());
+    out.push(MSG_PREVIEW);
+    out.push(0); // reserved
+    out.extend_from_slice(&key_len.to_le_bytes());
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(&payload_len.to_le_bytes());
+    out.extend_from_slice(key.as_bytes());
+    out.extend_from_slice(jpeg);
     out
 }
 
@@ -349,6 +446,71 @@ pub fn decode_input(body: &[u8]) -> Result<Vec<ClientCommand>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_owned_rgba_hands_off_the_pixels_without_copying() {
+        let rect = Rect::new(0, 0, 512, 256);
+        let buffer = vec![0xA5; rect.area() * 4];
+        let address = buffer.as_ptr();
+        let mut packets = Vec::new();
+        let length = send_frame(
+            vec![DecodedRect {
+                rect,
+                payload: RectPayload::Rgba(buffer.into()),
+            }],
+            &rect,
+            |packet| {
+                packets.push(packet);
+                Ok::<_, ()>(())
+            },
+        )
+        .unwrap();
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[0].len(), FRAME_HEADER_LEN + RECT_HEADER_LEN);
+        assert_eq!(packets[0][0], MSG_RGBA_HEADER);
+        assert_eq!(packets[1].as_ptr(), address);
+        assert_eq!(length, packets[0].len() + packets[1].len());
+    }
+
+    #[test]
+    #[ignore = "manual IPC packing benchmark"]
+    fn compare_4k_frame_packing() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+
+        let rect = Rect::new(0, 0, 3840, 2160);
+        let samples = 24;
+        let mut packed = Duration::ZERO;
+        let mut detached = Duration::ZERO;
+        for _ in 0..samples {
+            let buffer: Bytes = vec![42; rect.area() * 4].into();
+            let shared = buffer.clone();
+            let started = Instant::now();
+            black_box(encode_frame(
+                &[DecodedRect {
+                    rect,
+                    payload: RectPayload::Rgba(shared),
+                }],
+                &rect,
+            ));
+            packed += started.elapsed();
+            let started = Instant::now();
+            send_frame(
+                vec![DecodedRect {
+                    rect,
+                    payload: RectPayload::Rgba(buffer),
+                }],
+                &rect,
+                |packet| {
+                    black_box(packet);
+                    Ok::<_, ()>(())
+                },
+            )
+            .unwrap();
+            detached += started.elapsed();
+        }
+        eprintln!("4K frame packing: {samples} samples, packed total {packed:?}, detached total {detached:?}");
+    }
 
     fn raw(x: u16, y: u16, w: u16, h: u16) -> DecodedRect {
         DecodedRect {
@@ -796,5 +958,32 @@ mod tests {
             payload: RectPayload::Jpeg(vnc_core::encodings::tight::JPEG_8X8_RED_BLUE.to_vec()),
         }]);
         assert!(matches!(out[0].payload, RectPayload::Jpeg(_)));
+    }
+
+    #[test]
+    fn a_preview_message_round_trips_byte_exactly() {
+        let key = "discovered:192.0.2.10:5900";
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4, 0xFF, 0xD9];
+        let out = encode_preview(key, 360, 225, &jpeg);
+        assert_eq!(out.len(), PREVIEW_HEADER_LEN + key.len() + jpeg.len());
+        assert_eq!(out[0], MSG_PREVIEW);
+        assert_eq!(&out[1..2], &[0]);
+        assert_eq!(&out[2..4], &(key.len() as u16).to_le_bytes());
+        assert_eq!(&out[4..6], &360u16.to_le_bytes());
+        assert_eq!(&out[6..8], &225u16.to_le_bytes());
+        assert_eq!(&out[8..12], &(jpeg.len() as u32).to_le_bytes());
+        assert_eq!(&out[12..12 + key.len()], key.as_bytes());
+        assert_eq!(&out[12 + key.len()..], &jpeg);
+    }
+
+    #[test]
+    fn preview_bounds_are_enforced_at_the_encoding_gate() {
+        // The ingress command checks these before calling the encoder; assert
+        // the two rulers agree so a webview cannot grow the message past them.
+        assert!(MAX_PREVIEW_KEY_LEN <= u16::MAX as usize);
+        assert!(MAX_PREVIEW_BYTES <= u32::MAX as usize);
+        let key = "x".repeat(MAX_PREVIEW_KEY_LEN);
+        let out = encode_preview(&key, 1, 1, &[0xFF, 0xD8, 0xFF]);
+        assert_eq!(out.len(), PREVIEW_HEADER_LEN + MAX_PREVIEW_KEY_LEN + 3);
     }
 }

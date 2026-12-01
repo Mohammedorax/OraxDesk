@@ -5,6 +5,7 @@
  * things that must not drift apart — what a state means and what it is
  * called — are in one place a test can hold.
  */
+import { normalizeDeviceNumber } from "./help";
 import type { MessageKey } from "./i18n";
 import { isInboxState, type InboxEntry, type InboxState } from "./types";
 
@@ -77,8 +78,10 @@ export function inboxStateLook(state: string): InboxStateLook {
  * can dial.
  */
 export function normalizeInboxNumber(text: string): string | null {
-  const digits = text.trim().replace(/[\s-]/g, "");
-  return /^\d{9}$/.test(digits) ? digits : null;
+  // One normalizer for every place a number is typed: the help flow already
+  // accepts Arabic/Persian digits, separators and bidi marks, and a number
+  // read out over the phone must not be rejected here but accepted there.
+  return normalizeDeviceNumber(text);
 }
 
 /**

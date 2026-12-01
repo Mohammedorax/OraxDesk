@@ -70,60 +70,97 @@ fn take_pending_help_code(pending: State<'_, PendingHelpCode>) -> Option<String>
     pending.0.lock().take()
 }
 
-/// Tear down everything a window owned: its sessions, its file transfers and
-/// its remote shells.
-///
-/// Keyed on what the window actually OWNS, not on its label. A session used
-/// to imply a window called `session-<id>`, but in tabbed view sessions live
-/// in `main` alongside the library, so `main` closing has to tear its
-/// sessions down exactly the way a session window does. Each call is a no-op
-/// for a window that owns nothing, which is what `main` is in the
-/// one-window-per-session mode.
+/// Size the client area to leave room for native window borders and the taskbar.
+fn startup_window_size(inner: (u32, u32), outer: (u32, u32), work: (u32, u32)) -> (u32, u32) {
+    let fit_axis = |inner: u32, outer: u32, available: u32| {
+        let frame = outer.saturating_sub(inner);
+        inner.min(available.saturating_sub(frame).max(1))
+    };
+    (
+        fit_axis(inner.0, outer.0, work.0),
+        fit_axis(inner.1, outer.1, work.1),
+    )
+}
+
+fn center_main_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    let monitor = match window.current_monitor()? {
+        Some(monitor) => Some(monitor),
+        None => window.primary_monitor()?,
+    };
+    let Some(monitor) = monitor else {
+        return window.center();
+    };
+    let work = monitor.work_area();
+    if work.size.width == 0 || work.size.height == 0 {
+        return window.center();
+    }
+
+    let inner = window.inner_size()?;
+    let outer = window.outer_size()?;
+    let (width, height) = startup_window_size(
+        (inner.width, inner.height),
+        (outer.width, outer.height),
+        (work.size.width, work.size.height),
+    );
+    if (width, height) != (inner.width, inner.height) {
+        // If the display is smaller than the configured minimum, Windows
+        // will otherwise refuse the resize. Relax only the constrained axes.
+        let scale = monitor.scale_factor();
+        let minimum = tauri::LogicalSize::new(
+            640.0_f64.min(f64::from(width) / scale),
+            440.0_f64.min(f64::from(height) / scale),
+        );
+        window.set_min_size(Some(minimum))?;
+        window.set_size(tauri::PhysicalSize::new(width, height))?;
+    }
+
+    let fitted_width = width.saturating_add(outer.width.saturating_sub(inner.width));
+    let fitted_height = height.saturating_add(outer.height.saturating_sub(inner.height));
+    let x = work.position.x + (work.size.width.saturating_sub(fitted_width) / 2) as i32;
+    let y = work.position.y + (work.size.height.saturating_sub(fitted_height) / 2) as i32;
+    window.set_position(tauri::PhysicalPosition::new(x, y))
+}
+
+#[cfg(test)]
+mod window_fit_tests {
+    use super::startup_window_size;
+
+    #[test]
+    fn a_window_within_the_work_area_keeps_its_client_size() {
+        assert_eq!(
+            startup_window_size((1200, 800), (1216, 839), (1440, 900)),
+            (1200, 800)
+        );
+    }
+
+    #[test]
+    fn an_oversized_window_leaves_room_for_the_native_frame() {
+        assert_eq!(
+            startup_window_size((1200, 800), (1216, 839), (1024, 720)),
+            (1008, 681)
+        );
+    }
+
+    #[test]
+    fn a_short_display_only_shrinks_the_height() {
+        assert_eq!(
+            startup_window_size((1200, 800), (1216, 839), (1366, 728)),
+            (1200, 689)
+        );
+    }
+}
+
+/// Tear down the sessions, file transfers and shells owned by a closing window.
+/// The main window can own sessions when they run in tabs.
 ///
 /// Called on both `CloseRequested` and `Destroyed`: a window can be destroyed
 /// without ever asking to close, and `CloseRequested` never fires for one
 /// that was destroyed outright.
-/// Keep a restored window on the screen it is actually on.
-///
-/// The window-state plugin faithfully restores the size from the last run,
-/// which is right until the person moves to a smaller display: a 2182x1390
-/// window on a 1440x960 screen puts the sidebar, the help buttons and the
-/// bottom of every dialog outside the visible area. A beginner sees a broken
-/// app and has no obvious way to fix it. Clamp the restored size to the
-/// current monitor, leaving a small margin for the taskbar and window border.
-fn fit_main_window(window: &tauri::WebviewWindow) {
-    let Ok(Some(monitor)) = window.current_monitor() else {
-        return;
-    };
-    let Ok(size) = window.outer_size() else {
-        return;
-    };
-    let monitor = monitor.size();
-    let max_width = ((monitor.width as f64) * 0.92).round() as u32;
-    let max_height = ((monitor.height as f64) * 0.92).round() as u32;
-    if size.width <= max_width && size.height <= max_height {
-        return;
-    }
-    let width = size.width.min(max_width);
-    let height = size.height.min(max_height);
-    // A restored maximized window can be larger than the monitor when the
-    // last run was on a bigger display. Unmaximize before resizing, or
-    // Windows keeps the old maximized bounds and the resize does nothing.
-    let _ = window.unmaximize();
-    let _ = window.set_size(tauri::PhysicalSize::new(width, height));
-    let _ = window.center();
-    tracing::info!(
-        width,
-        height,
-        monitor_width = monitor.width,
-        monitor_height = monitor.height,
-        "clamped the restored window to the current monitor"
-    );
-}
-
 fn shutdown_window(window: &tauri::Window) {
     if let Some(state) = window.try_state::<AppState>() {
         state.shutdown_sessions_for_window(window.label());
+        // A channel whose webview is gone can never receive another frame.
+        state.preview_channels.lock().remove(window.label());
     }
     if let Some(files) = window.try_state::<commands::files::FilesState>() {
         files.shutdown_for_window(window.label());
@@ -134,6 +171,20 @@ fn shutdown_window(window: &tauri::Window) {
 }
 
 pub fn run() {
+    // Install the file sink BEFORE Tauri creates the config-declared main
+    // window. On Windows that window is a WebView2: if it fails with
+    // 0x800700AA (user-data folder in use) Tauri panics before setup runs,
+    // which used to leave no log line and no visible message. The diagnostics
+    // below are deliberately free of argv contents and secrets: a deep link
+    // can carry a help code, so only the argument COUNT is recorded.
+    logging::init_once(logging::early_data_dir_hint().as_deref());
+    tracing::info!(
+        pid = std::process::id(),
+        exe = ?std::env::current_exe().ok(),
+        version = env!("CARGO_PKG_VERSION"),
+        argv_count = std::env::args().count(),
+        "OraxDesk starting"
+    );
     let mut builder = tauri::Builder::default();
 
     #[cfg(desktop)]
@@ -170,7 +221,11 @@ pub fn run() {
                     })
                     .build(),
             )
-            .plugin(tauri_plugin_window_state::Builder::new().build());
+            .plugin(
+                tauri_plugin_window_state::Builder::new()
+                    .with_denylist(&["main"])
+                    .build(),
+            );
     }
 
     builder
@@ -186,7 +241,23 @@ pub fn run() {
             // and everything below it is something a person may later have to
             // send us a log about. The console sink has nowhere to go in a
             // packaged build, so the file is the copy that survives.
-            logging::init(app.path().app_data_dir().ok().as_deref());
+            // The file sink was already installed at the top of `run()`; this
+            // is a no-op. Keep the call so a future reordering cannot silently
+            // drop logging altogether.
+            logging::init_once(app.path().app_data_dir().ok().as_deref());
+            // WebView2 uses this folder on Windows. Knowing the exact path and
+            // whether another copy left it in a strange state turns the
+            // otherwise silent 0x800700AA into a reportable fact. We only
+            // inspect it: nothing is deleted and no foreign process is touched.
+            #[cfg(windows)]
+            if let Ok(dir) = app.path().app_local_data_dir() {
+                let udf = dir.join("EBWebView");
+                tracing::info!(
+                    user_data_folder = %udf.display(),
+                    exists = udf.exists(),
+                    "WebView2 profile"
+                );
+            }
             #[cfg(desktop)]
             app.handle()
                 .plugin(tauri_plugin_updater::Builder::new().build())?;
@@ -195,6 +266,29 @@ pub fn run() {
             std::fs::create_dir_all(&data_dir)?;
 
             let store = Arc::new(vnc_store::Store::open(Some(data_dir.clone()))?);
+            if let Some(version) = store.failed_migration() {
+                use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+
+                app.dialog()
+                    .message(format!(
+                        "تعذّر ترحيل مكتبة الأجهزة إلى الإصدار {version}. فُتحت المكتبة للقراءة فقط لحماية البيانات.\n\nLibrary migration {version} failed. The library has opened read-only to protect your data."
+                    ))
+                    .title("OraxDesk")
+                    .kind(MessageDialogKind::Warning)
+                    .show(|_| {});
+            }
+            if let Some(backup) = store.recovery_backup() {
+                use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+
+                app.dialog()
+                    .message(format!(
+                        "تلفت قاعدة بيانات المكتبة، ففتح أوراكس ديسك مكتبة جديدة. حُفظ الملف السابق في:\n\n{}\n\nThe library database was damaged. OraxDesk opened a new library and kept the previous file at the path above.",
+                        backup.display()
+                    ))
+                    .title("OraxDesk")
+                    .kind(MessageDialogKind::Warning)
+                    .show(|_| {});
+            }
             let credentials = Arc::new(vnc_store::CredentialStore::new(data_dir.clone()));
             // The pin store is built first and shared, because three
             // features verify against it: the Files panel, the RFB tunnel and
@@ -230,19 +324,11 @@ pub fn run() {
             let _ = app.handle().deep_link().register_all();
 
             if let Some(window) = app.get_webview_window("main") {
-                fit_main_window(&window);
-            }
-            // The window-state plugin restores after setup, and in a maximized
-            // restore it can still be larger than the current display. Check
-            // once more after the restore has landed, then leave the window
-            // alone so a person can resize it normally.
-            let fit_app = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-                if let Some(window) = fit_app.get_webview_window("main") {
-                    fit_main_window(&window);
+                if let Err(error) = center_main_window(&window) {
+                    tracing::warn!(%error, "could not position the main window");
                 }
-            });
+                window.show()?;
+            }
             // Registration is state-driven, not a heartbeat: on startup it
             // runs once (three seconds in, so a cold launch is not competing
             // with window creation), and then only as a keep-alive. The
@@ -316,6 +402,9 @@ pub fn run() {
             app.manage(Arc::new(commands::capture::CaptureState::new(app.handle())));
 
             menu::install(app.handle())?;
+            if let Some(window) = app.get_webview_window("main") {
+                windows::apply_brand_icon(&window);
+            }
             // The tray is a convenience, not a requirement. A Linux desktop
             // with no StatusNotifier, or a build with no icon, used to take
             // the whole application down with it, because the failure was
@@ -440,6 +529,7 @@ pub fn run() {
             commands::hosts::set_app_setting,
             // native menu
             commands::menu::sync_session_menu,
+            commands::menu::set_session_menu_visible,
             commands::menu::set_ui_language,
             // .rdp file import
             commands::rdpfile::import_rdp_file,
@@ -510,6 +600,7 @@ pub fn run() {
             commands::session::request_resize,
             commands::session::refresh_session,
             commands::session::set_view_only,
+            commands::session::set_session_presentation,
             commands::session::set_prefer_scancodes,
             commands::session::set_always_refresh,
             commands::session::send_clipboard,
@@ -518,12 +609,15 @@ pub fn run() {
             commands::session::reconnect_now,
             commands::session::release_all_keys,
             commands::session::capture_thumbnail,
+            commands::session::publish_live_preview,
+            commands::session::subscribe_live_previews,
             commands::session::trust_certificate,
             commands::session::forget_certificate,
             commands::session::provide_credentials,
             commands::session::cancel_credentials,
             commands::session::pending_credential_request,
             commands::session::boundary_permission,
+            commands::session::set_session_audio_muted,
             commands::session::open_session_window,
             commands::session::release_session_claim,
             commands::session::fullscreen_session,
@@ -577,14 +671,6 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("failed to build tauri application")
         .run(|app, event| {
-            // The window-state plugin restores AFTER setup, so the clamp in
-            // setup can see the pre-restore size. Ready is the first point at
-            // which the real, restored window exists.
-            if let RunEvent::Ready = event {
-                if let Some(window) = app.get_webview_window("main") {
-                    fit_main_window(&window);
-                }
-            }
             if let RunEvent::ExitRequested { .. } = event {
                 // Release the keyboard before anything else can fail: the app
                 // must never exit leaving a native hook installed.

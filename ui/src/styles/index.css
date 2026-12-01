@@ -39,6 +39,21 @@
   font-display: swap;
 }
 
+/* Latin companion. SA Hazm carries Arabic and punctuation but no Latin
+   letters or digits, so without this the Latin UI (including the wordmark)
+   came from whatever system font happened to be installed. Inter is bundled
+   under SIL OFL 1.1 (OFL-Inter.txt beside the font); the variable file covers
+   400/500/600/700 with no synthesized bold. Its unicode-range is Latin only,
+   so it can never take over an Arabic glyph. */
+@font-face {
+  font-family: "InterLatin";
+  src: url("/fonts/Inter-Latin.ttf") format("truetype-variations");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0020-007E, U+00A0-00FF, U+2000-206F, U+20A0-20BF, U+2122;
+}
+
 /* ---------------------------------------------------------------------------
    OraxDesk design tokens, PRD/11 §2.
    Light theme is the :root base; dark applies via prefers-color-scheme and can
@@ -187,7 +202,7 @@
   --radius-pill: 999px;
 
   --font-sans:
-    "SAHazm", -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text",
+    "SAHazm", "InterLatin", -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text",
     "Segoe UI", system-ui, "Inter", "Ubuntu", "Cantarell", sans-serif;
   --font-mono:
     "JetBrains Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo,

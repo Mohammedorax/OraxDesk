@@ -1,5 +1,5 @@
 /** Host tiles for the Library grid: saved hosts and the discovered-but-unsaved band. */
-import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useRef, type ReactNode } from "react";
 import type { DiscoveredHost, HostProfile, OsHint } from "../lib/types";
 import {
   DEFAULT_PORT,
@@ -332,7 +332,6 @@ function HostTileView({
   const t = useT();
   const { thumbnailUrl, requestThumbnail } = useHosts();
   const { livePreviews } = useLivePreviews();
-  const [hover, setHover] = useState(false);
 
   // Ask unconditionally rather than only when `thumbnailAt` is set. The PNG on
   // disk, not the column, is what decides whether there is a picture, and
@@ -354,8 +353,7 @@ function HostTileView({
       // stay on the outermost element of the tile.
       data-host-id={host.id}
       ref={tileRef}
-      role="button"
-      tabIndex={0}
+      role="group"
       aria-label={t("host.tileAria", {
         name: host.friendlyName,
         os: osLabel(host.osHint, t),
@@ -365,22 +363,11 @@ function HostTileView({
         "group relative cursor-default select-none overflow-hidden rounded-md border bg-surface text-start outline-none",
         "transition-[transform,box-shadow,border-color] duration-120 motion-reduce:transition-none",
         selected ? "border-accent ring-2 ring-accent/40" : "border-subtle",
-        hover && "-translate-y-0.5 shadow-(--shadow-tile-lift)",
-        !hover && "shadow-(--shadow-tile)",
+        "shadow-(--shadow-tile) hover:shadow-(--shadow-tile-lift) motion-safe:hover:-translate-y-0.5",
         "active:scale-[0.98]",
       )}
-      onPointerEnter={() => setHover(true)}
-      onPointerLeave={() => setHover(false)}
       onDoubleClick={onConnect}
       onContextMenu={onContextMenu}
-      onKeyDown={(e) => {
-        // Enter belongs to whatever is focused. The quick actions are real
-        // buttons inside this tile and their keydown bubbles here; without
-        // this test, tabbing to "Edit" and pressing Enter started a session.
-        if (e.key !== "Enter" || e.target !== e.currentTarget) return;
-        e.preventDefault();
-        onConnect();
-      }}
     >
       {/* 16:10 live preview, thumbnail, or hashed-color placeholder */}
       <div className="relative aspect-[16/10] w-full overflow-hidden bg-inset">

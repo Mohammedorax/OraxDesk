@@ -21,7 +21,7 @@ export interface Toast {
 
 interface ToastContextValue {
   toasts: Toast[];
-  push: (kind: ToastKind, message: string, action?: { label: string; run: () => void }) => void;
+  push: (kind: ToastKind, message: string, action?: { label: string; run: () => void }) => number;
   dismiss: (id: number) => void;
 }
 
@@ -63,6 +63,7 @@ export function ToastProvider({ children }: { children: ReactNode }): ReactNode 
         () => dismiss(id),
         keepReading ? AUTO_DISMISS_LONG_MS : AUTO_DISMISS_MS,
       );
+      return id;
     },
     [dismiss],
   );

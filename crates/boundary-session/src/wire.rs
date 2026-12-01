@@ -111,6 +111,38 @@ impl Input {
         Ok(())
     }
 }
+/// Independent privileges, granted and revoked by the host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Grants {
+    pub tools: bool,
+    pub files: bool,
+    pub clipboard: bool,
+    pub audio: bool,
+}
+impl Grants {
+    pub fn legacy(allowed: bool) -> Self {
+        Self {
+            tools: allowed,
+            files: allowed,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn legacy_allowed(self) -> bool {
+        self.tools && self.files
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScreenQuality {
+    Auto,
+    High,
+    Medium,
+    Low,
+    BlackAndWhite,
+}
+
 #[derive(Serialize, Deserialize)]
 pub enum Message {
     Hello {
@@ -125,6 +157,8 @@ pub enum Message {
         /// PNG. An older helper leaves it out and is sent PNG.
         #[serde(default)]
         jpeg: bool,
+        #[serde(default)]
+        separate_grants: bool,
     },
     Granted {
         control: bool,
@@ -132,13 +166,25 @@ pub enum Message {
         /// host that serves them: whether they are allowed right now.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tools: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grants: Option<Grants>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        screen_quality: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        upload_resume: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_integrity: Option<bool>,
     },
     Denied,
+    Pending,
     Control(bool),
+    ScreenQuality(ScreenQuality),
     /// The person changed whether commands and files are allowed. Sent only
     /// to a helper that declared `tools`, since an older one ends the session
     /// on a message it does not know.
     Tools(bool),
+    Grants(Grants),
+    Clipboard(String),
     Input(Input),
     Ping,
     /// A helper asking an unattended machine to let it in. The helper's
@@ -154,6 +200,8 @@ pub enum Message {
         /// PNG. An older helper leaves it out and is sent PNG.
         #[serde(default)]
         jpeg: bool,
+        #[serde(default)]
+        separate_grants: bool,
     },
     /// Sent during an attended session when the person being helped chooses
     /// to let this helper connect any time. `machine` is the ID the helper
@@ -165,6 +213,15 @@ pub enum Message {
     /// An unattended machine turning a helper away, and why.
     Refused(String),
 }
+pub(crate) fn clipboard_message(text: String) -> Option<Message> {
+    if text.len() > MAX_CONTROL {
+        return None;
+    }
+    let message = Message::Clipboard(text);
+    let encoded = serde_json::to_vec(&message).ok()?;
+    (encoded.len() <= MAX_CONTROL).then_some(message)
+}
+
 pub async fn write<T: Serialize>(stream: &mut SendStream, value: &T) -> Result<()> {
     let bytes = serde_json::to_vec(value)?;
     ensure!(bytes.len() <= MAX_CONTROL, "Control message is too large");
@@ -188,7 +245,7 @@ pub async fn read<T: DeserializeOwned>(stream: &mut RecvStream) -> Result<T> {
 }
 /// The helper's name, whether it can send commands and file requests, and
 /// whether it takes JPEG screens.
-pub fn validate_hello(message: Message, invite: &Invitation) -> Result<(String, bool, bool)> {
+pub fn validate_hello(message: Message, invite: &Invitation) -> Result<(String, bool, bool, bool)> {
     use subtle::ConstantTimeEq;
     if let Message::Hello {
         version,
@@ -196,6 +253,7 @@ pub fn validate_hello(message: Message, invite: &Invitation) -> Result<(String, 
         name,
         tools,
         jpeg,
+        separate_grants,
     } = message
     {
         ensure!(
@@ -209,7 +267,7 @@ pub fn validate_hello(message: Message, invite: &Invitation) -> Result<(String, 
             !name.trim().is_empty() && name.len() <= 80 && !name.chars().any(char::is_control),
             "Invalid helper name"
         );
-        Ok((name, tools, jpeg))
+        Ok((name, tools, jpeg, separate_grants))
     } else {
         bail!("Expected session handshake")
     }
@@ -218,6 +276,33 @@ pub fn validate_hello(message: Message, invite: &Invitation) -> Result<(String, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_quality_uses_an_optional_capability_in_the_existing_grant() {
+        #[derive(Deserialize)]
+        enum LegacyMessage {
+            Granted { control: bool },
+        }
+        let old: Message = serde_json::from_str(r#"{"Granted":{"control":true}}"#).unwrap();
+        assert!(matches!(
+            old,
+            Message::Granted {
+                screen_quality: None,
+                ..
+            }
+        ));
+        let current = Message::Granted {
+            control: true,
+            tools: None,
+            grants: None,
+            screen_quality: Some(true),
+            upload_resume: Some(true),
+            file_integrity: Some(true),
+        };
+        let legacy: LegacyMessage =
+            serde_json::from_value(serde_json::to_value(current).unwrap()).unwrap();
+        assert!(matches!(legacy, LegacyMessage::Granted { control: true }));
+    }
     #[test]
     fn rejects_unsafe_input() {
         for input in [

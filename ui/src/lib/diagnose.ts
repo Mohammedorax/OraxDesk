@@ -33,6 +33,15 @@
  */
 
 import type { MessageKey } from "./i18n";
+import { describeError } from "./util";
+
+/** A start failure shown directly in the library or pane picker. */
+export function diagnoseStartFailure(error: unknown): Diagnosis {
+  const diagnosis = diagnose(describeError(error));
+  return diagnosis.key === "diagnose.endedWith" || diagnosis.key === "diagnose.ended"
+    ? { key: "diagnose.startFailed" }
+    : diagnosis;
+}
 
 /**
  * The Boundary driver's name for "the invitation this session was opened
@@ -90,8 +99,12 @@ export function isAuthFailure(reason: string, symbol?: string | null): boolean {
   ) {
     return false;
   }
-  if (r.includes("cancel")) return true;
-  return r.includes("auth") || r.includes("password") || r.includes("credential");
+  // The RFB symbol for "the server rejected the credentials": a different
+  // password may well fix it, so the reprompt is the right button.
+  if (symbol === "auth-failed") return true;
+  const { key } = diagnose(reason, symbol);
+  return key === "diagnose.cancelled" || key === "diagnose.badPassword"
+    || key === "diagnose.passwordRequired" || key === "diagnose.sshAuthFailed";
 }
 
 export function diagnose(reason: unknown, symbol?: string | null): Diagnosis {
@@ -102,6 +115,33 @@ export function diagnose(reason: unknown, symbol?: string | null): Diagnosis {
   // person being helped may have "cancelled", the link may have been
   // "reset" — and the answer is a new code, not a retry.
   if (symbol === INVITATION_SPENT) return { key: "diagnose.invitationSpent" };
+  if (symbol === "boundary-receiver-off") return { key: "diagnose.boundaryReceiverOff" };
+  if (symbol === "boundary-approval-timeout") return { key: "diagnose.boundaryApprovalTimeout" };
+  if (symbol === "boundary-declined") return { key: "diagnose.boundaryDeclined" };
+  if (symbol === "boundary-unreachable") return { key: "diagnose.boundaryUnreachable" };
+  if (symbol === "boundary-input-stalled") return { key: "diagnose.boundaryInputStalled" };
+  if (symbol === "dns-failed") return { key: "diagnose.dns" };
+  if (symbol === "ssh-auth-failed") return { key: "diagnose.sshAuthFailed" };
+  if (symbol === "ssh-timeout" || symbol === "ssh-unresponsive") return { key: "diagnose.timedOut" };
+  if (r.includes("has not published an address") || r.includes("unattended access is switched off")) {
+    return { key: "diagnose.boundaryReceiverOff" };
+  }
+  if (r.includes("nobody answered at that computer") || r === "approval timed out" ||
+      r.includes("person at that computer did not answer")) {
+    return { key: "diagnose.boundaryApprovalTimeout" };
+  }
+  if (r.includes("person at that computer declined")) return { key: "diagnose.boundaryDeclined" };
+  if (r.startsWith("cannot reach the computer")) return { key: "diagnose.boundaryUnreachable" };
+  // RFB symbols (`vnc-core`'s `RetryClassify::symbol`): matched before any
+  // prose, so rewording a `user_message` cannot change which advice shows.
+  if (symbol === "auth-failed") return { key: "diagnose.badPassword" };
+  if (symbol === "connect-refused") return { key: "diagnose.refused" };
+  if (symbol === "timed-out") return { key: "diagnose.timedOut" };
+  if (symbol === "peer-reset") return { key: "diagnose.reset" };
+  if (symbol === "security-refused") return { key: "diagnose.securityRefused" };
+  if (symbol === "certificate-changed" || symbol === "certificate-untrusted") {
+    return { key: "diagnose.tlsUnverified" };
+  }
   // Ordered: "cancelled" must win over the generic auth match below, or
   // dismissing the password prompt would be reported as a failed login.
   if (r.includes("cancel")) return { key: "diagnose.cancelled" };
@@ -157,28 +197,57 @@ export function diagnose(reason: unknown, symbol?: string | null): Diagnosis {
   if (r.includes("refused the requested security protocols")) {
     return { key: "diagnose.securityRefused" };
   }
+  if (/\bdns\b|failed to (resolve|lookup)|could not resolve|could not find a computer named|name or service not known|no such host/.test(r)) {
+    return { key: "diagnose.dns" };
+  }
+  if (/network is unreachable|network unreachable|host is unreachable|host unreachable|no route to host/.test(r)) {
+    return { key: "diagnose.noRoute" };
+  }
   if (r.includes("connection refused") || r === "refused" || r.endsWith(" refused")) {
     return { key: "diagnose.refused" };
   }
-  if (r.includes("timed out") || r.includes("timeout")) return { key: "diagnose.timedOut" };
+  if (/timed out|timeout|did not respond|stopped responding/.test(r)) {
+    return { key: "diagnose.timedOut" };
+  }
   // Deliberately NOT a bare "auth" match. That caught every message merely
   // mentioning authentication, so a server offering none at all was reported
   // to the user as "incorrect password" for a server that has no password
   // (issue #1). Match only what really means "the credentials were rejected".
-  if (
-    r.includes("password") ||
-    r.includes("authentication failed") ||
-    r.includes("auth failed")
-  ) {
+  if (r.includes("too many wrong passwords") || r.includes("password access") && r.includes("paused")) {
+    return { key: "diagnose.passwordPaused" };
+  }
+  if (/requires a password|password required/.test(r)) return { key: "diagnose.passwordRequired" };
+  if (/wrong password|bad password|incorrect password|password (?:was )?(?:not accepted|rejected)|authentication failed|auth failed/.test(r)) {
     return { key: "diagnose.badPassword" };
   }
   if (r.includes("certificate") || r.includes("tls")) return { key: "diagnose.tlsUnverified" };
-  if (r.includes("reset")) return { key: "diagnose.reset" };
+  if (r.includes("reset") || r.includes("connection closed")) return { key: "diagnose.reset" };
   // The shell's own reason is a VALUE and is shown as it is; the sentence
   // around it is ours.
   return text
     ? { key: "diagnose.endedWith", args: { reason: text } }
     : { key: "diagnose.ended" };
+}
+
+export function diagnoseConnection(
+  reason: unknown,
+  symbol: string | null | undefined,
+  localOffline: boolean,
+): Diagnosis {
+  const diagnosis = diagnose(reason, symbol);
+  if (!localOffline) return diagnosis;
+  switch (diagnosis.key) {
+    case "diagnose.dns":
+    case "diagnose.noRoute":
+    case "diagnose.timedOut":
+    case "diagnose.reset":
+    case "diagnose.boundaryUnreachable":
+    case "diagnose.boundaryInputStalled":
+    case "diagnose.ended":
+      return { key: "diagnose.localOffline" };
+    default:
+      return diagnosis;
+  }
 }
 
 /**

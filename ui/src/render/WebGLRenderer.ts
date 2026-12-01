@@ -26,6 +26,8 @@ import {
 } from "./frameProtocol";
 import { traceMark } from "./trace";
 
+import { tNow } from "../lib/i18n";
+
 export type RendererScalingMode = "fit" | "aspect-fit" | "actual" | "custom";
 
 export interface ContentTransform {
@@ -1084,10 +1086,7 @@ export class WebGLRenderer {
     if (this.h264Failed) return;
     if (typeof VideoDecoder === "undefined" || typeof EncodedVideoChunk === "undefined") {
       this.h264Failed = true;
-      this.notice(
-        "This webview has no WebCodecs H.264 decoder; video-coded regions will not render. " +
-          "Switch the connection's quality preset to High to force a non-H.264 encoding.",
-      );
+      this.notice(tNow()("render.h264NoDecoder"));
       return;
     }
 
@@ -1281,7 +1280,7 @@ export class WebGLRenderer {
       gl.texSubImage2D(gl.TEXTURE_2D, 0, ctx.x, ctx.y, gl.RGBA, gl.UNSIGNED_BYTE, off);
       this.markDirty();
     } catch {
-      this.notice("Failed to present an H.264 frame; falling back to other encodings.");
+      this.notice(tNow()("render.h264PresentFailed"));
       this.h264Failed = true;
     }
   }
@@ -1666,22 +1665,23 @@ export class WebGLRenderer {
 
   /**
    * Downscaled, top-down RGBA8888 snapshot of the framebuffer, for the
-   * Library live preview poll (every 500 ms while previews are enabled).
+   * library thumbnails and the live preview poll.
    * Same row order as `readFramebufferRGBA`, though it takes a different
    * route to it; see the `u_uv` comment below. A full-res
    * `readFramebufferRGBA` is 33 MB at 4K and runs on the main thread; instead,
    * render `frameTex` through the existing quad program into a small FBO
-   * (preserving aspect, capped to `maxWidth`) and read pixels from that,
+   * (preserving aspect within the requested dimensions) and read pixels from that,
    * which is a few hundred KB regardless of desktop size.
    *
    * Use `readFramebufferRGBA` instead where full resolution actually matters
-   * (e.g. disconnect thumbnail capture).
+   * (e.g. screenshots).
    */
-  readPreviewRGBA(maxWidth: number): { width: number; height: number; pixels: Uint8Array } | null {
-    if (this.fbWidth === 0 || this.fbHeight === 0) return null;
+  readPreviewRGBA(maxWidth: number, maxHeight = maxWidth): { width: number; height: number; pixels: Uint8Array } | null {
     const gl = this.gl;
-    const width = Math.max(1, Math.min(maxWidth, this.fbWidth));
-    const height = Math.max(1, Math.round((this.fbHeight * width) / this.fbWidth));
+    if (this.fbWidth === 0 || this.fbHeight === 0 || gl.isContextLost()) return null;
+    const scale = Math.min(1, maxWidth / this.fbWidth, maxHeight / this.fbHeight);
+    const width = Math.max(1, Math.round(this.fbWidth * scale));
+    const height = Math.max(1, Math.round(this.fbHeight * scale));
 
     if (this.previewW !== width || this.previewH !== height) {
       this.previewW = width;

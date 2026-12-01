@@ -218,9 +218,27 @@ pub enum ProtocolEvent {
     Boundary {
         control: bool,
         tools: bool,
+        files: bool,
+        clipboard: bool,
+        audio: bool,
+        screen_quality: bool,
+    },
+    /// Selected Boundary transport path and its round-trip estimate.
+    BoundaryNetwork {
+        route: BoundaryRoute,
+        rtt_ms: Option<f64>,
+        screen_slow: bool,
+        received_fps: Option<f64>,
     },
     Rdp(RdpEvent),
     Ssh(SshEvent),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum BoundaryRoute {
+    Direct,
+    Relay,
+    Unknown,
 }
 
 /// News from a remote shell.

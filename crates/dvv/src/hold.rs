@@ -256,6 +256,7 @@ pub async fn run(plane: Arc<Plane>, idle: Duration) -> i32 {
             }
             _ = done_rx.recv() => break,
             _ = tick.tick() => {
+                plane.tick_leases().await;
                 if last_call.lock().await.elapsed() >= idle {
                     break;
                 }
@@ -325,6 +326,9 @@ pub async fn run(plane: Arc<Plane>, idle: Duration) -> i32 {
             }
             _ = done_rx.recv() => break,
             _ = tick.tick() => {
+                // Expire leases even with no tool calls, so a held modifier or
+                // button is released rather than stranding the remote desktop.
+                plane.tick_leases().await;
                 if last_call.lock().await.elapsed() >= idle {
                     break;
                 }

@@ -321,11 +321,19 @@ pub fn refusal(err: RdpError, policy: NlaPolicy) -> Option<RdpError> {
             other => other,
         }),
         NlaPolicy::AllowFallback => match err {
+            // A per-host fallback switch is consent to skip NLA when the
+            // server refuses it. It is not consent to swallow a policy
+            // refusal, a damaged PDU, a protocol violation, a certificate
+            // problem or a cancelled prompt: those must reach the user.
             RdpError::AuthFailed(_)
             | RdpError::CredentialsRequired(_)
             | RdpError::Cancelled
             | RdpError::CertificateMismatch { .. }
-            | RdpError::CertificateUntrusted(_) => Some(err),
+            | RdpError::CertificateUntrusted(_)
+            | RdpError::NtlmRefusedByPolicy
+            | RdpError::Pdu { .. }
+            | RdpError::Protocol(_)
+            | RdpError::LegacyTlsUnavailable(_) => Some(err),
             other => {
                 tracing::warn!(error = %other, "continuing over TLS without NLA");
                 None
@@ -497,6 +505,33 @@ f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e16
                 "{shown} must not be downgraded"
             );
         }
+    }
+
+    /// A per-host fallback switch is consent to skip NLA when the SERVER
+    /// refuses it, never consent to swallow a policy refusal, a broken TLS
+    /// handshake or a damaged PDU. Those need the user's attention.
+    #[test]
+    fn allow_fallback_only_covers_a_refused_negotiation() {
+        for err in [
+            RdpError::NtlmRefusedByPolicy,
+            RdpError::Pdu {
+                structure: "TSRequest",
+                message: "bad length".into(),
+            },
+            RdpError::Protocol("bad channel".into()),
+            RdpError::LegacyTlsUnavailable("host".into()),
+            RdpError::CertificateMismatch {
+                expected: "aa".into(),
+                actual: "bb".into(),
+            },
+        ] {
+            let shown = format!("{err}");
+            assert!(
+                refusal(err, NlaPolicy::AllowFallback).is_some(),
+                "{shown} must surface instead of downgrading"
+            );
+        }
+        assert!(refusal(RdpError::NlaRefused, NlaPolicy::AllowFallback).is_none());
     }
 
     /// `NlaRefused` stops with the question in front of the person who can

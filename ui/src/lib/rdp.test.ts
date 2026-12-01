@@ -107,9 +107,8 @@ describe("the disconnect copy", () => {
 
   it("still calls a refused connection a refused connection", () => {
     expect(diagnose("connection refused").key).toBe("diagnose.refused");
-    expect(said("connection refused")).toBe(
-      "Connection refused, nothing is listening on that port.",
-    );
+    expect(said("connection refused")).toContain("The connection was refused.");
+    expect(said("connection refused")).toContain("port and firewall settings");
   });
 
   it("names both Group Policy settings and says Kerberos comes later", () => {

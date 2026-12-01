@@ -3,19 +3,185 @@
 //! unknown one, the password, the lockout and the off switch.
 
 use boundary_session::{
-    Approval, Desktop, Event, Frame, HostOptions, Input, Session,
+    Approval, Desktop, Event, Frame, HostOptions, Input, ScreenQuality, Session,
     unattended::{self, Access, Notice},
 };
 use std::{path::PathBuf, time::Duration};
 use tokio::time::timeout;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_resumes_with_the_same_helper_after_reconnect() -> anyhow::Result<()> {
+    use boundary_session::tools::{Reply, Request};
+    const ID: &str = "2a171c6c-6d65-4b63-b62f-dced1d174fab";
+    timeout(Duration::from_secs(20), async {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("received.bin");
+        let access_path = dir.path().join("access.json");
+        let key = unattended::SecretKey::generate();
+        let other_key = unattended::SecretKey::generate();
+        let mut access = Access::default();
+        access.enabled = true;
+        for peer in [&key, &other_key] {
+            let id = peer.public().to_string();
+            access.trust(&id, "Helper", false)?;
+            assert!(access.allow_tools(&id, true));
+        }
+        access.save(&access_path)?;
+        let mut listener = unattended::listen(
+            local(),
+            unattended::SecretKey::generate(),
+            access_path,
+            || Ok(Box::new(Fake)),
+        );
+        let address = loop {
+            if let Some(Notice::Ready { address, .. }) = listener.notices.recv().await {
+                break address;
+            }
+        };
+        let connect = |key| {
+            unattended::connect_to_with_tools(
+                Ok(address.clone()),
+                "Helper".into(),
+                None,
+                key,
+                local(),
+            )
+        };
+        async fn connected(
+            viewer: &mut Session,
+        ) -> anyhow::Result<boundary_session::tools::Client> {
+            loop {
+                match viewer.events.recv().await {
+                    Some(Event::Connected { .. }) => {
+                        return viewer
+                            .tools()
+                            .ok_or_else(|| anyhow::anyhow!("Files unavailable"));
+                    }
+                    Some(Event::Finished(result)) => anyhow::bail!("Session ended: {result:?}"),
+                    None => anyhow::bail!("Session ended"),
+                    _ => {}
+                }
+            }
+        }
+        let begin = |version: &str| Request::BeginUploadResume {
+            id: ID.into(),
+            target: target.to_string_lossy().into_owned(),
+            size: 6,
+            version: version.into(),
+        };
+        let budget = Duration::from_secs(3);
+        let mut first = connect(key.clone());
+        let first_client = connected(&mut first).await?;
+        assert!(first_client.supports_upload_resume());
+        assert!(matches!(
+            first_client.call(&begin("v1"), &[], budget).await?.0,
+            Reply::UploadOffset(0)
+        ));
+        let write = |offset| Request::WriteUploadResume {
+            id: ID.into(),
+            offset,
+        };
+        assert!(matches!(
+            first_client.call(&write(0), b"abc", budget).await?.0,
+            Reply::UploadOffset(3)
+        ));
+        assert!(!target.exists());
+        first.stop();
+        drop(first);
+        drop(first_client);
+
+        let mut other = connect(other_key);
+        let other_client = connected(&mut other).await?;
+        assert!(matches!(
+            other_client.call(&write(3), b"BAD", budget).await?.0,
+            Reply::Failed(_)
+        ));
+        other.stop();
+
+        let mut retried = connect(key);
+        let client = connected(&mut retried).await?;
+        assert!(matches!(
+            client.call(&begin("changed"), &[], budget).await?.0,
+            Reply::Failed(_)
+        ));
+        assert!(matches!(
+            client.call(&begin("v1"), &[], budget).await?.0,
+            Reply::UploadOffset(3)
+        ));
+        assert!(matches!(
+            client.call(&write(3), b"def", budget).await?.0,
+            Reply::UploadOffset(6)
+        ));
+        let finish = Request::FinishUploadResume { id: ID.into() };
+        for _ in 0..2 {
+            assert!(matches!(
+                client.call(&finish, &[], budget).await?.0,
+                Reply::Path(_)
+            ));
+        }
+        assert_eq!(std::fs::read(target)?, b"abcdef");
+        assert!(client.supports_file_integrity());
+        let corrupt_target = dir.path().join("corrupt.bin");
+        const CORRUPT_ID: &str = "50f1a627-b6cb-4ba0-b677-6a6a639456e5";
+        // SHA-256 of "abc" must reject a same-length corrupt upload.
+        let expected = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert!(matches!(
+            client
+                .call(
+                    &Request::BeginUploadResume {
+                        id: CORRUPT_ID.into(),
+                        target: corrupt_target.to_string_lossy().into_owned(),
+                        size: 3,
+                        version: expected.into(),
+                    },
+                    &[],
+                    budget
+                )
+                .await?
+                .0,
+            Reply::UploadOffset(0)
+        ));
+        assert!(matches!(
+            client
+                .call(
+                    &Request::WriteUploadResume {
+                        id: CORRUPT_ID.into(),
+                        offset: 0,
+                    },
+                    b"bad",
+                    budget
+                )
+                .await?
+                .0,
+            Reply::UploadOffset(3)
+        ));
+        assert!(matches!(
+            client
+                .call(
+                    &Request::FinishUploadResume {
+                        id: CORRUPT_ID.into()
+                    },
+                    &[],
+                    budget
+                )
+                .await?
+                .0,
+            Reply::Failed(_)
+        ));
+        assert!(!corrupt_target.exists());
+        listener.stop();
+        Ok(())
+    })
+    .await?
+}
+
 struct Fake;
 impl Desktop for Fake {
     fn capture(&mut self) -> anyhow::Result<Frame> {
         Ok(Frame {
-            width: 2,
-            height: 2,
-            rgba: vec![200; 16],
+            width: 1440,
+            height: 8,
+            rgba: vec![200; 1440 * 8 * 4],
         })
     }
     fn input(&mut self, _: Input) -> anyhow::Result<()> {
@@ -174,10 +340,35 @@ async fn a_helper_paired_in_person_comes_back_unattended_and_others_are_refused(
                     "{:?}",
                     frame.rgba
                 );
+                assert_eq!(frame.width, 1440);
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        // A paired connection negotiates live quality through the existing grant.
+        loop {
+            match paired.events.recv().await {
+                Some(Event::Connected { screen_quality, .. }) => {
+                    assert!(screen_quality);
+                    break;
+                }
+                Some(Event::Finished(result)) => panic!("paired helper disconnected: {result:?}"),
+                None => panic!("paired helper stopped before connecting"),
+                _ => {}
+            }
+        }
+        paired.set_screen_quality(ScreenQuality::Low);
+        paired
+            .frames
+            .wait_for(|frame| frame.as_ref().is_some_and(|frame| frame.width == 1280))
+            .await
+            .expect("paired helper lost the screen");
+        paired.set_screen_quality(ScreenQuality::High);
+        paired
+            .frames
+            .wait_for(|frame| frame.as_ref().is_some_and(|frame| frame.width == 1440))
+            .await
+            .expect("paired helper lost the screen");
         drop(held);
         paired.stop();
 
@@ -198,6 +389,7 @@ async fn a_helper_paired_in_person_comes_back_unattended_and_others_are_refused(
                     let _ = answer.send(unattended::Asked {
                         approval: Approval::Deny,
                         tools: false,
+                        grants: None,
                         pair: false,
                     });
                     break;
@@ -229,6 +421,7 @@ async fn a_helper_paired_in_person_comes_back_unattended_and_others_are_refused(
                     let _ = answer.send(unattended::Asked {
                         approval: Approval::Control,
                         tools: true,
+                        grants: None,
                         pair: true,
                     });
                 }
@@ -292,7 +485,10 @@ async fn a_helper_paired_in_person_comes_back_unattended_and_others_are_refused(
         };
         assert!(outcome(let_in).await.is_ok());
         drop(held);
-        for _ in 0..5 {
+        // A guesser's own budget runs out first: three wrong passwords pause
+        // that peer, while a different peer still gets to try. Distributed
+        // failures add delay rather than a flat global lockout.
+        for _ in 0..3 {
             let wrong = outcome(unattended::connect_to(
                 Ok(address.clone()),
                 "Guesser".into(),
@@ -317,6 +513,24 @@ async fn a_helper_paired_in_person_comes_back_unattended_and_others_are_refused(
         assert!(
             locked.as_ref().is_err_and(|e| e.contains("paused")),
             "{locked:?}"
+        );
+        // A different key, not just a different display name: the throttle
+        // counts the key the handshake proves, so a guesser cannot share a
+        // neighbour's budget by renaming itself.
+        let neighbour = unattended::load_or_create_key(&dir.join("neighbour.key")).unwrap();
+        let someone_else = outcome(unattended::connect_to(
+            Ok(address.clone()),
+            "AnotherPeer".into(),
+            Some("wrong password!!".into()),
+            neighbour,
+            local(),
+        ))
+        .await;
+        assert!(
+            someone_else
+                .as_ref()
+                .is_err_and(|e| e.contains("Wrong password")),
+            "one peer's lockout must not pause everyone: {someone_else:?}"
         );
 
         // 6. Switched off, even the paired helper is refused, at once.

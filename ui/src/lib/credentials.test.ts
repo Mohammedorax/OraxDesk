@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { joinDomainUser, promptStart, splitDomainUser } from "./credentials";
+import { credentialBackendKey, joinDomainUser, promptStart, splitDomainUser } from "./credentials";
 
 describe("splitDomainUser", () => {
   it("splits a down-level name", () => {
@@ -78,5 +78,20 @@ describe("promptStart", () => {
     const previous = { username: null, domain: null, save: true };
     expect(promptStart("godwin", previous)).toEqual({ username: "godwin", domain: "", save: true });
     expect(promptStart("godwin", { ...previous, username: "  " }).username).toBe("godwin");
+  });
+});
+
+describe("credentialBackendKey", () => {
+  it("never shows the raw enum name to the person", () => {
+    // "Locked" in the Security tab is what made the unreachable vault look
+    // like a finished feature. Every value maps to a translated sentence.
+    for (const backend of ["OsKeychain", "EncryptedFile", "Locked", "Whatever"]) {
+      expect(credentialBackendKey(backend)).toMatch(/^prefs\.backend/);
+      expect(credentialBackendKey(backend)).not.toBe(backend);
+    }
+    expect(credentialBackendKey("OsKeychain")).toBe("prefs.backendOsKeychain");
+    expect(credentialBackendKey("EncryptedFile")).toBe("prefs.backendEncryptedFile");
+    expect(credentialBackendKey("Locked")).toBe("prefs.backendLocked");
+    expect(credentialBackendKey("UnrecognizedBackend")).toBe("prefs.backendUnknown");
   });
 });

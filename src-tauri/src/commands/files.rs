@@ -21,6 +21,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -33,7 +34,12 @@ use vnc_files::{
     SshConfig, TransferEvent, TransferQueue, MAX_CONCURRENT_TRANSFERS,
 };
 
-use crate::agent::server::{FileAnswer, FileAsk, FileRefusal};
+use crate::{
+    agent::server::{FileAnswer, FileAsk, FileRefusal},
+    state::AppState,
+};
+
+mod boundary;
 
 /// Filename of the SSH host-key pin store inside the app data directory.
 /// Pins are not secrets (they are public-key fingerprints), so plain JSON next
@@ -47,16 +53,46 @@ const PIN_FILE: &str = "ssh_host_keys.json";
 
 /// A live SFTP sidecar bound to a VNC session.
 pub struct FilesEntry {
-    sftp: Arc<SftpSession>,
+    backend: FileBackend,
     queue: Arc<TransferQueue>,
     /// Window that receives this session's `files://event` traffic.
     window_label: String,
     home: String,
+    keep_checkpoints: AtomicBool,
+}
+
+enum FileBackend {
+    Sftp(Arc<SftpSession>),
+    Boundary {
+        client: boundary_session::tools::Client,
+        host: String,
+    },
+}
+
+impl FilesEntry {
+    fn sftp(&self) -> Result<&Arc<SftpSession>, String> {
+        match &self.backend {
+            FileBackend::Sftp(sftp) => Ok(sftp),
+            FileBackend::Boundary { .. } => Err("This session uses Boundary for files".into()),
+        }
+    }
+
+    fn endpoint(&self) -> (String, u16, String) {
+        match &self.backend {
+            FileBackend::Sftp(sftp) => (
+                sftp.host().to_string(),
+                sftp.port(),
+                sftp.username().to_string(),
+            ),
+            FileBackend::Boundary { host, .. } => (host.clone(), 0, String::new()),
+        }
+    }
 }
 
 /// File-transfer state, `app.manage`d alongside `AppState`.
 pub struct FilesState {
     sessions: Mutex<HashMap<String, Arc<FilesEntry>>>,
+    downloads: boundary::DownloadCheckpoints,
     host_keys: Arc<Mutex<HostKeyStore>>,
     pin_path: PathBuf,
     /// The folders the local pane may change things in.
@@ -126,6 +162,9 @@ impl FilesState {
         }
         Self {
             sessions: Mutex::new(HashMap::new()),
+            downloads: boundary::DownloadCheckpoints::with_directory(
+                data_dir.join("download-checkpoints"),
+            ),
             host_keys: Arc::new(Mutex::new(host_keys)),
             pin_path,
             local_roots: Mutex::new(Vec::new()),
@@ -205,6 +244,18 @@ impl FilesState {
             .ok_or_else(|| format!("no file-transfer session for {session_id}"))
     }
 
+    fn entry_for_window(
+        &self,
+        session_id: &str,
+        window: &tauri::WebviewWindow,
+    ) -> Result<Arc<FilesEntry>, String> {
+        let entry = self.entry(session_id)?;
+        if entry.window_label != window.label() {
+            return Err("Session belongs to a different window".into());
+        }
+        Ok(entry)
+    }
+
     fn persist_pins(&self) {
         let snapshot = self.host_keys.lock().clone();
         let path = self.pin_path.clone();
@@ -222,10 +273,19 @@ impl FilesState {
                     return;
                 }
                 if std::fs::rename(&tmp, &path).is_err() {
-                    // Windows refuses a rename over an existing file.
-                    let _ = std::fs::remove_file(&path);
-                    if let Err(e) = std::fs::rename(&tmp, &path) {
-                        tracing::warn!("could not persist ssh host-key pins: {e}");
+                    // Windows refuses a rename over an existing file. Back the
+                    // original up first: deleting it and then failing the
+                    // second rename used to reset every trusted host to
+                    // "unknown key", reopening a MITM window at the very
+                    // moment the write went wrong.
+                    let backup = path.with_extension("json.bak");
+                    let _ = std::fs::copy(&path, &backup);
+                    if std::fs::remove_file(&path).is_err() || std::fs::rename(&tmp, &path).is_err()
+                    {
+                        let _ = std::fs::copy(&backup, &path);
+                        tracing::warn!(
+                            "could not persist ssh host-key pins; the previous file was restored"
+                        );
                     }
                 }
             }
@@ -265,16 +325,20 @@ impl FilesState {
             .collect();
         for id in doomed {
             if let Some(entry) = self.sessions.lock().remove(&id) {
+                entry.keep_checkpoints.store(true, Ordering::Release);
                 entry.queue.cancel_all();
             }
         }
+        self.downloads.clear_window(window_label);
     }
 
     /// Cancel every sidecar (app exit).
     pub fn shutdown_all(&self) {
         for (_, entry) in self.sessions.lock().drain() {
+            entry.keep_checkpoints.store(true, Ordering::Release);
             entry.queue.cancel_all();
         }
+        self.downloads.clear();
     }
 }
 
@@ -307,6 +371,8 @@ pub enum ConnectOutcome {
         port: u16,
         username: String,
         home: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        peer: Option<String>,
     },
     /// First contact. Show the fingerprint, and if the user accepts call
     /// `files_connect` again with `acceptHostKey` set to this fingerprint.
@@ -431,17 +497,85 @@ pub async fn files_connect(
 ) -> Result<ConnectOutcome, String> {
     crate::windows::validate_session_id(&session_id)?;
 
-    // Already connected to the same endpoint: reuse it, don't stack sidecars.
-    if let Ok(existing) = state.entry(&session_id) {
-        if existing.sftp.host() == config.host && existing.sftp.port() == config.port {
+    if let Some(state_app) = app.try_state::<AppState>() {
+        let boundary_host = {
+            let sessions = state_app.sessions.lock();
+            sessions
+                .get(&session_id)
+                .filter(|entry| entry.protocol() == remote_core::ProtocolKind::Boundary)
+                .map(|entry| (entry.window_label.clone(), entry.address.clone()))
+        };
+        if let Some((owner, host)) = boundary_host {
+            if owner != window.label() {
+                return Err("Session belongs to a different window".into());
+            }
+            let client = state_app
+                .protocols
+                .boundary
+                .tools(&session_id)
+                .filter(|client| client.supports_file_panel() && client.files_allowed())
+                .ok_or("The remote computer must allow file transfers")?;
+            let home = boundary::home(&client).await?;
+            if !client.is_connected() || !client.files_allowed() {
+                return Err(
+                    "The Boundary file authorization changed while opening the panel".into(),
+                );
+            }
+            let peer = client.peer_id();
+            let entry = Arc::new(FilesEntry {
+                backend: FileBackend::Boundary {
+                    client,
+                    host: host.clone(),
+                },
+                queue: Arc::new(TransferQueue::new(MAX_CONCURRENT_TRANSFERS)),
+                window_label: owner,
+                home: home.clone(),
+                keep_checkpoints: AtomicBool::new(false),
+            });
+            let mut sessions = state.sessions.lock();
+            if let Some(existing) = sessions.get(&session_id) {
+                if let FileBackend::Boundary { client, .. } = &existing.backend {
+                    if client.is_connected() && client.files_allowed() {
+                        return Ok(ConnectOutcome::Connected {
+                            host,
+                            port: 0,
+                            username: String::new(),
+                            home: existing.home.clone(),
+                            peer: Some(client.peer_id()),
+                        });
+                    }
+                }
+            }
+            if let Some(old) = sessions.insert(session_id, entry) {
+                // Let workers on a dead Boundary connection settle their
+                // interrupted downloads before the file panel reconnects.
+                if !matches!(&old.backend, FileBackend::Boundary { client, .. } if !client.is_connected())
+                {
+                    old.queue.cancel_all();
+                }
+            }
             return Ok(ConnectOutcome::Connected {
-                host: existing.sftp.host().to_string(),
-                port: existing.sftp.port(),
-                username: existing.sftp.username().to_string(),
-                home: existing.home.clone(),
+                host,
+                port: 0,
+                username: String::new(),
+                home,
+                peer: Some(peer),
             });
         }
-        disconnect_entry(&state, &session_id).await;
+    }
+
+    // Already connected to the same endpoint: reuse it, don't stack sidecars.
+    if let Ok(existing) = state.entry(&session_id) {
+        if existing.sftp()?.host() == config.host && existing.sftp()?.port() == config.port {
+            return Ok(ConnectOutcome::Connected {
+                host: existing.sftp()?.host().to_string(),
+                port: existing.sftp()?.port(),
+                username: existing.sftp()?.username().to_string(),
+                home: existing.home.clone(),
+                peer: None,
+            });
+        }
+        disconnect_entry(&state, &session_id, false).await;
     }
 
     let auth = build_auth(
@@ -529,10 +663,11 @@ pub async fn files_connect(
 
     let home = session.home_dir().await.unwrap_or_else(|_| ".".to_string());
     let entry = Arc::new(FilesEntry {
-        sftp: Arc::new(session),
+        backend: FileBackend::Sftp(Arc::new(session)),
         queue: Arc::new(TransferQueue::new(MAX_CONCURRENT_TRANSFERS)),
         window_label: window.label().to_string(),
         home: home.clone(),
+        keep_checkpoints: AtomicBool::new(false),
     });
     state
         .sessions
@@ -541,10 +676,11 @@ pub async fn files_connect(
 
     tracing::info!(session = %session_id, endpoint = %format!("{}:{}", config.host, config.port), "sftp sidecar ready");
     Ok(ConnectOutcome::Connected {
-        host: entry.sftp.host().to_string(),
-        port: entry.sftp.port(),
-        username: entry.sftp.username().to_string(),
+        host: entry.sftp()?.host().to_string(),
+        port: entry.sftp()?.port(),
+        username: entry.sftp()?.username().to_string(),
         home,
+        peer: None,
     })
 }
 
@@ -553,8 +689,9 @@ pub async fn files_connect(
 pub async fn files_disconnect(
     state: State<'_, FilesState>,
     session_id: String,
+    keep_checkpoints: Option<bool>,
 ) -> Result<(), String> {
-    disconnect_entry(&state, &session_id).await;
+    disconnect_entry(&state, &session_id, keep_checkpoints.unwrap_or(false)).await;
     Ok(())
 }
 
@@ -564,15 +701,18 @@ pub async fn files_status(
     session_id: String,
 ) -> Result<FilesStatus, String> {
     match state.sessions.lock().get(&session_id) {
-        Some(entry) => Ok(FilesStatus {
-            connected: true,
-            host: Some(entry.sftp.host().to_string()),
-            port: Some(entry.sftp.port()),
-            username: Some(entry.sftp.username().to_string()),
-            home: Some(entry.home.clone()),
-            active_transfers: entry.queue.live(),
-            queue_limit: entry.queue.limit(),
-        }),
+        Some(entry) => {
+            let (host, port, username) = entry.endpoint();
+            Ok(FilesStatus {
+                connected: true,
+                host: Some(host),
+                port: Some(port),
+                username: Some(username),
+                home: Some(entry.home.clone()),
+                active_transfers: entry.queue.live(),
+                queue_limit: entry.queue.limit(),
+            })
+        }
         None => Ok(FilesStatus {
             connected: false,
             host: None,
@@ -591,61 +731,91 @@ pub async fn files_status(
 
 #[tauri::command]
 pub async fn files_home(
+    window: tauri::WebviewWindow,
     state: State<'_, FilesState>,
     session_id: String,
 ) -> Result<String, String> {
-    let entry = state.entry(&session_id)?;
-    entry.sftp.home_dir().await.map_err(|e| e.to_string())
+    let entry = state.entry_for_window(&session_id, &window)?;
+    match &entry.backend {
+        FileBackend::Boundary { client, .. } => boundary::home(client).await,
+        FileBackend::Sftp(sftp) => sftp.home_dir().await.map_err(|e| e.to_string()),
+    }
 }
 
 #[tauri::command]
 pub async fn files_list(
+    window: tauri::WebviewWindow,
     state: State<'_, FilesState>,
     session_id: String,
     path: String,
 ) -> Result<Vec<RemoteEntry>, String> {
-    let entry = state.entry(&session_id)?;
-    entry.sftp.list_dir(&path).await.map_err(|e| e.to_string())
+    let entry = state.entry_for_window(&session_id, &window)?;
+    match &entry.backend {
+        FileBackend::Boundary { client, .. } => boundary::list(client, path).await,
+        FileBackend::Sftp(sftp) => sftp.list_dir(&path).await.map_err(|e| e.to_string()),
+    }
 }
 
 #[tauri::command]
 pub async fn files_mkdir(
+    window: tauri::WebviewWindow,
     state: State<'_, FilesState>,
     session_id: String,
     path: String,
 ) -> Result<(), String> {
-    let entry = state.entry(&session_id)?;
-    entry.sftp.mkdir(&path).await.map_err(|e| e.to_string())
+    let entry = state.entry_for_window(&session_id, &window)?;
+    match &entry.backend {
+        FileBackend::Boundary { client, .. } => {
+            boundary::change(client, boundary_session::tools::Request::Mkdir { path }).await
+        }
+        FileBackend::Sftp(sftp) => sftp.mkdir(&path).await.map_err(|e| e.to_string()),
+    }
 }
 
 #[tauri::command]
 pub async fn files_remove(
+    window: tauri::WebviewWindow,
     state: State<'_, FilesState>,
     session_id: String,
     path: String,
     recursive: Option<bool>,
 ) -> Result<(), String> {
-    let entry = state.entry(&session_id)?;
-    entry
-        .sftp
-        .remove(&path, recursive.unwrap_or(false))
-        .await
-        .map_err(|e| e.to_string())
+    let entry = state.entry_for_window(&session_id, &window)?;
+    let recursive = recursive.unwrap_or(false);
+    match &entry.backend {
+        FileBackend::Boundary { client, .. } => {
+            boundary::change(
+                client,
+                boundary_session::tools::Request::Remove { path, recursive },
+            )
+            .await
+        }
+        FileBackend::Sftp(sftp) => sftp
+            .remove(&path, recursive)
+            .await
+            .map_err(|e| e.to_string()),
+    }
 }
 
 #[tauri::command]
 pub async fn files_rename(
+    window: tauri::WebviewWindow,
     state: State<'_, FilesState>,
     session_id: String,
     from: String,
     to: String,
 ) -> Result<(), String> {
-    let entry = state.entry(&session_id)?;
-    entry
-        .sftp
-        .rename(&from, &to)
-        .await
-        .map_err(|e| e.to_string())
+    let entry = state.entry_for_window(&session_id, &window)?;
+    match &entry.backend {
+        FileBackend::Boundary { client, .. } => {
+            boundary::change(
+                client,
+                boundary_session::tools::Request::Rename { from, to },
+            )
+            .await
+        }
+        FileBackend::Sftp(sftp) => sftp.rename(&from, &to).await.map_err(|e| e.to_string()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -662,15 +832,29 @@ pub async fn files_rename(
 /// satisfy on its own is not a check.
 #[tauri::command]
 pub async fn files_upload(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, FilesState>,
     session_id: String,
     local_paths: Vec<String>,
     remote_dir: String,
+    resume_transfer_id: Option<String>,
+    destination_name: Option<String>,
 ) -> Result<Vec<String>, String> {
-    let entry = state.entry(&session_id)?;
+    let entry = state.entry_for_window(&session_id, &window)?;
     if local_paths.is_empty() {
         return Ok(Vec::new());
+    }
+    if let Some(name) = &destination_name {
+        if local_paths.len() != 1 || !matches!(&entry.backend, FileBackend::Boundary { .. }) {
+            return Err("Select one Boundary file to upload with a different name".into());
+        }
+        vnc_files::path::join_remote(&remote_dir, name).map_err(|error| error.to_string())?;
+    }
+    if let Some(id) = &resume_transfer_id {
+        if local_paths.len() != 1 || uuid::Uuid::parse_str(id).is_err() {
+            return Err("Invalid upload retry request".into());
+        }
     }
     // The whole batch is checked before a single byte moves. A batch that
     // fails on its fifth path used to leave the first four transfers running
@@ -680,6 +864,9 @@ pub async fn files_upload(
         let local = guard_transfer_source(&local, &state, &app)?;
         if !local.exists() {
             return Err(format!("no such file: {}", local.display()));
+        }
+        if matches!(&entry.backend, FileBackend::Boundary { .. }) && local.is_dir() {
+            return Err("Boundary uploads accept files. Select files inside the folder.".into());
         }
         sources.push(local);
     }
@@ -701,6 +888,8 @@ pub async fn files_upload(
             Job::Upload {
                 local,
                 remote_dir: remote_dir.clone(),
+                resume_transfer_id: resume_transfer_id.clone(),
+                destination_name: destination_name.clone(),
             },
         );
         ids.push(id);
@@ -717,13 +906,16 @@ pub async fn files_upload(
 /// cannot escape it.
 #[tauri::command]
 pub async fn files_download(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, FilesState>,
     session_id: String,
     remote_paths: Vec<String>,
     local_dir: String,
+    resume_transfer_id: Option<String>,
+    destination_name: Option<String>,
 ) -> Result<Vec<String>, String> {
-    let entry = state.entry(&session_id)?;
+    let entry = state.entry_for_window(&session_id, &window)?;
     let local_dir = guard_local_write_dir(&local_dir, &state, &app)?;
     if !local_dir.is_dir() {
         return Err(format!("not a directory: {}", local_dir.display()));
@@ -731,6 +923,12 @@ pub async fn files_download(
     // Reject the whole batch before a single byte moves if any path is unsafe.
     let remote_paths =
         vnc_files::transfer::validate_remote_batch(&remote_paths).map_err(|e| e.to_string())?;
+    if (resume_transfer_id.is_some() || destination_name.is_some()) && remote_paths.len() != 1 {
+        return Err("Select one file to retry or rename the download".into());
+    }
+    if destination_name.is_some() && !matches!(&entry.backend, FileBackend::Boundary { .. }) {
+        return Err("A custom download name is only available in Boundary".into());
+    }
 
     const MAX_QUEUED_TRANSFERS: usize = 512;
     if entry.queue.live() + remote_paths.len() > MAX_QUEUED_TRANSFERS {
@@ -740,6 +938,17 @@ pub async fn files_download(
     let mut ids = Vec::with_capacity(remote_paths.len());
     for remote in remote_paths {
         let id = uuid::Uuid::new_v4().to_string();
+        let resume = match &entry.backend {
+            FileBackend::Boundary { client, .. } => Some(state.downloads.prepare(
+                client,
+                &entry.window_label,
+                &remote,
+                &local_dir,
+                resume_transfer_id.as_deref(),
+                destination_name.as_deref(),
+            )?),
+            FileBackend::Sftp(_) => None,
+        };
         spawn_transfer(
             app.clone(),
             entry.clone(),
@@ -748,6 +957,7 @@ pub async fn files_download(
             Job::Download {
                 remote,
                 local_dir: local_dir.clone(),
+                resume,
             },
         );
         ids.push(id);
@@ -758,11 +968,12 @@ pub async fn files_download(
 /// Cancel one queued or running transfer.
 #[tauri::command]
 pub async fn files_cancel(
+    window: tauri::WebviewWindow,
     state: State<'_, FilesState>,
     session_id: String,
     transfer_id: String,
 ) -> Result<bool, String> {
-    let entry = state.entry(&session_id)?;
+    let entry = state.entry_for_window(&session_id, &window)?;
     Ok(entry.queue.cancel(&transfer_id))
 }
 
@@ -886,17 +1097,26 @@ pub async fn files_pick_download_dir(
 #[tauri::command]
 pub async fn files_local_list(
     app: AppHandle,
+    state: State<'_, FilesState>,
     path: Option<String>,
 ) -> Result<Vec<LocalEntry>, String> {
+    let home = app.path().home_dir().ok();
     let dir = match path {
         Some(p) if !p.is_empty() => PathBuf::from(p),
-        _ => app.path().home_dir().map_err(|e| e.to_string())?,
+        _ => home.clone().ok_or("could not find the home directory")?,
     };
-    let dir = if dir.is_absolute() {
-        dir
-    } else {
+    if !dir.is_absolute() {
         return Err("path must be absolute".into());
-    };
+    }
+    // Browsing is confined to the same roots mutating operations are confined
+    // to. Without this, a webview could enumerate any directory on the machine
+    // (including other users' profiles) through a capability presented as
+    // scoped to the local pane, and use the listing to find a symlink to
+    // follow past a transfer root.
+    let roots = state.local_roots_with_home(home);
+    if !roots.iter().any(|root| dir.starts_with(root)) {
+        return Err("that folder is outside the local pane's roots".into());
+    }
 
     let entries = tokio::task::spawn_blocking(move || read_local_dir(&dir))
         .await
@@ -992,7 +1212,7 @@ async fn serve_boundary(
     let Some(client) = state.protocols.boundary.tools(session_id) else {
         return Ok(Err(FileRefusal::unavailable(boundary_driver::TOO_OLD)));
     };
-    if !client.allowed() {
+    if !client.files_allowed() {
         return Ok(Err(FileRefusal::unavailable(boundary_driver::NOT_ALLOWED)));
     }
     let (request, body) = match ask {
@@ -1045,7 +1265,7 @@ async fn serve_boundary(
                 })
                 .collect(),
         }),
-        Reply::Window { path, offset, size } => Ok(FileAnswer::Window {
+        Reply::Window { path, offset, size, .. } => Ok(FileAnswer::Window {
             path,
             offset,
             bytes,
@@ -1064,7 +1284,8 @@ async fn serve_boundary(
         }),
         Reply::Refused(why) => Err(FileRefusal::unavailable(why)),
         Reply::Failed(why) => Err(FileRefusal::failed(why)),
-        Reply::Ran { .. } => Err(FileRefusal::failed(
+        Reply::Ran { .. } | Reply::UploadOffset(_) | Reply::UploadResumeUnavailable
+        | Reply::FileDigest { .. } | Reply::UploadDigest { .. } => Err(FileRefusal::failed(
             "the computer answered a file operation with a command's result, so nothing is reported rather than a guess",
         )),
     }))
@@ -1094,7 +1315,7 @@ pub async fn serve_agent(
         Err(ask) => ask,
     };
     let entry = agent_sidecar(app, session_id).await?;
-    let sftp = &entry.sftp;
+    let sftp = entry.sftp().map_err(FileRefusal::unavailable)?;
     match ask {
         FileAsk::Home => sftp
             .home_dir()
@@ -1326,12 +1547,13 @@ async fn agent_sidecar(app: &AppHandle, session_id: &str) -> Result<Arc<FilesEnt
 
     let home = session.home_dir().await.unwrap_or_else(|_| ".".to_string());
     let entry = Arc::new(FilesEntry {
-        sftp: Arc::new(session),
+        backend: FileBackend::Sftp(Arc::new(session)),
         queue: Arc::new(TransferQueue::new(MAX_CONCURRENT_TRANSFERS)),
         // The session's own window, so a transfer the agent starts shows its
         // progress where a person watching that machine would look for it.
         window_label,
         home,
+        keep_checkpoints: AtomicBool::new(false),
     });
 
     // Two file verbs arriving at once on a session with no sidecar both get
@@ -1364,8 +1586,17 @@ fn sidecar_failed(error: FilesError) -> FileRefusal {
 // ---------------------------------------------------------------------------
 
 enum Job {
-    Upload { local: PathBuf, remote_dir: String },
-    Download { remote: String, local_dir: PathBuf },
+    Upload {
+        local: PathBuf,
+        remote_dir: String,
+        resume_transfer_id: Option<String>,
+        destination_name: Option<String>,
+    },
+    Download {
+        remote: String,
+        local_dir: PathBuf,
+        resume: Option<boundary::DownloadResume>,
+    },
 }
 
 /// Register, queue and run one transfer, forwarding its events to the
@@ -1407,18 +1638,28 @@ fn spawn_transfer(
     // one slot however many files it contains (PRD/08 §3.3).
     tauri::async_runtime::spawn(async move {
         let _permit = entry.queue.acquire().await;
-        let result = match job {
-            Job::Upload { local, remote_dir } => {
-                entry
-                    .sftp
-                    .upload(&local, &remote_dir, id.clone(), tx, cancel)
+        let result = match (&entry.backend, job) {
+            (
+                FileBackend::Sftp(sftp),
+                Job::Upload {
+                    local, remote_dir, ..
+                },
+            ) => {
+                sftp.upload(&local, &remote_dir, id.clone(), tx, cancel)
                     .await
             }
-            Job::Download { remote, local_dir } => {
-                entry
-                    .sftp
-                    .download(&remote, &local_dir, id.clone(), tx, cancel)
+            (
+                FileBackend::Sftp(sftp),
+                Job::Download {
+                    remote, local_dir, ..
+                },
+            ) => {
+                sftp.download(&remote, &local_dir, id.clone(), tx, cancel)
                     .await
+            }
+            (FileBackend::Boundary { client, .. }, job) => {
+                boundary::transfer(client, job, id, tx, cancel, &entry.keep_checkpoints).await;
+                return;
             }
         };
         if let Err(e) = result {
@@ -1428,16 +1669,21 @@ fn spawn_transfer(
     });
 }
 
-async fn disconnect_entry(state: &FilesState, session_id: &str) {
+async fn disconnect_entry(state: &FilesState, session_id: &str, keep_checkpoints: bool) {
     let entry = state.sessions.lock().remove(session_id);
     let Some(entry) = entry else { return };
+    entry
+        .keep_checkpoints
+        .store(keep_checkpoints, Ordering::Release);
     entry.queue.cancel_all();
     // Give in-flight chunk loops a beat to notice the cancellation before the
     // transport goes away, so they emit `cancelled` rather than an i/o error.
     tokio::time::sleep(Duration::from_millis(50)).await;
     if let Some(session) = Arc::into_inner(entry) {
-        if let Some(sftp) = Arc::into_inner(session.sftp) {
-            let _ = sftp.close().await;
+        if let FileBackend::Sftp(sftp) = session.backend {
+            if let Some(sftp) = Arc::into_inner(sftp) {
+                let _ = sftp.close().await;
+            }
         }
     }
 }
@@ -1742,6 +1988,7 @@ mod tests {
             port: 22,
             username: "user".into(),
             home: "/home/user".into(),
+            peer: None,
         })
         .unwrap();
         assert_eq!(value["status"], "connected");

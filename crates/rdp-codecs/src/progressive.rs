@@ -62,7 +62,7 @@ pub mod state;
 use remote_pixel::DstView;
 
 use crate::remotefx::quant::{parse_quant, COEFS};
-use crate::remotefx::{blit, rlgr, Entropy, Rect, Region, RfxScratch, TILE};
+use crate::remotefx::{blit, rlgr, Entropy, Region, RfxRect, RfxScratch, TILE};
 use crate::{DecodeError, Reader};
 
 pub use bands::Layout;
@@ -130,11 +130,11 @@ pub struct ProgressiveFrame {
     /// Of those, the ones that were `WBT_TILE_UPGRADE`.
     pub upgrades: u32,
     /// The bounding box of everything written, in destination coordinates.
-    pub damage: Option<Rect>,
+    pub damage: Option<RfxRect>,
 }
 
 impl ProgressiveFrame {
-    fn touch(&mut self, r: Rect) {
+    fn touch(&mut self, r: RfxRect) {
         self.damage = Some(match self.damage {
             Some(d) => d.union(r),
             None => r,
@@ -353,8 +353,8 @@ impl Tables<'_> {
 struct Placement {
     x_idx: usize,
     y_idx: usize,
-    tile: Rect,
-    visible: Rect,
+    tile: RfxRect,
+    visible: RfxRect,
 }
 
 /// One tile block of any of the three kinds (MS-RDPEGFX 2.2.4.2.1.6).
@@ -563,13 +563,13 @@ fn place(x_idx: usize, y_idx: usize, dst: &DstView<'_>) -> Result<Option<Placeme
             got: (x_idx.max(y_idx)) as u32,
         });
     }
-    let tile = Rect {
+    let tile = RfxRect {
         x: tx as u16,
         y: ty as u16,
         w: TILE as u16,
         h: TILE as u16,
     };
-    let bounds = Rect {
+    let bounds = RfxRect {
         x: 0,
         y: 0,
         w: dst.width(),

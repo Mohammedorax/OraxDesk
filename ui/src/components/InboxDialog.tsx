@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Dialog } from "./primitives";
 import {
   inboxAdd,
@@ -16,6 +16,7 @@ import {
 } from "../lib/inbox";
 import type { InboxEntry } from "../lib/types";
 import { useI18n, useLang, useT } from "../lib/i18n";
+import { inTauri } from "../lib/tauri";
 import { useHosts } from "../state/HostsContext";
 import { classNames, timeAgo } from "../lib/util";
 
@@ -57,7 +58,7 @@ interface RowState {
  * and hence the connect button asks the registry first when the number has
  * never been looked up.
  */
-export function InboxDialog(): ReactNode {
+export function InboxDialog({ embedded = false }: { embedded?: boolean } = {}): ReactNode {
   const { t } = useI18n();
   const lang = useLang();
   const { hosts, saveHost } = useHosts();
@@ -134,6 +135,14 @@ export function InboxDialog(): ReactNode {
         setLoadFailed(true);
       });
   };
+
+  // On the unified screen there is no trigger button to open the list: read it
+  // once when the section mounts, with the same on-demand rule as the dialog.
+  useEffect(() => {
+    if (embedded && inTauri()) show();
+    // The list is loaded once per mount, never polled.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [embedded]);
 
   /**
    * The number in the box, and whether it is a device number yet.
@@ -220,14 +229,13 @@ export function InboxDialog(): ReactNode {
   const connect = async (entry: InboxEntry): Promise<void> => {
     updateRow(entry.id, { work: "connecting", error: null });
     try {
-      let deviceId = entry.deviceId;
-      if (deviceId === null) {
-        // Nothing has been asked about this number yet, so ask now: only the
-        // registry knows which device a number belongs to.
-        const rows = await inboxRefresh();
-        applyRows(rows);
-        deviceId = rows.find((row) => row.id === entry.id)?.deviceId ?? null;
-      }
+      // Always resolve the number NOW, even when a device id is cached. A
+      // number is freed for reuse when its device is deleted or goes dormant,
+      // so an id from a previous check can name a different machine by the
+      // time somebody clicks Connect.
+      const rows = await inboxRefresh();
+      applyRows(rows);
+      const deviceId = rows.find((row) => row.id === entry.id)?.deviceId ?? null;
       if (deviceId === null) {
         updateRow(entry.id, { work: null, error: t("inbox.numberNotRegistered") });
         return;
@@ -260,47 +268,7 @@ export function InboxDialog(): ReactNode {
     }
   };
 
-  return (
-    <>
-      <button
-        type="button"
-        className="rounded-md border border-subtle px-3 py-1.5 text-sm text-primary hover:bg-inset"
-        onClick={show}
-        title={t("inbox.buttonTitle")}
-      >
-        {t("inbox.button")}
-      </button>
-      {/*
-        The shared Dialog primitive, not a native <dialog>. A native one is in
-        the TOP LAYER, and top-layer promotion does not reset `visibility`,
-        which the pane grid uses to hide a background pane, so a native dialog
-        opened while a background pane was hidden stayed modal and INVISIBLE.
-        The shared primitive is gated on the pane being the visible one, and
-        it brings the Escape handling and the focus trap with it.
-
-        The confirmation REPLACES this window rather than stacking on it: two
-        Dialogs at once would both answer an Escape, and the one underneath
-        would close with the one on top.
-      */}
-      {open ? (
-        removing ? (
-          <RemoveConfirmDialog
-            entry={removing}
-            onCancel={() => setRemoving(null)}
-            onConfirm={() => {
-              const entry = removing;
-              setRemoving(null);
-              void remove(entry);
-            }}
-          />
-        ) : (
-          <Dialog
-            title={t("inbox.title")}
-            onClose={() => setOpen(false)}
-            width={640}
-            // The number is the only field most people come here to fill in.
-            initialFocusSelector="#inbox-number"
-          >
+  const body = (
             <div className="flex flex-col gap-4">
               <div className="flex flex-wrap items-start justify-between gap-2">
                 <p className="-mt-1 max-w-md flex-1 text-sm text-secondary">{t("inbox.intro")}</p>
@@ -415,7 +383,53 @@ export function InboxDialog(): ReactNode {
                   ))}
                 </ul>
               )}
-            </div>
+  </div>
+  );
+  if (embedded) {
+    return (
+      <div className="flex flex-col gap-3">
+        {removing ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-danger/40 bg-danger-subtle px-3 py-2 text-sm">
+            <span className="break-all">{t("inbox.removeConfirmBody")}: <span dir="ltr" className="mono">{removing.number}</span></span>
+            <span className="flex gap-2">
+              <button type="button" className="btn-secondary" onClick={() => setRemoving(null)}>{t("host.cancel")}</button>
+              <button type="button" className="btn-danger" onClick={() => { const entry = removing; setRemoving(null); void remove(entry); }}>{t("inbox.removeConfirmAction")}</button>
+            </span>
+          </div>
+        ) : null}
+        {body}
+      </div>
+    );
+  }
+  return (
+    <>
+      <button
+        type="button"
+        className="rounded-md border border-subtle px-3 py-1.5 text-sm text-primary hover:bg-inset"
+        onClick={show}
+        title={t("inbox.buttonTitle")}
+      >
+        {t("inbox.button")}
+      </button>
+      {open ? (
+        removing ? (
+          <RemoveConfirmDialog
+            entry={removing}
+            onCancel={() => setRemoving(null)}
+            onConfirm={() => {
+              const entry = removing;
+              setRemoving(null);
+              void remove(entry);
+            }}
+          />
+        ) : (
+          <Dialog
+            title={t("inbox.title")}
+            onClose={() => setOpen(false)}
+            width={640}
+            initialFocusSelector="#inbox-number"
+          >
+            {body}
           </Dialog>
         )
       ) : null}

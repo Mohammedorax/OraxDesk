@@ -17,9 +17,10 @@
         "title": "OraxDesk",
         "width": 1200,
         "height": 800,
-        "minWidth": 900,
-        "minHeight": 600,
+        "minWidth": 640,
+        "minHeight": 440,
         "center": true,
+        "visible": false,
         "decorations": true,
         "dragDropEnabled": true
       }
@@ -42,7 +43,10 @@
         "upgradeCode": "FA41490A-739C-52D9-85D4-5C013BC95320"
       },
       "nsis": {
-        "installerHooks": "./windows/hooks.nsh"
+        "installMode": "currentUser",
+        "installerHooks": "./windows/hooks.nsh",
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico"
       }
     },
     "targets": "all",

@@ -1,11 +1,13 @@
 /** Preferences: sidebar-tabbed, every setting with a one-line description (PRD/11 §3.4). */
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { LanguageSwitch } from "../components/LanguageSwitch";
+import { UnlockVaultPrompt } from "../components/UnlockVaultPrompt";
+import { credentialBackendKey } from "../lib/credentials";
 import { AgentSettings } from "../components/AgentConnect";
 import { useSettings, type LocalCursor, type ThemeChoice } from "../state/SettingsContext";
-import { useLivePreviews } from "../state/SessionsContext";
-import { invoke } from "@tauri-apps/api/core";
-import { ALLOW_MULTIPLE_SESSIONS_KEY, inTauri, safeInvoke } from "../lib/tauri";
+import { ProxyCheck } from "../components/ProxyCheck";
+import { RegistryCheck } from "../components/RegistryCheck";
+import { ALLOW_MULTIPLE_SESSIONS_KEY, inTauri, mustInvoke, safeInvoke } from "../lib/tauri";
 import {
   PREF_CLIPBOARD_AUTO,
   PREF_CLIPBOARD_ON_FOCUS,
@@ -15,13 +17,16 @@ import {
   PREF_TYPE_LOCAL_PASTE,
   PREF_HIDE_AGENT_STATUS,
   PREF_HIDE_TOOLBAR,
+  PREF_AUTO_HIDE_TOOLBAR,
   PREF_MATCH_LOCAL_LAYOUT,
   PREF_NATURAL_SCROLL,
   PREF_ZOOM_LOCKED,
+  hasBoolPref,
   readBoolPref,
   readToolbarHidden,
   writeBoolPref,
 } from "../lib/prefs";
+import { defaultMatchLocalLayout, detectKeyboardLayout } from "../lib/keyboardLayout";
 import { useAgentActivity } from "../state/AgentActivityContext";
 import { planeStatusLine } from "../lib/agentActivity";
 import { useT, useLang, type MessageKey } from "../lib/i18n";
@@ -36,13 +41,14 @@ import {
   RDP_DEFAULT_KEYS,
   setRdpDefault,
 } from "../lib/rdpDefaults";
-import { classNames } from "../lib/util";
+import { classNames, describeError } from "../lib/util";
 import { radioMove } from "../lib/radioGroup";
-import { IconX } from "../components/icons";
-import { Select } from "../components/primitives";
+import { Dialog, Select } from "../components/primitives";
+import { useToasts } from "../state/ToastContext";
+import { findPreferences } from "../lib/preferencesSearch";
 
 const TABS = [
-  "General", "Appearance", "Connections", "Session", "Input", "Clipboard", "Security", "Network", "Agents",
+  "General", "Appearance", "Connections", "Network", "Session", "Input", "Clipboard", "Security", "Agents", "Other",
 ] as const;
 type Tab = (typeof TABS)[number];
 
@@ -66,6 +72,7 @@ const TAB_LABELS: Record<Tab, MessageKey> = {
   Security: "prefs.tabSecurity",
   Network: "prefs.tabNetwork",
   Agents: "prefs.tabAgents",
+  Other: "prefs.tabOther",
 };
 
 /**
@@ -91,10 +98,11 @@ function tabsFor(): readonly Tab[] {
  */
 function usePref(key: string, initial: boolean): [boolean, (v: boolean) => void] {
   const [v, setV] = useState<boolean>(() => readBoolPref(key, initial));
-  useEffect(() => {
-    writeBoolPref(key, v);
-  }, [key, v]);
-  return [v, setV];
+  const set = useCallback((next: boolean) => {
+    setV(next);
+    writeBoolPref(key, next);
+  }, [key]);
+  return [v, set];
 }
 
 
@@ -114,95 +122,75 @@ function useViewDefaults(): [ViewPrefs, (patch: Partial<ViewPrefs>) => void] {
   return [value, set];
 }
 
-/**
- * A preference that lives in the Rust store rather than localStorage, because
- * the backend has to consult it while building a connection (the webview is
- * not involved at that point).
- */
-function useAppSetting(key: string, initial: boolean): [boolean, (v: boolean) => void] {
-  const [v, setV] = useState<boolean>(initial);
-  useEffect(() => {
-    let cancelled = false;
-    void safeInvoke<string | null>("get_app_setting", { key }, null).then((raw) => {
-      if (!cancelled && raw !== null && raw !== undefined) setV(raw !== "false");
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [key]);
-  const set = useCallback(
-    (next: boolean) => {
-      setV(next);
-      void safeInvoke("set_app_setting", { key, value: next ? "true" : "false" }, null);
-    },
-    [key],
-  );
-  return [v, set];
+const settingWork = new Map<string, Promise<void>>();
+
+function queueSettingWork(key: string, work: () => Promise<void>) {
+  const next = (settingWork.get(key) ?? Promise.resolve()).then(work, work);
+  settingWork.set(key, next);
+  const release = () => {
+    if (settingWork.get(key) === next) settingWork.delete(key);
+  };
+  void next.then(release, release);
 }
 
-/**
- * The same store, for a setting whose value is text rather than a switch.
- *
- * Writes on change like `useAppSetting`, so the connect path sees the value
- * the moment the person leaves the field. A half-typed address is harmless:
- * a switched-off proxy ignores whatever sits beside it, and a switched-on one
- * refuses the connect with a sentence (`crate::proxy`).
- */
-function useAppSettingString(key: string, initial: string): [string, (v: string) => void] {
-  const [v, setV] = useState<string>(initial);
+/** Serialize changes for each key, including when Preferences is reopened. */
+function useAppSettingString(key: string, initial: string, onConfirmed?: (value: string) => void): [string, (next: string) => void] {
+  const [value, setValue] = useState(initial);
+  const confirmed = useRef(initial);
+  const onConfirmedRef = useRef(onConfirmed);
+  onConfirmedRef.current = onConfirmed;
+  const revision = useRef(0);
+  const { push } = useToasts();
+  const t = useT();
+
   useEffect(() => {
-    let cancelled = false;
-    void safeInvoke<string | null>("get_app_setting", { key }, null).then((raw) => {
-      if (!cancelled && typeof raw === "string") setV(raw);
+    let alive = true;
+    const started = revision.current;
+    queueSettingWork(key, async () => {
+      const saved = await safeInvoke<string | null>("get_app_setting", { key }, null);
+      if (!alive || typeof saved !== "string") return;
+      confirmed.current = saved;
+      onConfirmedRef.current?.(saved);
+      if (revision.current === started) setValue(saved);
     });
-    return () => {
-      cancelled = true;
-    };
+    return () => { alive = false; };
   }, [key]);
-  const set = useCallback(
-    (next: string) => {
-      setV(next);
-      void safeInvoke("set_app_setting", { key, value: next }, null);
-    },
-    [key],
-  );
-  return [v, set];
+
+  function set(next: string) {
+    const id = ++revision.current;
+    setValue(next);
+    if (!inTauri()) {
+      onConfirmedRef.current?.(next);
+      return;
+    }
+    queueSettingWork(key, async () => {
+      if (revision.current !== id) return;
+      try {
+        await mustInvoke("set_app_setting", { key, value: next });
+        confirmed.current = next;
+        onConfirmedRef.current?.(next);
+      } catch (error) {
+        if (revision.current === id) {
+          setValue(confirmed.current);
+          push("danger", t("prefs.saveFailed", { reason: describeError(error) }));
+        }
+      }
+    });
+  }
+  return [value, set];
 }
 
-/**
- * The resolution a new Remote Desktop host starts with.
- *
- * `useAppSetting` only carries booleans and this is a choice of several, so it
- * gets its own reader. It writes through the in-memory cache as well as the
- * store, so a host added straight after changing this picks it up without a
- * restart.
- */
-function useRdpResolutionDefault(): [RdpResolution, (v: RdpResolution) => void] {
-  const [v, setV] = useState<RdpResolution>({ mode: "window-at-connect" });
-  useEffect(() => {
-    let cancelled = false;
-    void safeInvoke<string | null>(
-      "get_app_setting",
-      { key: RDP_DEFAULT_KEYS.resolution },
-      null,
-    ).then((raw) => {
-      const parsed = decodeResolution(raw);
-      if (!cancelled && parsed) setV(parsed);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-  const set = useCallback((next: RdpResolution) => {
-    setV(next);
-    setRdpDefault("resolution", next);
-    void safeInvoke(
-      "set_app_setting",
-      { key: RDP_DEFAULT_KEYS.resolution, value: encodeResolution(next) },
-      null,
-    );
-  }, []);
-  return [v, set];
+function useAppSetting(key: string, initial: boolean, onConfirmed?: (value: boolean) => void): [boolean, (next: boolean) => void] {
+  const [value, set] = useAppSettingString(key, initial ? "true" : "false", (raw) => onConfirmed?.(raw !== "false"));
+  return [value !== "false", (next) => set(next ? "true" : "false")];
+}
+
+function useRdpResolutionDefault(): [RdpResolution, (next: RdpResolution) => void] {
+  const [value, set] = useAppSettingString(RDP_DEFAULT_KEYS.resolution, "window-at-connect", (raw) => {
+    const resolution = decodeResolution(raw);
+    if (resolution) setRdpDefault("resolution", resolution);
+  });
+  return [decodeResolution(value) ?? { mode: "window-at-connect" }, (next) => set(encodeResolution(next))];
 }
 
 export function Preferences({
@@ -214,14 +202,28 @@ export function Preferences({
   onOpenAbout: () => void;
 }): ReactNode {
   const [tab, setTab] = useState<Tab>("General");
+  const [query, setQuery] = useState("");
+  const [destination, setDestination] = useState<string | null>(null);
+  const panel = useRef<HTMLDivElement>(null);
   const { settings, update } = useSettings();
-  // The same toggle as the Library header, one source of truth, and flipping
-  // it here broadcasts to session windows exactly the same way.
-  const { livePreviews, setLivePreviews } = useLivePreviews();
-  const [credBackend, setCredBackend] = useState<string | null>(null);
+  const [credBackend, setCredBackend] = useState<string | null>();
+  const [vaultPrompt, setVaultPrompt] = useState(false);
 
   const [naturalScroll, setNaturalScroll] = usePref(PREF_NATURAL_SCROLL, true);
-  const [matchLocalLayout, setMatchLocalLayout] = usePref(PREF_MATCH_LOCAL_LAYOUT, false);
+  const [matchLocalLayout, setMatchLocalLayout] = usePref(
+    PREF_MATCH_LOCAL_LAYOUT,
+    defaultMatchLocalLayout(),
+  );
+  // `getLayoutMap()` is asynchronous. Adopt its result only when the person has
+  // never chosen for themselves, so a late detection cannot overwrite an
+  // explicit answer. Adopting writes the key, which makes the choice stable.
+  useEffect(() => {
+    void detectKeyboardLayout().then(() => {
+      if (!hasBoolPref(PREF_MATCH_LOCAL_LAYOUT)) {
+        setMatchLocalLayout(defaultMatchLocalLayout());
+      }
+    });
+  }, [setMatchLocalLayout]);
   // Store-backed (not localStorage): Rust reads these at connect time.
   const [losslessRefresh, setLosslessRefresh] = useAppSetting("lossless_refresh", true);
   const [deepNames, setDeepNames] = useAppSetting("probe_other_services", true);
@@ -229,10 +231,13 @@ export function Preferences({
   // Defaults for NEW Remote Desktop hosts. They live in the Rust key-value
   // table rather than the webview so the connect path can read them later
   // without a round trip through JS.
-  const [rdpMultiMonitor, setRdpMultiMonitor] = useAppSetting("rdp_default_multi_monitor", false);
   const [rdpResolution, setRdpResolution] = useRdpResolutionDefault();
-  const [rdpAudio, setRdpAudio] = useAppSetting("rdp_default_audio", true);
-  const [rdpClipboard, setRdpClipboard] = useAppSetting("rdp_default_redirect_clipboard", true);
+  const [rdpAudio, setRdpAudio] = useAppSetting(RDP_DEFAULT_KEYS.audio, true, (on) =>
+    setRdpDefault("audio", on ? "play-locally" : "leave-at-server"),
+  );
+  const [rdpClipboard, setRdpClipboard] = useAppSetting(RDP_DEFAULT_KEYS.clipboard, true, (on) =>
+    setRdpDefault("clipboard", on),
+  );
   const [multipleSessions, setMultipleSessions] = useAppSetting(ALLOW_MULTIPLE_SESSIONS_KEY, false);
   // The SOCKS5 proxy, read by the shell when a session opens. Fields exist
   // only while the switch is on: an unused proxy should not leave two empty
@@ -240,9 +245,6 @@ export function Preferences({
   const [proxyOn, setProxyOn] = useAppSetting("proxy_enabled", false);
   const [proxyHost, setProxyHost] = useAppSettingString("proxy_host", "");
   const [proxyPort, setProxyPort] = useAppSettingString("proxy_port", "1080");
-  const [proxyTesting, setProxyTesting] = useState(false);
-  const [proxyTestNote, setProxyTestNote] = useState<string | null>(null);
-  const [proxyTestOk, setProxyTestOk] = useState(false);
   const [clipboardAuto, setClipboardAuto] = usePref(PREF_CLIPBOARD_AUTO, true);
   const [clipboardOnFocus, setClipboardOnFocus] = usePref(PREF_CLIPBOARD_ON_FOCUS, true);
   const [clipboardOnPaste, setClipboardOnPaste] = usePref(PREF_CLIPBOARD_ON_PASTE, true);
@@ -252,6 +254,7 @@ export function Preferences({
   // show what the session window will actually do, which for an install that
   // lost its toolbar to the old "hide it for good" behaviour is "shown".
   const [hideToolbar, setHideToolbar] = usePref(PREF_HIDE_TOOLBAR, readToolbarHidden());
+  const [autoHideToolbar, setAutoHideToolbar] = usePref(PREF_AUTO_HIDE_TOOLBAR, true);
   const [zoomLocked, setZoomLocked] = usePref(PREF_ZOOM_LOCKED, false);
   const [edgePan, setEdgePan] = usePref(PREF_EDGE_PAN, true);
   const [hideAgentStatus, setHideAgentStatus] = usePref(PREF_HIDE_AGENT_STATUS, false);
@@ -262,93 +265,98 @@ export function Preferences({
   const t = useT();
   const lang = useLang();
 
-  const testProxy = async (): Promise<void> => {
-    if (proxyTesting) return;
-    setProxyTesting(true);
-    setProxyTestNote(null);
-    try {
-      if (!inTauri()) {
-        setProxyTestOk(false);
-        setProxyTestNote(t("prefs.socks5TestUnavailable"));
-        return;
-      }
-      await invoke("test_socks5_proxy", { host: proxyHost, port: proxyPort });
-      setProxyTestOk(true);
-      setProxyTestNote(t("prefs.socks5TestOk"));
-    } catch (err) {
-      setProxyTestOk(false);
-      setProxyTestNote(err instanceof Error ? err.message : String(err));
-    } finally {
-      setProxyTesting(false);
-    }
-  };
   const themeRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const tabs = tabsFor();
+  const results = query.trim() ? findPreferences(query, t) : [];
 
   useEffect(() => {
-    void safeInvoke<string | null>("credential_backend", undefined, null).then(setCredBackend);
-  }, []);
+    const section = panel.current;
+    if (!section || query.trim()) return;
+    section.scrollTop = 0;
+    if (!destination) return;
+    const row = Array.from(section.querySelectorAll<HTMLElement>("[data-pref-label]"))
+      .find((element) => element.dataset.prefLabel === destination);
+    const control = row?.querySelector<HTMLElement>('input:not(:disabled), select, button[tabindex="0"], button:not(:disabled)');
+    (control && !control.matches(":disabled") ? control : section).focus();
+    row?.scrollIntoView?.({ block: "nearest" });
+  }, [destination, query, tab]);
 
-  // Escape closes, like every other modal in the app (the X was the only way out).
   useEffect(() => {
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [onClose]);
+    if (tab !== "Security") return;
+    let active = true;
+    setCredBackend(undefined);
+    void safeInvoke<string | null>("credential_backend", undefined, null).then((backend) => {
+      if (active) setCredBackend(backend);
+    });
+    return () => { active = false; };
+  }, [tab]);
+
+  function openResult(section: Tab, label: string) {
+    setDestination(label);
+    setTab(section);
+    setQuery("");
+  }
 
   return (
-    <div
-      className="fade-in fixed inset-0 z-40 flex items-center justify-center bg-scrim"
-      onPointerDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={t("prefs.title")}
-        className="flex h-[560px] w-[760px] max-w-[calc(100vw-32px)] overflow-hidden rounded-lg border border-subtle bg-surface shadow-(--shadow-pop)"
-      >
-        <nav className="w-44 shrink-0 space-y-0.5 border-r border-subtle bg-inset/40 p-2.5" aria-label={t("prefs.sectionsAria")}>
+    <>
+      {!vaultPrompt && (
+      <Dialog title={t("prefs.title")} width={800} onClose={onClose} initialFocusSelector="#prefs-search">
+        <div className="mb-4 flex flex-wrap items-end gap-2">
+          <label className="min-w-0 flex-1 text-sm font-medium">
+            {t("prefs.search")}
+            <input id="prefs-search" type="search" className="field mt-1" value={query}
+              placeholder={t("prefs.searchPlaceholder")}
+              onChange={(event) => { setQuery(event.target.value); setDestination(null); }}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && results[0]) {
+                  event.preventDefault();
+                  openResult(results[0].tab, results[0].label);
+                }
+              }} />
+          </label>
+        </div>
+        {query.trim() ? (
+          <div className="max-h-[50dvh] space-y-2 overflow-y-auto">
+            <p role="status" className="text-xs text-secondary">
+              {results.length ? t("prefs.searchResults", { count: results.length }) : t("prefs.searchEmpty")}
+            </p>
+            {results.length > 0 && (
+              <ul className="space-y-1">
+                {results.map(({ tab: section, label }) => (
+                  <li key={section + label}>
+                    <button type="button" className="w-full rounded-md border border-subtle px-3 py-2 text-start hover:bg-inset"
+                      onClick={() => openResult(section, label)}>
+                      <span className="block text-sm font-medium">{label}</span>
+                      <span className="text-xs text-secondary">{t(TAB_LABELS[section])}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        ) : (
+        <div className="flex min-h-0 flex-col gap-3 min-[640px]:flex-row">
+        <nav className="flex shrink-0 flex-wrap gap-1 min-[640px]:w-36 min-[640px]:flex-col min-[640px]:border-e min-[640px]:pe-2" aria-label={t("prefs.sectionsAria")}>
           {tabs.map((id) => (
             <button
               key={id}
               type="button"
               aria-current={tab === id ? "true" : undefined}
               className={classNames(
-                "block w-full rounded-sm px-2.5 py-1.5 text-start text-sm",
+                "min-h-8 rounded-sm px-2.5 py-1.5 text-start text-sm",
                 tab === id ? "bg-accent/15 font-medium text-primary" : "text-secondary hover:bg-inset",
               )}
-              onClick={() => setTab(id)}
+              onClick={() => { setTab(id); setDestination(null); }}
             >
               {t(TAB_LABELS[id])}
             </button>
           ))}
         </nav>
-        <div className="flex min-w-0 flex-1 flex-col">
-          <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-subtle px-4">
-            <h2 className="text-base font-semibold text-primary">{t(TAB_LABELS[tab])}</h2>
-            <div className="flex items-center gap-1.5">
-              <LanguageSwitch />
-              <button type="button" aria-label={t("prefs.closeAria")} className="rounded-sm p-1 text-tertiary hover:text-primary" onClick={onClose}>
-                <IconX size={16} />
-              </button>
-            </div>
-          </div>
-          <div className="flex-1 space-y-5 overflow-y-auto p-5">
+        <div ref={panel} tabIndex={-1} role="region" aria-label={t(TAB_LABELS[tab])}
+          className="max-h-[50dvh] min-w-0 flex-1 space-y-5 overflow-y-auto p-2 outline-none">
+            <h3 className="text-base font-semibold">{t(TAB_LABELS[tab])}</h3>
             {tab === "General" ? (
               <>
-                <Toggle
-                  label={t("library.livePreviews")}
-                  description={t("prefs.livePreviewsHint")}
-                  value={livePreviews}
-                  onChange={setLivePreviews}
-                />
                 <Toggle
                   label={t("prefs.compactDensity")}
                   description={t("prefs.compactDensityHint")}
@@ -389,7 +397,7 @@ export function Preferences({
                 <div>
                   <p className="text-sm font-medium text-primary">{t("prefs.theme")}</p>
                   <p className="mb-2 text-xs text-tertiary">{t("prefs.themeHint")}</p>
-                  <div className="flex gap-2" role="radiogroup" aria-label={t("prefs.theme")}>
+                  <div className="flex flex-wrap gap-2" role="radiogroup" aria-label={t("prefs.theme")}>
                     {THEME_CHOICES.map((choice, i) => (
                       <button
                         key={choice}
@@ -429,6 +437,7 @@ export function Preferences({
                     ))}
                   </div>
                 </div>
+                <LanguageSwitch />
               </>
             ) : null}
             {tab === "Connections" ? (
@@ -467,15 +476,6 @@ export function Preferences({
                   one bad server quietly lower the bar for every other one.
                 */}
                 <SectionHeading>{t("prefs.rdpDefaults")}</SectionHeading>
-                <Toggle
-                  label={t("prefs.allMonitors")}
-                  description={t("prefs.allMonitorsHint")}
-                  value={rdpMultiMonitor}
-                  onChange={(on) => {
-                    setRdpDefault("monitors", on ? "all" : "primary");
-                    setRdpMultiMonitor(on);
-                  }}
-                />
                 <label className="block">
                   <span className="text-sm text-primary">{t("prefs.resolutionForNew")}</span>
                   <span className="mt-0.5 block text-xs text-tertiary">
@@ -502,19 +502,13 @@ export function Preferences({
                   label={t("prefs.playRemoteSound")}
                   description={t("prefs.playRemoteSoundHint")}
                   value={rdpAudio}
-                  onChange={(on) => {
-                    setRdpDefault("audio", on ? "play-locally" : "leave-at-server");
-                    setRdpAudio(on);
-                  }}
+                  onChange={setRdpAudio}
                 />
                 <Toggle
                   label={t("prefs.shareClipboardRdp")}
                   description={t("prefs.shareClipboardRdpHint")}
                   value={rdpClipboard}
-                  onChange={(on) => {
-                    setRdpDefault("clipboard", on);
-                    setRdpClipboard(on);
-                  }}
+                  onChange={setRdpClipboard}
                 />
               </>
             ) : null}
@@ -525,6 +519,12 @@ export function Preferences({
                   description={t("prefs.hideToolbarHint")}
                   value={hideToolbar}
                   onChange={setHideToolbar}
+                />
+                <Toggle
+                  label={t("prefs.autoHideToolbar")}
+                  description={t("prefs.autoHideToolbarHint")}
+                  value={autoHideToolbar}
+                  onChange={setAutoHideToolbar}
                 />
                 <Toggle
                   label={t("session.lockZoom")}
@@ -671,24 +671,43 @@ export function Preferences({
                   description={t("prefs.clipboardOnFocusHint")}
                   value={clipboardOnFocus}
                   onChange={setClipboardOnFocus}
+                  disabled={!clipboardAuto}
                 />
                 <Toggle
                   label={t("prefs.clipboardOnPaste")}
                   description={t("prefs.clipboardOnPasteHint")}
                   value={clipboardOnPaste}
                   onChange={setClipboardOnPaste}
+                  disabled={!clipboardAuto}
                 />
               </>
             ) : null}
             {tab === "Security" ? (
               <>
-                <div>
+                <div data-pref-label={t("prefs.credentialStorage")}>
                   <p className="text-sm font-medium text-primary">{t("prefs.credentialStorage")}</p>
-                  <p className="text-xs text-tertiary">
-                    {credBackend
-                      ? t("prefs.credentialsIn", { backend: credBackend })
-                      : t("prefs.credentialsKeychain")}
+                  <p role="status" className="mt-1 text-xs text-secondary">
+                    {!inTauri() ? t("prefs.credentialsDesktop")
+                      : credBackend === undefined ? t("prefs.credentialsChecking")
+                        : credBackend ? t(credentialBackendKey(credBackend))
+                          : t("prefs.backendUnknown")}
                   </p>
+                  {/*
+                    A locked vault is not a state to describe and leave: every
+                    password save fails until somebody opens it, and the error
+                    the save throws points at this door without naming it.
+                  */}
+                  {credBackend === "Locked" ? (
+                    <div className="mt-2 flex items-center gap-2">
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={() => setVaultPrompt(true)}
+                      >
+                        {t("vault.unlockAction")}
+                      </button>
+                    </div>
+                  ) : null}
                 </div>
               </>
             ) : null}
@@ -719,59 +738,11 @@ export function Preferences({
                     value={proxyOn}
                     onChange={setProxyOn}
                   />
-                  {proxyOn ? (
-                    <div className="mt-4 flex flex-col gap-3">
-                      <label className="block text-sm">
-                        {t("prefs.socks5Host")}
-                        <input
-                          dir="ltr"
-                          spellCheck={false}
-                          autoComplete="off"
-                          value={proxyHost}
-                          onChange={(event) => {
-                            setProxyTestNote(null);
-                            setProxyHost(event.target.value);
-                          }}
-                          placeholder="127.0.0.1"
-                          className="mt-1 w-full rounded border border-subtle bg-inset p-2"
-                        />
-                      </label>
-                      <label className="block text-sm">
-                        {t("prefs.socks5Port")}
-                        <input
-                          dir="ltr"
-                          inputMode="numeric"
-                          spellCheck={false}
-                          autoComplete="off"
-                          value={proxyPort}
-                          onChange={(event) => {
-                            setProxyTestNote(null);
-                            setProxyPort(event.target.value);
-                          }}
-                          placeholder="1080"
-                          className="mt-1 w-full rounded border border-subtle bg-inset p-2"
-                        />
-                        <span className="mt-1 block text-xs text-secondary">
-                          {t("prefs.socks5PortHint")}
-                        </span>
-                      </label>
-                      <p className="text-xs text-secondary">{t("prefs.socks5Scope")}</p>
-                      <button
-                        type="button"
-                        className="btn-secondary self-start"
-                        disabled={proxyTesting}
-                        onClick={() => void testProxy()}
-                      >
-                        {proxyTesting ? t("prefs.socks5Testing") : t("prefs.socks5Test")}
-                      </button>
-                      {proxyTestNote ? (
-                        <p className={proxyTestOk ? "text-xs text-secondary" : "text-xs text-warning"}>
-                          {proxyTestNote}
-                        </p>
-                      ) : null}
-                    </div>
-                  ) : null}
+                  {proxyOn && (
+                    <ProxyCheck host={proxyHost} port={proxyPort} setHost={setProxyHost} setPort={setProxyPort} />
+                  )}
                 </div>
+                <RegistryCheck />
               </>
             ) : null}
             {/*
@@ -781,6 +752,22 @@ export function Preferences({
               which put the switch behind the feature and the chrome in front
               of the machines; this tab is now the only way in, in both states.
             */}
+            {tab === "Other" && (
+              <>
+                <Toggle
+                  label={t("prefs.showRunbooks")}
+                  description={t("prefs.showRunbooksHint")}
+                  value={settings.showRunbooks}
+                  onChange={(showRunbooks) => update({ showRunbooks })}
+                />
+                <Toggle
+                  label={t("prefs.showSessionMenu")}
+                  description={t("prefs.showSessionMenuHint")}
+                  value={settings.showSessionMenu}
+                  onChange={(showSessionMenu) => update({ showSessionMenu })}
+                />
+              </>
+            )}
             {tab === "Agents" ? (
               <>
                 <AgentSettings />
@@ -807,10 +794,24 @@ export function Preferences({
                 </div>
               </>
             ) : null}
-          </div>
         </div>
-      </div>
-    </div>
+        </div>
+        )}
+      </Dialog>
+      )}
+      {vaultPrompt ? (
+        <UnlockVaultPrompt
+          onDone={() => {
+            setVaultPrompt(false);
+            setCredBackend(undefined);
+            void safeInvoke<string | null>("credential_backend", undefined, null).then(
+              setCredBackend,
+            );
+          }}
+          onCancel={() => setVaultPrompt(false)}
+        />
+      ) : null}
+    </>
   );
 }
 
@@ -837,7 +838,7 @@ function Choice<T extends string>({
   const lang = useLang();
   const refs = useRef<Array<HTMLButtonElement | null>>([]);
   return (
-    <div>
+    <div data-pref-label={label}>
       <p className="text-sm font-medium text-primary">{label}</p>
       <p className="mb-2 text-xs text-tertiary">{description}</p>
       <div className="flex flex-wrap gap-2" role="radiogroup" aria-label={label}>
@@ -897,7 +898,7 @@ function Toggle({
   disabled?: boolean;
 }): ReactNode {
   return (
-    <label className="flex items-start justify-between gap-6">
+    <label data-pref-label={label} className="flex items-start justify-between gap-6">
       <span>
         <span className="block text-sm font-medium text-primary">{label}</span>
         <span className="block text-xs text-tertiary">{description}</span>

@@ -25,6 +25,43 @@ pub enum QualityPreset {
     BlackAndWhite,
 }
 
+impl QualityPreset {
+    /// The spelling used by the host profile column and the agent wire.
+    ///
+    /// One definition so a preset reported by one side can always be parsed by
+    /// the other; the three hand-written copies used to drift.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+            Self::BlackAndWhite => "bw",
+        }
+    }
+
+    /// Parse a preset name, accepting the long `black-and-white` alias.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "auto" => Some(Self::Auto),
+            "high" => Some(Self::High),
+            "medium" => Some(Self::Medium),
+            "low" => Some(Self::Low),
+            "bw" | "black-and-white" => Some(Self::BlackAndWhite),
+            _ => None,
+        }
+    }
+
+    /// Profile strings are user-edited and an unknown value means Auto, not a
+    /// failed connection.
+    #[must_use]
+    pub fn parse_or_auto(name: &str) -> Self {
+        Self::parse(name).unwrap_or(Self::Auto)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Connection options
 // ---------------------------------------------------------------------------
@@ -595,20 +632,86 @@ impl Default for ReconnectPolicy {
 
 impl ReconnectPolicy {
     /// Delay before attempt `attempt` (1-based), with jitter applied.
+    ///
+    /// A profile is user-editable JSON, so every float and exponent here must
+    /// be assumed hostile. An out-of-range `jitter` used to make `jittered`
+    /// NaN, which `as u64` turns into `0` — a tight reconnect loop that
+    /// hammered the peer and spun the UI. Clamp first, stay finite throughout,
+    /// and fall back to the un-jittered cap rather than zero.
     pub fn delay_for(&self, attempt: u32, rand_unit: f64) -> std::time::Duration {
-        let base =
-            (self.initial_delay_ms as f64) * self.multiplier.powi(attempt.saturating_sub(1) as i32);
-        let capped = base.min(self.max_delay_ms as f64);
-        let jitter_span = capped * self.jitter;
-        // rand_unit in [0,1) -> symmetric jitter around `capped`
-        let jittered = capped - jitter_span + (2.0 * jitter_span * rand_unit);
-        std::time::Duration::from_millis(jittered.max(0.0) as u64)
+        let initial = (self.initial_delay_ms as f64).max(0.0);
+        let multiplier = self.multiplier.abs().max(1.0);
+        // Bound the exponent so a huge attempt count cannot overflow `powi`
+        // into `inf` (or wrap a negative `as i32` on 32-bit targets).
+        let exp = attempt.saturating_sub(1).min(i32::MAX as u32) as i32;
+        let base = initial * multiplier.powi(exp);
+        let cap = (self.max_delay_ms as f64).max(0.0);
+        let capped = if base.is_finite() { base.min(cap) } else { cap };
+        let jitter = self.jitter.clamp(0.0, 1.0);
+        let unit = rand_unit.clamp(0.0, 1.0);
+        let jitter_span = capped * jitter;
+        // Symmetric jitter around `capped`.
+        let jittered = capped - jitter_span + (2.0 * jitter_span * unit);
+        let millis = if jittered.is_finite() {
+            jittered.clamp(0.0, u64::MAX as f64) as u64
+        } else {
+            capped as u64
+        };
+        std::time::Duration::from_millis(millis)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hostile_reconnect_policy_never_collapses_to_zero_delay() {
+        let policy = ReconnectPolicy {
+            enabled: true,
+            max_attempts: None,
+            initial_delay_ms: 250,
+            max_delay_ms: 15_000,
+            multiplier: f64::NAN,
+            jitter: f64::NAN,
+        };
+        // NaN inputs and an unbounded attempt count must not produce a zero
+        // (tight loop) or a non-finite Duration.
+        let d = policy.delay_for(u32::MAX, 0.5);
+        assert!(d >= std::time::Duration::from_millis(250), "{d:?}");
+        assert!(d <= std::time::Duration::from_millis(15_000), "{d:?}");
+
+        let huge = ReconnectPolicy {
+            jitter: 1e9,
+            multiplier: -2.0,
+            ..policy
+        };
+        let d = huge.delay_for(3, 1.0);
+        assert!(d >= std::time::Duration::from_millis(0), "{d:?}");
+        assert!(d <= std::time::Duration::from_millis(15_000), "{d:?}");
+    }
+
+    #[test]
+    fn quality_names_round_trip_and_the_long_alias_is_accepted() {
+        for preset in [
+            QualityPreset::Auto,
+            QualityPreset::High,
+            QualityPreset::Medium,
+            QualityPreset::Low,
+            QualityPreset::BlackAndWhite,
+        ] {
+            assert_eq!(QualityPreset::parse(preset.as_str()), Some(preset));
+        }
+        assert_eq!(
+            QualityPreset::parse("black-and-white"),
+            Some(QualityPreset::BlackAndWhite)
+        );
+        assert_eq!(QualityPreset::parse("nonsense"), None);
+        assert_eq!(
+            QualityPreset::parse_or_auto("nonsense"),
+            QualityPreset::Auto
+        );
+    }
 
     /// The webview parses this blob, so its shape is a contract and not an
     /// implementation detail. `ui/src/lib/rdp.ts` carries the matching reader,

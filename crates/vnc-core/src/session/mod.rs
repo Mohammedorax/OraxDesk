@@ -14,7 +14,7 @@ pub(crate) mod reconnect;
 pub(crate) mod run_loop;
 
 use crate::types::{ConnectOptions, SessionEvent};
-use remote_core::{OptionsMismatch, ProtocolDriver, ProtocolKind};
+use remote_core::{pump::COMMAND_QUEUE, OptionsMismatch, ProtocolDriver, ProtocolKind};
 use tokio::sync::mpsc;
 
 pub use remote_core::SessionHandle;
@@ -39,7 +39,7 @@ impl Session {
         options: ConnectOptions,
         events: mpsc::Sender<SessionEvent>,
     ) -> SessionHandle {
-        let (commands_tx, commands_rx) = mpsc::channel(256);
+        let (commands_tx, commands_rx) = mpsc::channel(COMMAND_QUEUE);
         let cancel = tokio_util::sync::CancellationToken::new();
         let handle = SessionHandle {
             id: id.clone(),

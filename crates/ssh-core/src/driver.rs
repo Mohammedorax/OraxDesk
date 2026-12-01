@@ -374,10 +374,12 @@ fn translate_state(state: TerminalState) -> Option<SessionEvent> {
             attempt,
             delay_ms,
             reason,
+            symbol,
         } => SessionEvent::StateChanged(SessionState::Reconnecting {
             attempt,
             next_retry_ms: delay_ms,
             reason,
+            symbol: symbol.map(str::to_owned),
         }),
         TerminalState::Disconnected {
             reason,
@@ -538,15 +540,18 @@ mod tests {
             attempt: 3,
             delay_ms: 2000,
             reason: "broken pipe".into(),
+            symbol: Some("ssh-unresponsive"),
         });
         match out {
             Some(SessionEvent::StateChanged(SessionState::Reconnecting {
                 attempt,
                 next_retry_ms,
+                symbol,
                 ..
             })) => {
                 assert_eq!(attempt, 3);
                 assert_eq!(next_retry_ms, 2000);
+                assert_eq!(symbol.as_deref(), Some("ssh-unresponsive"));
             }
             other => panic!("expected a reconnecting state, got {other:?}"),
         }

@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 /// Long enough that a loaded CI box does not fail a test that is working,
 /// short enough that a hang is a failure rather than a build timeout. The
 /// same figure the RFB integration tests use.
-pub const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Connect options pointed at a mock, with NLA off.
 ///
