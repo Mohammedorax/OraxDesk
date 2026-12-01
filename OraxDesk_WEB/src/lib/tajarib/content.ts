@@ -293,7 +293,7 @@ const ar: Dict = {
     pageLabel: "صفحة الإصدارات",
     sourceLabel: "المصدر (ZIP)",
     installGuide: "دليل التثبيت",
-    verifyNote: "توقيع التحديث يختلف عن توقيع ناشر ويندوز. طابق SHA‑256 مع ملف التحقق المنشور عند توفره.",
+    verifyNote: "راجع حالة توقيع ويندوز وتوثيق Apple في صفحة الإصدار. طابق بصمة SHA‑256 مع ملف التحقق المنشور.",
     checksumLabel: "ملف التحقق SHA‑256",
     platforms: [
       {
@@ -459,7 +459,7 @@ const en: Dict = {
     pageLabel: "Releases page",
     sourceLabel: "Source (ZIP)",
     installGuide: "Installation guide",
-    verifyNote: "Updater signatures and Windows publisher signatures are separate. Compare SHA-256 with the published checksum file when available.",
+    verifyNote: "See the release notes for Windows publisher signing and Apple notarization. Compare SHA-256 with the published checksum file.",
     checksumLabel: "SHA-256 checksums",
     platforms: [
       {

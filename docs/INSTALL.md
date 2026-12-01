@@ -5,9 +5,7 @@ Download the file for your platform from the
 
 The file names below describe the available package formats. Check the assets
 on the release page to see the platforms and formats published for that release.
-The v0.31.9 release contains Windows x64 packages, including an unsigned
-portable executable. Updater signatures and Windows publisher signatures are
-separate.
+Release notes state the publisher-signature and notarization status of each build.
 
 | Platform | File |
 |---|---|
@@ -28,20 +26,10 @@ by side and contend for the same data and single-instance lock.
 
 ## macOS
 
-Open the DMG and drag the app to Applications.
-
-The build is signed with a Developer ID certificate and notarized by Apple, so
-it opens normally. There is no "damaged and can't be opened" dialog and no
-right-click-to-Open workaround. The binary is universal, so it runs natively on
-both Apple Silicon and Intel.
-
-Check it yourself if you want:
-
-```sh
-spctl -a -vv -t exec /Applications/OraxDesk.app
-# source=Notarized Developer ID
-# origin=Developer ID Application: <certificate holder> (<team ID>)
-```
+Open the DMG and drag the app to Applications. Check the release notes for its
+Developer ID signature and Apple notarization status. macOS can block a download
+that uses only an ad-hoc signature. The universal bundle contains both Apple
+silicon and Intel builds.
 
 The macOS releases from v0.27.1 through v0.27.4 omitted the `dvv` executable.
 If the **AI Agents** panel says “This build has no dvv inside it to register”,
@@ -70,9 +58,9 @@ Choose the setup executable for a normal installation or the MSI for managed
 deployment. Use the portable executable on releases that include it when you
 prefer to run without installing.
 
-For v0.31.9, the Windows setup and MSI have updater signature files alongside
-them. Windows Authenticode is a separate signature. The public v0.31.9 setup
-executable has no Authenticode signature.
+Windows SmartScreen may warn when an installer has no Authenticode publisher
+signature. The OraxDesk updater checks its own signatures against the key bundled
+with the app.
 
 Compare the SHA-256 checksum with the release manifest when the asset is listed.
 
@@ -82,11 +70,14 @@ Get-FileHash -Algorithm SHA256 .\OraxDesk_<version>_x64-setup.exe
 
 ## Linux
 
+The 0.31.11 packages are built on Ubuntu 24.04 x64. Use that release or a
+distribution with compatible system libraries.
+
 ```sh
 sudo apt install ./OraxDesk_<version>_amd64.deb      # Debian, Ubuntu
 sudo dnf install ./OraxDesk-<version>-1.x86_64.rpm   # Fedora, RHEL
 
-chmod +x OraxDesk_<version>_amd64.AppImage           # anywhere else
+chmod +x OraxDesk_<version>_amd64.AppImage           # on a compatible x64 distribution
 ./OraxDesk_<version>_amd64.AppImage
 ```
 
@@ -106,8 +97,7 @@ encrypted file protected by a master password you choose.
 
 ## Verifying a download
 
-Every release lists SHA-256 checksums. v0.31.9 publishes them as
-`SHA256SUMS.txt` in the release assets.
+The latest release includes `SHA256SUMS.txt` alongside the downloadable files.
 
 ```sh
 shasum -a 256 <file>                      # macOS, Linux
