@@ -1,0 +1,93 @@
+
+name: Stage verified OraxDesk 0.31.11
+
+on:
+  push:
+    branches: [codex/release-03111-staging]
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      PACKAGE_COMMIT: a13788f47c798f0af6434748b589a5ff1a599b9a
+      RELEASE_ID: "465301604"
+      RELEASE_TAG: "0.31.11"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify package build provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          primary=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/46726507356/jobs")
+          alternate=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/46730831781/jobs")
+          for ID in 46726507356 46730831781; do
+            test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ID" --jq .head_sha)" = "$PACKAGE_COMMIT"
+          done
+          for job in "Windows (x64 installer)" "macOS (universal)" "Linux (OraxDesk Support)"; do
+            jq -e --arg name "$job" '.jobs | any(.name == $name and .conclusion == "success")' <<< "$primary" > /dev/null
+          done
+          jq -e '.jobs | any(.name == "macOS (universal)" and (.steps | any(.name == "Verify macOS keyboard capture stops cleanly" and .conclusion == "success")))' <<< "$primary" > /dev/null
+          jq -e '.jobs | any(.name == "Linux (deb + rpm + AppImage)" and .conclusion == "success")' <<< "$alternate" > /dev/null
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: deskvnc*
+          path: ${{ runner.temp }}/verified
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: 46726507356
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: deskvncviewer-linux-x64
+          path: ${{ runner.temp }}/verified/deskvncviewer-linux-x64
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: 46730831781
+
+      - name: Verify package contents and assemble release metadata
+        run: python3 scripts/stage-release-03111.py "$RUNNER_TEMP/verified"
+
+      - name: Upload verified packages to the existing draft
+        shell: bash
+        run: |
+          set -euo pipefail
+          draft=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID")
+          jq -e --arg tag "$RELEASE_TAG" --arg sha "$PACKAGE_COMMIT" \
+            '.draft and (.prerelease | not) and .tag_name == $tag and .target_commitish == $sha' <<< "$draft"
+          upload=()
+          for path in "$RUNNER_TEMP/verified/upload/"*; do
+            name=$(basename "$path")
+            hash=$(sha256sum "$path" | cut -d' ' -f1)
+            present=$(jq -r --arg name "$name" '.assets[] | select(.name == $name) | .digest' <<< "$draft")
+            if [[ -z "$present" ]]; then
+              upload+=("$path")
+            else
+              test "$present" = "sha256:$hash"
+            fi
+          done
+          if (( ${#upload[@]} )); then
+            gh release upload "$RELEASE_TAG" "${upload[@]}" --repo "$GITHUB_REPOSITORY"
+          fi
+          draft=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID")
+          jq -e '.draft and (.assets | length == 13)' <<< "$draft"
+          for path in "$RUNNER_TEMP/verified/upload/"*; do
+            name=$(basename "$path")
+            hash=$(sha256sum "$path" | cut -d' ' -f1)
+            jq -e --arg name "$name" --arg digest "sha256:$hash" \
+              '.assets | any(.name == $name and .state == "uploaded" and .digest == $digest)' <<< "$draft" > /dev/null
+            printf 'PASS %s %s\n' "$name" "$hash"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oraxdesk-release-verification
+          path: |
+            ${{ runner.temp }}/verified/upload/SHA256SUMS.txt
+            ${{ runner.temp }}/verified/upload/latest.json
+          if-no-files-found: error
