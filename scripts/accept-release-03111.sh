@@ -112,7 +112,7 @@ WRAPPER
   Xvfb "$DISPLAY" -screen 0 1280x800x24 -nolisten tcp >"$output/xvfb.log" 2>&1 &
   display_pid=$!
   start_app() {
-    runuser -u acceptance -- env HOME="$HOME" USER=acceptance DISPLAY="$DISPLAY" \\
+    runuser -u acceptance -- env HOME="$HOME" USER=acceptance DISPLAY="$DISPLAY" WEBKIT_DISABLE_DMABUF_RENDERER=1 dbus-run-session -- "$app" >>"$output/app.log" 2>&1 &
       WEBKIT_DISABLE_DMABUF_RENDERER=1 dbus-run-session -- "$app" >>"$output/app.log" 2>&1 &
     app_pid=$!
   }
