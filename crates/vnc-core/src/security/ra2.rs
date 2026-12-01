@@ -62,7 +62,7 @@ use eax::Eax;
 use rand::Rng;
 use rsa::pkcs8::EncodePublicKey;
 use rsa::traits::PublicKeyParts;
-use rsa::{BoxedUint, Pkcs1v15Encrypt, RsaPrivateKey, RsaPublicKey};
+use rsa::{BoxedUint, Pkcs1v15Encrypt, PrivateKey, PublicKey};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -313,7 +313,7 @@ async fn recv_frame(stream: &mut BoxedStream, cipher: &mut Ra2Cipher) -> Result<
 /// ## Why this is still the authenticated key
 ///
 /// `key` is not a re-parse of some other message: it is the very
-/// `RsaPublicKey` this handshake goes on to use, and it is derived from the
+/// `PublicKey` this handshake goes on to use, and it is derived from the
 /// same bytes that end up in `server_public_blob`. Those bytes are authenticated
 /// twice over, later in the handshake:
 ///
@@ -327,7 +327,7 @@ async fn recv_frame(stream: &mut BoxedStream, cipher: &mut Ra2Cipher) -> Result<
 /// Canonicalisation does not weaken that: it is a deterministic function of
 /// `(n, e)`, so equal blobs give equal fingerprints, and the fingerprint cannot
 /// be made to describe a key other than the one actually in use.
-fn key_fingerprint(key: &RsaPublicKey) -> Result<String> {
+fn key_fingerprint(key: &PublicKey) -> Result<String> {
     let spki = key
         .to_public_key_der()
         .map_err(|e| VncError::Protocol(format!("RA2 server key could not be encoded: {e}")))?;
@@ -342,7 +342,7 @@ fn key_fingerprint(key: &RsaPublicKey) -> Result<String> {
 /// `TrustDecision::Changed` is returned rather than raised; the caller turns it
 /// into `VncError::CertificateMismatch`, which `needs_user_action()` marks as
 /// terminal so the reconnect loop never retries into a suspected interceptor.
-fn evaluate_trust(key: &RsaPublicKey, bits: u32, pin: Option<&str>) -> Result<TrustDecision> {
+fn evaluate_trust(key: &PublicKey, bits: u32, pin: Option<&str>) -> Result<TrustDecision> {
     let fingerprint = key_fingerprint(key)?;
     let actual = normalize_fingerprint(&fingerprint);
 
@@ -391,7 +391,7 @@ pub(crate) async fn handshake(
     let server_n = read_bytes_max(&mut stream, server_bytes, 1024, "RA2 server modulus").await?;
     let server_e = read_bytes_max(&mut stream, server_bytes, 1024, "RA2 server exponent").await?;
 
-    let server_key = RsaPublicKey::new(
+    let server_key = PublicKey::new(
         BoxedUint::from_be_slice_vartime(&server_n),
         BoxedUint::from_be_slice_vartime(&server_e),
     )
@@ -445,7 +445,7 @@ pub(crate) async fn handshake(
     // RSA keygen is hundreds of milliseconds of pure CPU; keep it off the
     // reactor thread.
     let client_key =
-        tokio::task::spawn_blocking(|| RsaPrivateKey::new(&mut rand::rng(), CLIENT_KEY_BITS))
+        tokio::task::spawn_blocking(|| PrivateKey::new(&mut rand::rng(), CLIENT_KEY_BITS))
             .await
             .map_err(|e| VncError::Other(format!("RSA key generation task failed: {e}")))?
             .map_err(|e| VncError::Other(format!("could not generate an RSA key: {e}")))?;
@@ -1017,7 +1017,7 @@ mod tests {
     async fn full_handshake_against_a_simulated_server() {
         // One key for the whole test: it stands in for a single server that the
         // client meets repeatedly, which is what pinning is about.
-        let server_key = tokio::task::spawn_blocking(|| RsaPrivateKey::new(&mut rand::rng(), 2048))
+        let server_key = tokio::task::spawn_blocking(|| PrivateKey::new(&mut rand::rng(), 2048))
             .await
             .unwrap()
             .unwrap();
@@ -1054,7 +1054,7 @@ mod tests {
                 // Client public key.
                 let mut client_blob = vec![0u8; 4 + 512];
                 server_side.read_exact(&mut client_blob).await.unwrap();
-                let client_pub = RsaPublicKey::new(
+                let client_pub = PublicKey::new(
                     BoxedUint::from_be_slice_vartime(&client_blob[4..260]),
                     BoxedUint::from_be_slice_vartime(&client_blob[260..516]),
                 )
@@ -1206,10 +1206,10 @@ mod tests {
 
     /// A syntactically valid RSA public key. `n` must be odd and larger than
     /// `e`; nothing here needs it to be a real product of primes.
-    fn test_key(seed: u8) -> RsaPublicKey {
+    fn test_key(seed: u8) -> PublicKey {
         let mut n = vec![seed | 0x80; 256];
         n[255] |= 1;
-        RsaPublicKey::new(
+        PublicKey::new(
             BoxedUint::from_be_slice_vartime(&n),
             BoxedUint::from(65537u32),
         )
@@ -1294,7 +1294,7 @@ mod tests {
 
         // As sent by an honest 2048-bit server.
         let tight =
-            RsaPublicKey::new(BoxedUint::from_be_slice_vartime(&n), BoxedUint::from(e)).unwrap();
+            PublicKey::new(BoxedUint::from_be_slice_vartime(&n), BoxedUint::from(e)).unwrap();
 
         // The same key claiming 2056 bits, with a leading zero byte on the
         // modulus, and an exponent padded out to full width, which is what
@@ -1302,7 +1302,7 @@ mod tests {
         let mut padded_n = vec![0u8];
         padded_n.extend_from_slice(&n);
         let padded_e = left_pad(&e.to_be_bytes(), 257);
-        let loose = RsaPublicKey::new(
+        let loose = PublicKey::new(
             BoxedUint::from_be_slice_vartime(&padded_n),
             BoxedUint::from_be_slice_vartime(&padded_e),
         )
