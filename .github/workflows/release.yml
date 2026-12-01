@@ -86,8 +86,10 @@ jobs:
             bundle-target: x86_64-pc-windows-msvc
             toolchain-targets: x86_64-pc-windows-msvc
             artifact: windows-x64
-          - os: ubuntu-22.04
-            label: Linux (deb + AppImage)
+          # The Wayland backend uses PipeWire 1.x headers, supplied by
+          # Ubuntu 24.04 through the libpipewire-0.3 development package.
+          - os: ubuntu-24.04
+            label: Linux (deb + rpm + AppImage)
             bundle-target: x86_64-unknown-linux-gnu
             toolchain-targets: x86_64-unknown-linux-gnu
             artifact: linux-x64
@@ -124,7 +126,8 @@ jobs:
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf \
             libssl-dev libdbus-1-dev pkg-config libasound2-dev \
-          libclang-dev libpipewire-0.3-dev libspa-0.2-dev libxdo-dev libxkbcommon-dev libgbm-dev
+            libclang-dev libpipewire-0.3-dev libspa-0.2-dev libxdo-dev libxkbcommon-dev libgbm-dev \
+            libfuse2t64 rpm
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -522,6 +525,30 @@ jobs:
           done
           echo "Collected:"; ls -la dist
 
+      - name: Verify Linux packages
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          deb=(dist/*.deb)
+          rpm=(dist/*.rpm)
+          appimage=(dist/*.AppImage)
+          test -s "${deb[0]}" && test -s "${rpm[0]}" && test -s "${appimage[0]}"
+          linux_root="$(mktemp -d)"
+          dpkg-deb --info "${deb[0]}"
+          dpkg-deb --extract "${deb[0]}" "$linux_root"
+          test -x "$linux_root/usr/bin/deskvncviewer"
+          "$linux_root/usr/bin/dvv" version
+          rpm -qpl "${rpm[0]}" > "$linux_root/rpm-contents"
+          grep -Eq '/deskvncviewer$' "$linux_root/rpm-contents"
+          grep -Eq '/dvv$' "$linux_root/rpm-contents"
+          image="$PWD/${appimage[0]}"
+          chmod +x "$image"
+          cd "$linux_root"
+          "$image" --appimage-extract > /dev/null
+          test -x squashfs-root/AppRun
+          find squashfs-root -type f -name dvv -print -quit | grep -q .
+
       # Every Windows file a user runs, checked against the Windows trust
       # chain. When signing is configured a missing signature fails the build
       # rather than shipping a file SmartScreen blocks. A build run by hand is
@@ -586,9 +613,7 @@ jobs:
   # accounts with push access. Every earlier tag stopped there, which is why
   # v0.27.3 sat with a support app nobody outside the repo could download.
   #
-  # The support app for Linux: one x86_64 binary in a tarball. Its own job,
-  # on Ubuntu 24.04, because its Wayland screen capture binds PipeWire 1.0 and
-  # the viewer stays on 22.04 for the older glibc its installers promise.
+  # The standalone Linux Support app ships as a separate x86_64 tarball.
   support-linux:
     name: Linux (OraxDesk Support)
     needs: draft

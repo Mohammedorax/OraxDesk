@@ -16,7 +16,7 @@ same version are on the [same release page](https://github.com/Mohammedorax/Orax
 | Windows, for deployment tooling | `OraxDesk_<version>_x64_en-US.msi` |
 | Debian, Ubuntu | `OraxDesk_<version>_amd64.deb` |
 | Fedora, RHEL | `OraxDesk-<version>-1.x86_64.rpm` |
-| Any x64 Linux | `OraxDesk_<version>_amd64.AppImage` |
+| Compatible x64 Linux | `OraxDesk_<version>_amd64.AppImage` |
 
 ## Upgrading from DeskVNCViewer
 
@@ -80,6 +80,10 @@ Get-FileHash -Algorithm SHA256 .\OraxDesk_<version>_x64-setup.exe
 ```
 
 ## Linux
+
+The 0.31.10 Linux candidate is built on Ubuntu 24.04 x64 for its PipeWire 1.x
+headers. Use Ubuntu 24.04 or a distribution with compatible system libraries.
+An AppImage still depends on the host's glibc.
 
 ```sh
 sudo apt install ./OraxDesk_<version>_amd64.deb      # Debian, Ubuntu

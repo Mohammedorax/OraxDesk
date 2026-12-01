@@ -21,13 +21,14 @@ function normalize(text: string) {
     .replace(/[أإآٱ]/g, "ا").replace(/ى/g, "ي").replace(/ة/g, "ه");
 }
 
-export function findPreferences(query: string, t: Translate) {
+export function findPreferences(query: string, t: Translate, windowsStartup = false) {
   const words = normalize(query).trim().split(/\s+/).filter(Boolean);
   if (!words.length) return [];
   return (Object.keys(INDEX) as (keyof typeof INDEX)[]).flatMap((tab) => {
     const [heading, ...entries] = INDEX[tab];
     const title = t(heading);
-    const matches = entries.map((key) => t(key)).filter((label) =>
+    const keys: readonly MessageKey[] = tab === "Other" && windowsStartup ? [...entries, "prefs.windowsStartup"] : entries;
+    const matches = keys.map((key) => t(key)).filter((label) =>
       words.every((word) => normalize(label).includes(word)),
     );
     return matches.length ? matches.map((label) => ({ tab, label })) :

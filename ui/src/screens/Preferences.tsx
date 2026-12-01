@@ -268,7 +268,8 @@ export function Preferences({
 
   const themeRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const tabs = tabsFor();
-  const results = query.trim() ? findPreferences(query, t) : [];
+  const windowsStartup = inTauri() && /Windows/i.test(navigator.userAgent);
+  const results = query.trim() ? findPreferences(query, t, windowsStartup) : [];
 
   useEffect(() => {
     const section = panel.current;
@@ -755,7 +756,7 @@ export function Preferences({
             */}
             {tab === "Other" && (
               <>
-                {inTauri() && /Windows/i.test(navigator.userAgent) && <WindowsStartup />}
+                {windowsStartup && <WindowsStartup />}
                 <Toggle
                   label={t("prefs.showRunbooks")}
                   description={t("prefs.showRunbooksHint")}
