@@ -149,6 +149,15 @@ jobs:
         run: npm ci
         working-directory: ui
 
+      - name: Verify macOS keyboard capture stops cleanly
+        if: runner.os == 'macOS'
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          target=$(rustc -vV | sed -n 's/^host: //p')
+          cargo test --locked --release --target "$target" -p vnc-input-capture --lib \
+            macos::tests::lifecycle_without_permission_is_harmless -- --exact
+
       - name: Build universal dvv for macOS
         if: runner.os == 'macOS'
         shell: bash
