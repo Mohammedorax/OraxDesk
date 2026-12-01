@@ -1,3 +1,10 @@
-import releases from "./releases.json";
+import releaseData from "./releases.json";
 
-export { releases };
+type PackageAsset = { name: string };
+type LinuxPreview = {
+  tag: string;
+  version: string;
+  packages: Record<"deb" | "rpm" | "appImage", PackageAsset | null>;
+};
+
+export const releases: Omit<typeof releaseData, "linuxPreview"> & { linuxPreview?: LinuxPreview | null } = releaseData;

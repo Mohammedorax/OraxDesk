@@ -1,14 +1,14 @@
 "use client";
 
 import { ChevronDown, Download, Monitor } from "lucide-react";
-import { checksumHref, type PlatformItem } from "@/lib/tajarib/content";
+import { checksumHref, type Dict, type PlatformItem } from "@/lib/tajarib/content";
 import { releases } from "@/lib/tajarib/releases";
 import { useLang } from "./lang";
 import { Section } from "./shared";
 
 const installGuide = "https://github.com/Mohammedorax/OraxDesk/blob/main/docs/INSTALL.md";
 
-function DownloadCard({ platform, missingNote }: { platform: PlatformItem; missingNote: string }) {
+function DownloadCard({ platform, copy }: { platform: PlatformItem; copy: Dict["download"] }) {
   const primary = platform.key === "windows";
   return (
     <article className={`rounded-2xl border border-hairline-silver p-5 sm:p-7 ${primary ? "site-glass-download" : "bg-gallery-white"}`}>
@@ -23,6 +23,11 @@ function DownloadCard({ platform, missingNote }: { platform: PlatformItem; missi
           {platform.note !== platform.label && <p className="t-compact mt-1 text-slate">{platform.note}</p>}
         </div>
       </div>
+      {platform.preview && (
+        <a href={platform.preview.href} className="t-body-small mt-3 inline-flex items-center gap-1 font-medium text-apple-blue underline">
+          {copy.previewLabel} <bdi>{platform.preview.version}</bdi>
+        </a>
+      )}
       {platform.assets.length > 0 ? (
         <div className="mt-4 flex flex-wrap gap-2">
           {platform.assets.map((asset, index) => (
@@ -39,7 +44,7 @@ function DownloadCard({ platform, missingNote }: { platform: PlatformItem; missi
           ))}
         </div>
       ) : (
-        <p className="t-body-small mt-3 text-slate">{missingNote}</p>
+        <p className="t-body-small mt-3 text-slate">{copy.missingNote}</p>
       )}
     </article>
   );
@@ -56,7 +61,7 @@ export function DownloadSection() {
         <p className="t-feature-copy mx-auto mt-3 max-w-xl text-center text-slate">{t.download.sub}</p>
 
         <div className="mt-8">
-          <DownloadCard platform={windows} missingNote={t.download.missingNote} />
+          <DownloadCard platform={windows} copy={t.download} />
         </div>
         <details className="group mt-3 rounded-2xl border border-hairline-silver bg-gallery-white">
           <summary className="flex min-h-12 cursor-pointer list-none items-center justify-between gap-4 rounded-2xl px-5 text-sm font-medium text-ink hover:bg-ink/5 [&::-webkit-details-marker]:hidden">
@@ -64,7 +69,7 @@ export function DownloadSection() {
             <ChevronDown className="size-4 shrink-0 transition-transform group-open:rotate-180 motion-reduce:transition-none" aria-hidden="true" />
           </summary>
           <div className="grid gap-3 px-3 pb-3 sm:grid-cols-2">
-            {other.map((platform) => <DownloadCard key={platform.key} platform={platform} missingNote={t.download.missingNote} />)}
+            {other.map((platform) => <DownloadCard key={platform.key} platform={platform} copy={t.download} />)}
           </div>
         </details>
 

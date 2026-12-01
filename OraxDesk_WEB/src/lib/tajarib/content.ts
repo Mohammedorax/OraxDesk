@@ -26,6 +26,7 @@ export interface PlatformItem {
   key: "windows" | "macos" | "linux";
   label: string;
   note: string;
+  preview?: { version: string; href: string };
   assets: { label: string; href: string }[];
 }
 
@@ -78,6 +79,7 @@ export interface Dict {
     sub: string;
     otherLabel: string;
     missingNote: string;
+    previewLabel: string;
     pageLabel: string;
     sourceLabel: string;
     installGuide: string;
@@ -122,13 +124,14 @@ const WEBP = {
 /** GitHub deep links for the assets that exist; the releases page otherwise. */
 type AssetEntry = { name: string } | null;
 
-function releaseAssetUrl(name: string): string {
-  return `https://github.com/Mohammedorax/OraxDesk/releases/download/${encodeURIComponent(releases.tag)}/${encodeURIComponent(name)}`;
+function releaseAssetUrl(name: string, tag = releases.tag): string {
+  return `https://github.com/Mohammedorax/OraxDesk/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(name)}`;
 }
 
 function assetLinks(
   plat: Record<string, AssetEntry>,
-  names: { key: string; label: string }[]
+  names: { key: string; label: string }[],
+  tag = releases.tag,
 ): { label: string; href: string }[] {
   const links: { label: string; href: string }[] = [];
   for (const n of names) {
@@ -136,7 +139,7 @@ function assetLinks(
     if (asset?.name) {
       links.push({
         label: n.label,
-        href: releaseAssetUrl(asset.name),
+        href: releaseAssetUrl(asset.name, tag),
       });
     }
   }
@@ -155,11 +158,16 @@ const windowsAssets = assetLinks(releases.platforms.windows, [
 const macosAssets = assetLinks(releases.platforms.macos, [
   { key: "dmg", label: "macOS · dmg (universal)" },
 ]);
-const linuxAssets = assetLinks(releases.platforms.linux, [
+const linuxPreview = releases.linuxPreview;
+const linuxPreviewLink = linuxPreview ? {
+  version: linuxPreview.version,
+  href: new URL(`tag/${encodeURIComponent(linuxPreview.tag)}`, releases.page).href,
+} : undefined;
+const linuxAssets = assetLinks(linuxPreview?.packages ?? releases.platforms.linux, [
   { key: "deb", label: "Linux · deb" },
   { key: "rpm", label: "Linux · rpm" },
   { key: "appImage", label: "Linux · AppImage" },
-]);
+], linuxPreview?.tag);
 
 const ar: Dict = {
   brand: "أوراكس ديسك",
@@ -276,6 +284,7 @@ const ar: Dict = {
     title: "احصل على أوراكس ديسك.",
     sub: `اختر حزمة جهازك من الإصدار ${RELEASE_VERSION}.`,
     otherLabel: "أنظمة أخرى",
+    previewLabel: "معاينة تجريبية",
     missingNote: "لا توجد حزمة عامة لهذا النظام في هذا الإصدار.",
     pageLabel: "صفحة الإصدارات",
     sourceLabel: "المصدر (ZIP)",
@@ -298,7 +307,8 @@ const ar: Dict = {
       {
         key: "linux",
         label: "Linux",
-        note: "‏deb · rpm · AppImage",
+        note: linuxPreview ? "Ubuntu 24.04 ‏x64 أو توزيعة متوافقة" : "‏deb · rpm · AppImage",
+        preview: linuxPreviewLink,
         assets: linuxAssets,
       },
     ],
@@ -439,6 +449,7 @@ const en: Dict = {
     title: "Get OraxDesk.",
     sub: `Choose the package for your device from version ${RELEASE_VERSION}.`,
     otherLabel: "Other operating systems",
+    previewLabel: "Preview release",
     missingNote: "There is no public package for this platform in this release.",
     pageLabel: "Releases page",
     sourceLabel: "Source (ZIP)",
@@ -461,7 +472,8 @@ const en: Dict = {
       {
         key: "linux",
         label: "Linux",
-        note: "deb · rpm · AppImage",
+        note: linuxPreview ? "Ubuntu 24.04 x64 or compatible" : "deb · rpm · AppImage",
+        preview: linuxPreviewLink,
         assets: linuxAssets,
       },
     ],
