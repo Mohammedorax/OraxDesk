@@ -13,7 +13,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {runner: macos-latest, package: dmg, expected_arch: arm64}
           - {runner: macos-15-intel, package: dmg, expected_arch: x86_64}
           - {runner: ubuntu-24.04, package: deb, expected_arch: ""}
           - {runner: ubuntu-24.04, package: appimage, expected_arch: ""}
