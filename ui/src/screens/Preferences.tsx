@@ -5,6 +5,7 @@ import { UnlockVaultPrompt } from "../components/UnlockVaultPrompt";
 import { credentialBackendKey } from "../lib/credentials";
 import { AgentSettings } from "../components/AgentConnect";
 import { useSettings, type LocalCursor, type ThemeChoice } from "../state/SettingsContext";
+import { support, useSupport } from "../lib/support";
 import { ProxyCheck } from "../components/ProxyCheck";
 import { RegistryCheck } from "../components/RegistryCheck";
 import { ALLOW_MULTIPLE_SESSIONS_KEY, inTauri, mustInvoke, safeInvoke } from "../lib/tauri";
@@ -754,6 +755,7 @@ export function Preferences({
             */}
             {tab === "Other" && (
               <>
+                {inTauri() && /Windows/i.test(navigator.userAgent) && <WindowsStartup />}
                 <Toggle
                   label={t("prefs.showRunbooks")}
                   description={t("prefs.showRunbooksHint")}
@@ -881,6 +883,38 @@ function SectionHeading({ children }: { children: ReactNode }): ReactNode {
     <p className="border-t border-subtle pt-4 text-2xs font-semibold uppercase tracking-wider text-tertiary">
       {children}
     </p>
+  );
+}
+
+function WindowsStartup() {
+  const t = useT();
+  const view = useSupport();
+  const [pending, setPending] = useState(false);
+  const [failed, setFailed] = useState(false);
+
+  async function change(enabled: boolean) {
+    setPending(true);
+    setFailed(false);
+    try {
+      await support.setAutostart(enabled);
+    } catch {
+      setFailed(true);
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <div>
+      <Toggle
+        label={t("prefs.windowsStartup")}
+        description={t("prefs.windowsStartupHint")}
+        value={view?.unattended.autostart ?? false}
+        disabled={!view || pending}
+        onChange={(enabled) => void change(enabled)}
+      />
+      {failed && <p role="alert" className="mt-2 text-xs text-secondary">{t("prefs.windowsStartupError")}</p>}
+    </div>
   );
 }
 

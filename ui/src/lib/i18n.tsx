@@ -1446,6 +1446,9 @@ const ar = {
 
   // التفضيلات
   "prefs.title": "التفضيلات",
+  "prefs.windowsStartup": "التشغيل مع ويندوز",
+  "prefs.windowsStartupHint": "يشغّل أوراكس ديسك مصغّرًا بعد تسجيل الدخول. يمكنك إيقافه في أي وقت.",
+  "prefs.windowsStartupError": "تعذّر تغيير إعداد بدء التشغيل في ويندوز.",
   "prefs.tabOther": "إعدادات أخرى",
   "prefs.showRunbooks": "إظهار وصفات التشغيل",
   "prefs.showRunbooksHint": "اعرض وصفات التشغيل في القائمة الجانبية للمكتبة.",
@@ -3355,6 +3358,9 @@ const en: Record<keyof typeof ar, string> = {
 
   // Preferences
   "prefs.title": "Preferences",
+  "prefs.windowsStartup": "Start with Windows",
+  "prefs.windowsStartupHint": "Launch OraxDesk minimized when you sign in. You can turn this off at any time.",
+  "prefs.windowsStartupError": "Windows did not accept the startup setting.",
   "prefs.tabOther": "Other settings",
   "prefs.showRunbooks": "Show runbooks",
   "prefs.showRunbooksHint": "Show Runbooks in the library sidebar.",

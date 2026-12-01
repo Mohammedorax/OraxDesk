@@ -47,6 +47,22 @@ const AUTOSTART: autostart::Entry = autostart::Entry {
 pub(crate) fn migrate_autostart() {
     let _ = autostart::migrate(AUTOSTART, "DeskVNC");
 }
+#[cfg(all(windows, not(debug_assertions)))]
+pub(crate) fn initialize_windows_autostart(store: &vnc_store::Store) {
+    const INITIALIZED: &str = "windows_autostart_initialized";
+    let result = (|| -> anyhow::Result<()> {
+        if store.get_setting(INITIALIZED)?.is_none() {
+            if !autostart::enabled(AUTOSTART) {
+                autostart::set(AUTOSTART, true)?;
+            }
+            store.set_setting(INITIALIZED, "true")?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        tracing::warn!(%error, "could not initialize Windows startup");
+    }
+}
 /// How often a switched on but stopped listener tries again, for when
 /// OraxDesk Support held the lock and has since quit.
 const RETRY: Duration = Duration::from_secs(15);
