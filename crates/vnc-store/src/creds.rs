@@ -183,7 +183,7 @@ impl CredentialStore {
                 }
                 Err(e) if is_unavailable(&e) => {
                     tracing::warn!(error = %e, "keychain became unavailable; falling back to encrypted file");
-                    self.fallback_to_file(&mut *inner)?;
+                    self.fallback_to_file(&mut inner)?;
                 }
                 Err(e) => return Err(e.into()),
             }
