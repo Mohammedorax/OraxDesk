@@ -286,7 +286,7 @@ const ar: Dict = {
   download: {
     kicker: "التنزيل",
     title: "احصل على أوراكس ديسك.",
-    sub: `اختر حزمة جهازك من الإصدار ${RELEASE_VERSION}.`,
+    sub: `إصدار ويندوز المستقر ${RELEASE_VERSION}. اختر «أنظمة أخرى» لتنزيل حزمة نظامك.`,
     otherLabel: "أنظمة أخرى",
     previewLabel: "معاينة تجريبية",
     missingNote: "لا توجد حزمة عامة لهذا النظام في هذا الإصدار.",
@@ -452,7 +452,7 @@ const en: Dict = {
   download: {
     kicker: "Download",
     title: "Get OraxDesk.",
-    sub: `Choose the package for your device from version ${RELEASE_VERSION}.`,
+    sub: `Stable Windows release ${RELEASE_VERSION}. Find other packages under Other operating systems.`,
     otherLabel: "Other operating systems",
     previewLabel: "Preview release",
     missingNote: "There is no public package for this platform in this release.",

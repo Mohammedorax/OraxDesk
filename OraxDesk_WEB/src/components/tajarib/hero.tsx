@@ -7,7 +7,7 @@ export function Hero() {
   const { t } = useLang();
 
   return (
-    <section id="top" className="bg-gallery-white">
+    <section id="top" tabIndex={-1} className="scroll-mt-[100px] bg-gallery-white">
       <div className="mx-auto w-full max-w-[1200px] px-6 pt-12 text-center">
         <h1 className="t-hero-display anim-rise mx-auto max-w-[900px] text-balance text-ink [animation-delay:100ms]">
           {t.hero.titleLines[0]}

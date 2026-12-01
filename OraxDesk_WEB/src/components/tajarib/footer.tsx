@@ -8,7 +8,7 @@ export function SiteFooter() {
   const linkStyle = "t-compact inline-flex min-h-11 items-center text-slate hover:text-ink hover:underline";
 
   return (
-    <footer id="support" className="mt-auto scroll-mt-[100px] border-t border-hairline-silver bg-studio-mist">
+    <footer id="support" tabIndex={-1} className="mt-auto scroll-mt-[100px] border-t border-hairline-silver bg-studio-mist">
       <div className="mx-auto flex w-full max-w-[1100px] flex-wrap items-center justify-between gap-x-6 gap-y-2 px-6 py-5">
         <div className="flex items-center gap-2.5">
           <BrandMark />

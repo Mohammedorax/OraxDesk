@@ -10,6 +10,14 @@ const installGuide = "https://github.com/Mohammedorax/OraxDesk/blob/main/docs/IN
 
 function DownloadCard({ platform, copy }: { platform: PlatformItem; copy: Dict["download"] }) {
   const primary = platform.key === "windows";
+  const preview = platform.preview && (
+    <a
+      href={platform.preview.href}
+      className="t-body-small mt-3 inline-flex min-h-10 items-center gap-1 rounded-sm font-medium text-apple-blue underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-apple-blue"
+    >
+      {copy.previewLabel} <bdi>{platform.preview.version}</bdi>
+    </a>
+  );
   return (
     <article className={`rounded-2xl border border-hairline-silver p-5 sm:p-7 ${primary ? "site-glass-download" : "bg-gallery-white"}`}>
       <div className="flex items-center gap-3">
@@ -20,14 +28,10 @@ function DownloadCard({ platform, copy }: { platform: PlatformItem; copy: Dict["
         )}
         <div>
           <h3 className="t-product-kicker text-ink">{platform.label}</h3>
-          {platform.note !== platform.label && <p className="t-compact mt-1 text-slate">{platform.note}</p>}
+          {platform.note !== platform.label && <p className="t-compact mt-1 text-slate"><bdi>{platform.note}</bdi></p>}
         </div>
       </div>
-      {platform.preview && (
-        <a href={platform.preview.href} className="t-body-small mt-3 inline-flex items-center gap-1 font-medium text-apple-blue underline">
-          {copy.previewLabel} <bdi>{platform.preview.version}</bdi>
-        </a>
-      )}
+      {!primary && preview}
       {platform.assets.length > 0 ? (
         <div className="mt-4 flex flex-wrap gap-2">
           {platform.assets.map((asset, index) => (
@@ -46,6 +50,7 @@ function DownloadCard({ platform, copy }: { platform: PlatformItem; copy: Dict["
       ) : (
         <p className="t-body-small mt-3 text-slate">{copy.missingNote}</p>
       )}
+      {primary && preview}
     </article>
   );
 }
