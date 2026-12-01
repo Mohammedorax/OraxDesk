@@ -62,6 +62,8 @@ jobs:
 
   ui:
     runs-on: ubuntu-latest
+    # Match the Playwright version locked in ui/package-lock.json.
+    container: mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579
     defaults:
       run:
         working-directory: ui
@@ -75,7 +77,6 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
-      - run: npx playwright install --with-deps chromium
       - run: npm run test:e2e
 
   worker:
