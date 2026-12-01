@@ -1,11 +1,10 @@
 "use client";
 
-import Image from "next/image";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Pause, Play } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useLang } from "./lang";
-import { Section, TextLink, useThemeSrc } from "./shared";
+import { Section, TextLink, Screenshot } from "./shared";
 import type { Slide } from "@/lib/tajarib/content";
 
 export function Highlights() {
@@ -15,7 +14,7 @@ export function Highlights() {
   const trackRef = useRef<HTMLUListElement>(null);
   const slideRefs = useRef<(HTMLLIElement | null)[]>([]);
   const [active, setActive] = useState(0);
-  const [paused, setPaused] = useState(false);
+  const [paused, setPaused] = useState(true);
   const [inView, setInView] = useState(false);
 
   /* Move the carousel itself — never the page. Slides align to the rail's
@@ -32,7 +31,10 @@ export function Highlights() {
     const delta = rtl
       ? rect.right - (trackRect.right - pad)
       : rect.left - (trackRect.left + pad);
-    track.scrollTo({ left: track.scrollLeft + delta, behavior: "smooth" });
+    track.scrollTo({
+      left: track.scrollLeft + delta,
+      behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
+    });
     setActive(index);
   }, []);
 
@@ -93,6 +95,8 @@ export function Highlights() {
         {/* Feature media cards */}
         <ul
           ref={trackRef}
+          tabIndex={0}
+          aria-label={t.highlights.title}
           className="no-scrollbar -mx-6 mt-10 flex gap-5 overflow-x-auto px-6 pb-2"
         >
           {slides.map((slide, index) => (
@@ -119,6 +123,7 @@ export function Highlights() {
                 key={slide.img}
                 type="button"
                 onClick={() => goTo(index)}
+                aria-current={index === active ? "true" : undefined}
                 aria-label={`${t.highlights.goTo} ${index + 1}: ${slide.title}`}
                 className="grid size-6 place-items-center"
               >
@@ -165,15 +170,12 @@ export function Highlights() {
 }
 
 function SlideFigure({ slide }: { slide: Slide }) {
-  const src = useThemeSrc(slide.img, slide.imgDark);
   return (
     <figure>
-      <Image
-        key={src}
-        src={src}
+      <Screenshot
+        light={slide.img}
+        dark={slide.imgDark}
         alt={slide.alt}
-        width={1600}
-        height={1000}
         sizes="(max-width: 640px) 86vw, 560px"
         className="w-full rounded-[18px] border border-hairline-silver"
       />

@@ -1,8 +1,7 @@
 "use client";
 
-import Image from "next/image";
 import { useLang } from "./lang";
-import { Reveal, Section, TextLink, useThemeSrc } from "./shared";
+import { Reveal, Section, TextLink, Screenshot } from "./shared";
 
 function KickerStatementCopy({
   kicker,
@@ -32,17 +31,14 @@ function KickerStatementCopy({
 /** Editorial chapter — the AI assistant, render entering from the near side. */
 export function AIFeature() {
   const { t } = useLang();
-  const img = useThemeSrc(t.ai.img, t.ai.imgDark);
   return (
     <Section id="ai" tone="white">
       <div className="mx-auto grid w-full max-w-[1200px] items-center gap-14 px-6 lg:grid-cols-2">
         <Reveal className="order-last lg:order-first lg:-ms-8 xl:-ms-16">
-          <Image
-            key={img}
-            src={img}
+          <Screenshot
+            light={t.ai.img}
+            dark={t.ai.imgDark}
             alt={t.ai.alt}
-            width={1600}
-            height={1000}
             sizes="(max-width: 1024px) 100vw, 50vw"
             className="w-full rounded-[28px]"
           />

@@ -3,6 +3,9 @@
   "version": "0.31.9",
   "page": "https://github.com/Mohammedorax/OraxDesk/releases/latest",
   "source": "https://github.com/Mohammedorax/OraxDesk/archive/refs/heads/main.zip",
+  "checksums": {
+    "name": "SHA256SUMS.txt"
+  },
   "platforms": {
     "windows": {
       "portable": { "name": "OraxDesk_0.31.9_x64-portable.exe" },
