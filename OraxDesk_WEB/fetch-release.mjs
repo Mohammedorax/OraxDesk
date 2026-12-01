@@ -3,8 +3,8 @@
  * page's download links are generated at build time — never by calling the
  * GitHub API from a visitor's browser (rate limits, latency, no token).
  *
- * Only uploaded assets are recorded. When the stable release has no Linux
- * packages, a published Linux preview can be displayed with its own label.
+ * Only uploaded assets are recorded. Published previews have their own labels
+ * and the primary Windows download follows the latest stable release.
  *
  * CI supplies GITHUB_TOKEN automatically; locally it runs unauthenticated.
  * On any failure the previous releases.json is kept and the build proceeds —
@@ -40,26 +40,41 @@ function linuxPackages(assets) {
   };
 }
 
-async function lookupLinuxPreview(headers) {
+async function lookupPreviews(headers, stableTag, includeLinux) {
+  const stable = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(stableTag)?.slice(1).map(Number);
   const response = await fetch(`https://api.github.com/repos/${REPO}/releases?per_page=12`, {
     headers,
     signal: AbortSignal.timeout(6_000),
   });
   if (!response.ok) throw new Error(`GitHub API ${response.status}`);
+  const previews = { linuxPreview: null, windowsPreview: null };
   for (const release of await response.json()) {
-    if (release.draft || !release.prerelease || !/^preview-\d+\.\d+\.\d+$/.test(release.tag_name)) continue;
-    const packages = linuxPackages(desktopAssetsOf(release));
-    if (Object.values(packages).some(Boolean)) {
-      return { tag: release.tag_name, version: release.tag_name.slice("preview-".length), packages };
+    if (release.draft || !release.prerelease) continue;
+    const match = /^preview-(\d+)\.(\d+)\.(\d+)$/.exec(release.tag_name);
+    if (!match) continue;
+    const parts = match.slice(1);
+    const difference = stable && parts.map((part, index) => Number(part) - stable[index]).find(Boolean);
+    if (stable && !(difference > 0)) continue;
+
+    const descriptor = { tag: release.tag_name, version: parts.join(".") };
+    const assets = desktopAssetsOf(release);
+    if (!previews.windowsPreview && assets.some(({ name }) => /(?:-setup\.exe|\.msi)$/i.test(name))) {
+      previews.windowsPreview = descriptor;
     }
+    if (includeLinux && !previews.linuxPreview) {
+      const packages = linuxPackages(assets);
+      if (Object.values(packages).some(Boolean)) previews.linuxPreview = { ...descriptor, packages };
+    }
+    if (previews.windowsPreview && (!includeLinux || previews.linuxPreview)) break;
   }
-  return null;
+  return previews;
 }
 
 try {
   const headers = {
     "User-Agent": "oraxdesk-website",
     Accept: "application/vnd.github+json",
+    "Cache-Control": "no-cache",
   };
   if (process.env.GITHUB_TOKEN) {
     headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
@@ -74,16 +89,16 @@ try {
   const assets = rel.assets ?? [];
   const desktopAssets = desktopAssetsOf(rel);
   const linux = linuxPackages(desktopAssets);
-  const linuxPreview = Object.values(linux).some(Boolean) ? null : await lookupLinuxPreview(headers).catch((error) => {
-    console.warn(`Linux preview lookup failed (${error.message}).`);
-    return null;
+  const previews = await lookupPreviews(headers, rel.tag_name, !Object.values(linux).some(Boolean)).catch((error) => {
+    console.warn(`Preview lookup failed (${error.message}).`);
+    return { linuxPreview: null, windowsPreview: null };
   });
   const data = {
     tag: rel.tag_name,
     version: rel.tag_name.replace(/^v/, ""),
     page: RELEASES_PAGE,
     source: `https://github.com/${REPO}/archive/refs/heads/main.zip`,
-    linuxPreview,
+    ...previews,
     checksums: pick(assets, /^SHA256SUMS\.txt$/i),
     platforms: {
       windows: {

@@ -158,11 +158,15 @@ const windowsAssets = assetLinks(releases.platforms.windows, [
 const macosAssets = assetLinks(releases.platforms.macos, [
   { key: "dmg", label: "macOS · dmg (universal)" },
 ]);
+function previewLink(preview: { version: string; tag: string } | null | undefined) {
+  if (!preview) return undefined;
+  return {
+    version: preview.version,
+    href: new URL(`tag/${encodeURIComponent(preview.tag)}`, releases.page).href,
+  };
+}
+
 const linuxPreview = releases.linuxPreview;
-const linuxPreviewLink = linuxPreview ? {
-  version: linuxPreview.version,
-  href: new URL(`tag/${encodeURIComponent(linuxPreview.tag)}`, releases.page).href,
-} : undefined;
 const linuxAssets = assetLinks(linuxPreview?.packages ?? releases.platforms.linux, [
   { key: "deb", label: "Linux · deb" },
   { key: "rpm", label: "Linux · rpm" },
@@ -296,6 +300,7 @@ const ar: Dict = {
         key: "windows",
         label: "Windows",
         note: "Windows 10 أو 11 · ‏x64",
+        preview: previewLink(releases.windowsPreview),
         assets: windowsAssets,
       },
       {
@@ -308,7 +313,7 @@ const ar: Dict = {
         key: "linux",
         label: "Linux",
         note: linuxPreview ? "Ubuntu 24.04 ‏x64 أو توزيعة متوافقة" : "‏deb · rpm · AppImage",
-        preview: linuxPreviewLink,
+        preview: previewLink(linuxPreview),
         assets: linuxAssets,
       },
     ],
@@ -461,6 +466,7 @@ const en: Dict = {
         key: "windows",
         label: "Windows",
         note: "Windows 10 or 11 · x64",
+        preview: previewLink(releases.windowsPreview),
         assets: windowsAssets,
       },
       {
@@ -473,7 +479,7 @@ const en: Dict = {
         key: "linux",
         label: "Linux",
         note: linuxPreview ? "Ubuntu 24.04 x64 or compatible" : "deb · rpm · AppImage",
-        preview: linuxPreviewLink,
+        preview: previewLink(linuxPreview),
         assets: linuxAssets,
       },
     ],
