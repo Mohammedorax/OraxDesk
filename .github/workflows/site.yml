@@ -3,7 +3,7 @@
 #
 # The site is a fully static Next.js export (output: "export"), built the
 # same way as locally: bake the latest release metadata (fetch-release.mjs),
-# then `next build`, which writes OraxDesk_WEB/out/. The monthly schedule
+# then `next build`, which writes OraxDesk_WEB/out/. The daily schedule
 # re-bakes the download links when a new release lands even if no web file
 # changed.
 
@@ -16,7 +16,7 @@ on:
       - "OraxDesk_WEB/**"
       - ".github/workflows/site.yml"
   schedule:
-    - cron: "0 4 2 * *" # monthly: refresh baked release links
+    - cron: "0 4 * * *" # daily: refresh baked release links
   workflow_dispatch:
 
 permissions:

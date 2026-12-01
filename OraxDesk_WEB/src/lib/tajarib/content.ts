@@ -148,9 +148,9 @@ function assetLinks(
 }
 
 const windowsAssets = assetLinks(releases.platforms.windows, [
-  { key: "portable", label: "Windows · portable exe" },
-  { key: "nsis", label: "Windows · NSIS (exe)" },
+  { key: "nsis", label: "Windows · Setup (exe)" },
   { key: "msi", label: "Windows · MSI" },
+  { key: "portable", label: "Windows · portable exe" },
 ]);
 const macosAssets = assetLinks(releases.platforms.macos, [
   { key: "dmg", label: "macOS · dmg (universal)" },

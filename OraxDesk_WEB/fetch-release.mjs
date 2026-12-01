@@ -65,26 +65,6 @@ try {
     },
   };
 
-  // Never regress to a release with fewer platforms than the baked one had:
-  // the previous file (if any) stays when this release is a partial upload.
-  if (existsSync(OUT)) {
-    try {
-      const prev = JSON.parse(readFileSync(OUT, "utf8"));
-      // Count actual assets (nsis/msi/dmg/deb/rpm/appImage that exist), not
-      // platform groups — every group object is present even when empty.
-      const count = (p) =>
-        Object.values(p?.platforms ?? {})
-          .flatMap((group) => Object.values(group ?? {}))
-          .filter(Boolean).length;
-      if (count(prev) > count(data)) {
-        console.log("Latest release has fewer assets than the baked one; keeping it.");
-        process.exit(0);
-      }
-    } catch {
-      /* unreadable previous file — overwrite */
-    }
-  }
-
   writeFileSync(OUT, JSON.stringify(data, null, 2) + "\n");
   console.log(`releases.json <- ${rel.tag_name} (${assets.length} assets)`);
 } catch (err) {
