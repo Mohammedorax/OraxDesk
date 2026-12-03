@@ -105,11 +105,9 @@ pub use vc::segment::{CompressedSegment, Segmented};
 pub use vc::static_vc::{chunk_channel_pdu, ChannelPduHeader, ChannelReassembler};
 
 pub use rdp::{
-    decode_io_pdu, CapabilitySets, ClientInfoPdu, ConfirmActivePdu, DemandActivePdu, IoPdu,
-    IoPduContext, LicensePdu, ShareDataPdu, SharePdu, SlowPathClass,
-};
-pub use rdp::{
-    AutoDetectResponse, ClientCapabilitySupport, ClientInitiateMultitransportResponse,
-    ClientSecurityExchange, SecretBytes, ServerInitiateMultitransportRequest,
-    ServerRedirectionPacket,
+    decode_io_pdu, AutoDetectResponse, CapabilitySets, ClientCapabilitySupport, ClientInfoPdu,
+    ClientInitiateMultitransportResponse, ClientSecurityExchange, ConfirmActivePdu,
+    DemandActivePdu, IoPdu, IoPduContext, LicensePdu, SecretBytes,
+    ServerInitiateMultitransportRequest, ServerRedirectionPacket, ShareDataPdu, SharePdu,
+    SlowPathClass,
 };

@@ -319,6 +319,7 @@ Results stream as events; these commands do not return hosts.
 | `request_resize` | `invoke("request_resize", { sessionId, width, height })` | `void` |
 | `refresh_session` | `invoke("refresh_session", { sessionId })` | `void` |
 | `set_view_only` | `invoke("set_view_only", { sessionId, viewOnly })` | `void` |
+| `set_session_presentation` | `invoke("set_session_presentation", { sessionId, visible })` | `void` for the owning window. Hidden sessions send at most two preview frames per second. |
 | `send_clipboard` | `invoke("send_clipboard", { sessionId, text })` | `void` |
 | `reconnect_now` | `invoke("reconnect_now", { sessionId })` | `void` |
 | `release_all_keys` | `invoke("release_all_keys", { sessionId })` | `void` |
@@ -546,13 +547,16 @@ invoke("capture_thumbnail", rgba /* Uint8Array */, {
 
 The body must be tightly packed, top-down RGBA8888 of **exactly**
 `width * height * 4` bytes, or the command errors. Dimensions are capped at
-16384. Rust does the downscale and PNG encode. Produce the body with
-`WebGLRenderer.readFramebufferRGBA()`, it reads back the frame texture through
-an FBO, so rows already come out top-down and must not be flipped.
+4096. The session view uses `WebGLRenderer.readPreviewRGBA(480, 960)` to
+preserve the screen's aspect ratio and reduce readback and IPC bytes. It
+returns top-down rows. Rust encodes the PNG and scales down wider inputs from
+older callers.
 
-Two cases are a **silent no-op** (`Ok`, nothing stored), not an error:
+The command returns `Ok` without storing a thumbnail in these cases:
 
-- the session has no `profileId` (ad-hoc connect, nothing to attach it to);
+- the session belongs to a different window or has already ended;
+- the session has no eligible thumbnail key (saved hosts and discovered
+  endpoints both have keys);
 - another capture for the same session landed less than 500 ms ago
   (`thumbnail::MIN_CAPTURE_GAP`), so a renderer looping per frame cannot make
   the shell re-encode a PNG per frame.
@@ -985,34 +989,39 @@ addition to the per-window `stats` event:
 Top-level keys are **camelCase**; the `stats` object keeps its snake_case
 fields, exactly as in `session://event`.
 
-### `library://live-previews` / `library://preview`, app-wide (JSON, webview-emitted)
+### `library://live-previews` (JSON, webview-emitted) + binary preview lane
 
-The live-tile-preview pair. Unlike everything above, **both are emitted from
-JS** (`emit` in `@tauri-apps/api/event`), the shell never sends them; it only
-grants `core:event:default` so they can cross windows. Constants and payload
-types live in `ui/src/state/SessionsContext.tsx`.
+The live-tile-preview pair. The toggle is still a JSON event; the frames are
+not. `library://preview` and its base64 data URL are gone: a session window
+now publishes raw JPEG bytes through the shell, which relays them to the
+Library window's own binary channel. See `FRAME_FORMAT.md` for the wire format
+of `msg_type = 4` and the parser in `ui/src/render/previewProtocol.ts`.
 
 - `library://live-previews`, `{ enabled: boolean }`. The Library broadcasts it
-  when the "Live previews" toggle flips. The persisted source of truth is the
-  app-setting key **`livePreviews`** (`"1"` / `"0"`, default off, PRD/03 §3.1)
-  via `get_app_setting`/`set_app_setting`; session windows read the setting
-  once at startup (they have `allow-get-app-setting` for exactly this) and
-  follow this event thereafter.
-- `library://preview`, one downscaled frame from a session window's publisher
-  (`ui/src/hooks/useLivePreview.ts`, ~2 fps while enabled + connected):
+  with `emit` (`@tauri-apps/api/event`) when the toggle flips. The persisted
+  source of truth is the app-setting key **`livePreviews`** (`"1"` / `"0"`,
+  default off, PRD/03 §3.1) via `get_app_setting`/`set_app_setting`; session
+  windows read it once at startup and follow this event thereafter.
+- `publish_live_preview`, invoked from a connected session window with a raw
+  JPEG body and headers `{ "x-session-id": id, "x-width": w, "x-height": h }`
+  (`ui/src/hooks/useLivePreview.ts`, ~2 fps while enabled + connected, ≤360 px
+  wide, JPEG quality 0.6). The shell checks that the session belongs to the
+  calling window, resolves the tile key from its session registry — profile id,
+  or `discovered:<address>:<port>` — and encodes one `msg_type = 4` message.
+  A session window cannot choose another tile's key. An absent/dead
+  subscriber, an ad-hoc session with no registry entry, and a frame inside the
+  publisher's guards are all silent no-ops.
+- `subscribe_live_previews`, invoked by the Library window with
+  `{ "onEvent": Channel<ArrayBuffer> }` from `@tauri-apps/api/core`. One channel
+  per window label; re-subscribing replaces it, and destroying the window
+  removes it. The Library builds a `blob:` URL from each JPEG, revokes the
+  previous URL for that key, and revokes all of them on unmount.
 
-  ```jsonc
-  { "sessionId": "…",
-    "key": "…",          // profileId, or "discovered:<address>:<port>", // the same key the thumbnail store uses
-    "address": "…", "port": 5900,
-    "dataUrl": "data:image/jpeg;base64,…",   // ≤360 px wide
-    "width": 360, "height": 225 }
-  ```
-
-  The publisher must never run while a credential/certificate prompt is up
-  (PRD/03 §3.2, a login screen must not leak onto a Library tile), and the
-  Library must accept only `data:image/…` URLs from this event before putting
-  one in an `<img src>`.
+The publisher must never run while a credential/certificate prompt is up
+(PRD/03 §3.2: a login screen must not leak onto a Library tile). The
+publisher's frame/no-new-frame guard, the Library's toggle guard and its
+per-key watcher gate are all unchanged from the JSON-event version. The
+`IPC_CONTRACT_VERSION` moved from 2 to 3 with these two new commands.
 
 ### `capture://event`, app-wide (JSON)
 
@@ -1432,10 +1441,13 @@ connection.
 
 | Command | JS call | Returns |
 |---|---|---|
-| `import_rdp_file` | `invoke("import_rdp_file", { path })` | `RdpImport` |
-| `import_rdp_files` | `invoke("import_rdp_files", { paths })` | `RdpFileImport[]` |
+| `import_rdp_file` | `invoke("import_rdp_file")` | `RdpImport \| null` |
+| `import_rdp_files` | `invoke("import_rdp_files")` | `RdpFileImport[]` |
 
-**The webview sends a path, never file content.** The parser is pure and
+**The webview sends nothing; OUR native dialog names the paths.** This was
+once a path argument, and a webview-named path is an arbitrary-file-read
+door (the Files root model's own rule, `commands/files.rs`) — so the dialog
+moved into the command and the argument went away. The parser is pure and
 takes bytes, so the shell does the reading: a `.rdp` file may carry a
 `password 51:b:` line, which is a DPAPI blob rather than plaintext but is
 still a secret, and keeping the bytes on the Rust side is one fewer place it
@@ -1464,6 +1476,172 @@ the size cap, or one that launches a RemoteApp, which does something
 materially different from opening a desktop. Everything else is a warning on
 an otherwise usable draft, because a file the user chose to import should not
 be refused over one setting this app does not have.
+
+---
+
+## About, menus, proxy — `commands/about.rs`, `commands/menu.rs`, `commands/proxy.rs`
+
+| Command | JS call | Returns |
+|---|---|---|
+| `about_info` | `invoke("about_info")` | `{ appName, appVersion, … }` (`AboutInfo`) |
+| `open_about_link` | `invoke("open_about_link", { target })` | `void` |
+| `sync_session_menu` | `invoke("sync_session_menu", { update })` | `void` |
+| `set_ui_language` | `invoke("set_ui_language", { lang })` | `void` |
+| `test_socks5_proxy` | `invoke("test_socks5_proxy", { host, port })` | `string` (probe verdict) |
+| `take_pending_help_code` | `invoke("take_pending_help_code")` | `string \| null` |
+
+`sync_session_menu` takes a `MenuSync` describing the focused session's menu
+state. `set_ui_language` rebuilds the shell's own menus (`"ar"` / `"en"`).
+`open_about_link` opens only the link targets the About dialog names — it is
+not a general "open this URL" door. `take_pending_help_code` (implemented in
+`lib.rs`) claims a support-help code that arrived from a link or the process
+arguments before any webview existed; it yields the code once and `null`
+after.
+
+## Agent panel additions, `commands/agent.rs`
+
+| Command | JS call | Returns |
+|---|---|---|
+| `agent_host_access` | `invoke("agent_host_access")` | `HostAccessEntry[]` |
+| `agent_set_host_access` | `invoke("agent_set_host_access", { address, verdict })` | `void` |
+| `answer_agent_exec_request` | `invoke("answer_agent_exec_request", { token, allow })` | `void` |
+| `agent_setup_agents` | `invoke("agent_setup_agents")` | `string` (report) |
+
+`agent_set_host_access` records the person's answer to "may an agent open this
+machine" (`verdict` is `"allow"` / `"deny"`). `answer_agent_exec_request`
+answers one pending `exec` consent prompt by `token`; the same rule applies
+to already-open connections.
+
+## Boundary connection & provider, `commands/boundary.rs`
+
+| Command | JS call | Returns |
+|---|---|---|
+| `connect_boundary` | `invoke("connect_boundary", { invitation, helperName, codeService? })` | `SessionWindowOutcome` |
+| `boundary_provider_start` | `invoke("boundary_provider_start", { request })` | `void` |
+| `boundary_provider_status` | `invoke("boundary_provider_status")` | `Progress \| null` |
+| `boundary_provider_cancel` | `invoke("boundary_provider_cancel")` | `void` |
+
+`connect_boundary` joins an attended support session from an invitation or a
+resolved code. The provider trio drives automatic private-provider
+deployment and reports its progress.
+
+## Credentials addition, `commands/credentials.rs`
+
+| Command | JS call | Returns |
+|---|---|---|
+| `set_has_password` | `invoke("set_has_password", { hostId, saved })` | `void` |
+
+Sets or clears the host's `hasPassword` flag on its own, for callers that
+change the flag without going through `save_password` / `delete_password`.
+It stores no secret.
+
+## File transfer additions, `commands/files.rs`
+
+| Command | JS call | Returns |
+|---|---|---|
+| `files_local_grant_root` | `invoke("files_local_grant_root")` | `string` (the granted root) |
+| `files_pick_upload` | `invoke("files_pick_upload")` | `string[]` (picked paths) |
+| `files_pick_download_dir` | `invoke("files_pick_download_dir")` | `string \| null` |
+
+These are the native-dialog half of the root model described in the File
+transfer section: only paths these pickers return become transfer roots. The
+webview never names a path that gets read.
+
+## Support inbox, `commands/inbox.rs`
+
+| Command | JS call | Returns |
+|---|---|---|
+| `inbox_add` | `invoke("inbox_add", { number, note? })` | `InboxEntry` |
+| `inbox_list` | `invoke("inbox_list")` | `InboxEntry[]` (newest first) |
+| `inbox_remove` | `invoke("inbox_remove", { id })` | `void` |
+| `inbox_refresh` | `invoke("inbox_refresh")` | `InboxEntry[]` |
+
+The inbox is a list of MACHINES: the same number twice is one row.
+`inbox_refresh` re-queries the code service for what each row's code answers
+now.
+
+## Device registry, `commands/registry.rs`
+
+| Command | JS call | Returns |
+|---|---|---|
+| `machine_identity` | `invoke("machine_identity")` | `MachineIdentity` |
+| `registry_origin` | `invoke("registry_origin")` | `string` |
+| `registry_set_origin` | `invoke("registry_set_origin", { url })` | `void` |
+| `registry_auto_register` | `invoke("registry_auto_register")` | `boolean` |
+| `registry_set_auto_register` | `invoke("registry_set_auto_register", { enabled })` | `void` |
+| `registry_health` | `invoke("registry_health", { url })` | `Health` |
+| `registry_create_code` | `invoke("registry_create_code", { url, invitation, ttlSeconds? })` | `SignalCode` |
+| `registry_resolve_code` | `invoke("registry_resolve_code", { url, code })` | `string` (invitation) |
+| `registry_lookup_number` | `invoke("registry_lookup_number", { url, number })` | `DeviceRecord` |
+| `registry_revoke_code` | `invoke("registry_revoke_code", { url, revokeToken })` | `void` |
+| `registry_register_device` | `invoke("registry_register_device", { url })` | `DeviceRecord` |
+| `registry_register_helper` | `invoke("registry_register_helper", { url })` | `DeviceRecord` |
+
+Client side of the Cloudflare registry + signal-code API. `machine_identity`
+returns this machine's registry identity (public half only). Codes are minted
+from a full invitation and resolved back to one; the nine-digit number is a
+lookup key, not a secret, and is rate limited server side.
+
+## Session additions, `commands/session.rs`
+
+| Command | JS call | Returns |
+|---|---|---|
+| `trace_enabled` | `invoke("trace_enabled")` | `boolean` |
+| `trace_marks` | `invoke("trace_marks", { marks })` | `void` |
+| `set_always_refresh` | `invoke("set_always_refresh", { sessionId, enabled })` | `void` |
+| `set_prefer_scancodes` | `invoke("set_prefer_scancodes", { sessionId, prefer })` | `void` |
+| `set_session_audio_muted` | `invoke("set_session_audio_muted", { sessionId, muted })` | `void` |
+| `set_local_clipboard` | `invoke("set_local_clipboard", { text })` | `void` |
+| `read_local_clipboard` | `invoke("read_local_clipboard")` | `string` |
+| `pending_credential_request` | `invoke("pending_credential_request", { sessionId })` | `CredentialRequest \| null` |
+| `boundary_permission` | `invoke("boundary_permission", { sessionId })` | `object \| null` |
+| `release_session_claim` | `invoke("release_session_claim", { sessionId })` | `void` |
+| `forget_certificate` | `invoke("forget_certificate", { host, port })` | `void` |
+
+`trace_marks` is the protocol-trace marker stream (see `trace_enabled`).
+`set_always_refresh` re-fetches the whole screen every second, for servers
+whose damage tracking cannot be trusted. `set_prefer_scancodes` is the wire
+half of "Match my local keyboard layout". `pending_credential_request` lets a
+late-subscribing window pick up a prompt the shell parked in
+`AppState::pending_prompts`. `forget_certificate` drops a stored TOFU pin.
+`release_session_claim` gives up the claim a window holds on a session id.
+
+## Support app, `commands/support.rs`
+
+| Command | JS call | Returns |
+|---|---|---|
+| `support_state` | `invoke("support_state")` | `View` |
+| `support_refresh_displays` | `invoke("support_refresh_displays")` | `void` |
+| `support_set_display` | `invoke("support_set_display", { id })` | `void` |
+| `support_set_code_service` | `invoke("support_set_code_service", { url })` | `void` |
+| `support_share` | `invoke("support_share")` | `void` |
+| `support_stop` | `invoke("support_stop")` | `void` |
+| `support_full_invitation` | `invoke("support_full_invitation")` | `void` |
+| `support_answer` | `invoke("support_answer", { decision, allowTools })` | `void` |
+| `support_answer_ask` | `invoke("support_answer_ask", { decision, allowTools, pair })` | `void` |
+| `support_set_control` | `invoke("support_set_control", { allowed })` | `void` |
+| `support_set_tools` | `invoke("support_set_tools", { allowed })` | `void` |
+| `support_pair` | `invoke("support_pair")` | `void` |
+| `support_set_unattended` | `invoke("support_set_unattended", { enabled })` | `void` |
+| `support_end_unattended` | `invoke("support_end_unattended", { id })` | `void` |
+| `support_stop_unattended_tools` | `invoke("support_stop_unattended_tools", { id })` | `void` |
+| `support_set_helper` | `invoke("support_set_helper", { id, control, tools })` | `void` |
+| `support_remove_helper` | `invoke("support_remove_helper", { id })` | `void` |
+| `support_set_password` | `invoke("support_set_password", { password? })` | `void` |
+| `support_set_autostart` | `invoke("support_set_autostart", { enabled })` | `void` |
+| `support_request_screen_permission` | `invoke("support_request_screen_permission")` | `void` |
+| `support_open_input_settings` | `invoke("support_open_input_settings")` | `void` |
+| `support_open_time_settings` | `invoke("support_open_time_settings")` | `void` |
+| `support_save_network` | `invoke("support_save_network", { profile })` | `void` |
+
+The attended-support surface of OraxDesk Support, composed through the
+`boundary-*` family. `support_share` / `support_stop` start and end a sharing
+session; `support_answer` / `support_answer_ask` answer an incoming helper
+(the `_ask` variant also answers the pairing question); control and tools are
+revocable separately (`support_set_control` / `support_set_tools`) and per
+paired helper (`support_set_helper`). `support_set_password` sets or clears
+the unattended password (`null` to clear). The macOS permission trio opens
+System Settings panes the platform cannot be prompted for in-process.
 
 ---
 
@@ -1518,6 +1696,13 @@ It degrades to "RDP does not exist" rather than to anything broken.
 * The new `PinScheme` includes `"rdp-tls"`, which an old shell's parser
   rejects. Unreachable in practice, since an old shell never raises an
   `rdp-tls` prompt.
+
+**The handshake that catches a slip:** the shell carries
+`IPC_CONTRACT_VERSION` (`src-tauri/src/commands/about.rs`) in `about_info`,
+and the webview carries its own copy (`ui/src/lib/tauri.ts`). A mismatch is
+warned about at startup (Library, `ipc.mismatch`) instead of surfacing later
+as raw "invalid args" rejections. Bump both, in the same commit, whenever a
+command changes shape — that is what the number is for.
 
 The rule that follows: **the shell lands first.** Every shell side addition
 goes in before any UI change that depends on it, and the UI change ships in

@@ -419,8 +419,10 @@ pub const JPEG_8X8_RED_BLUE: &[u8] = &[
 
 /// Decode a JPEG rect payload to `(width, height, RGBA8888)`.
 ///
-/// The hot path hands [`RectPayload::Jpeg`] to the webview for GPU decode;
-/// this software path exists for the native framebuffer (thumbnails).
+/// This is on the SHIPPING hot path, not just for thumbnails: the shell
+/// pre-decodes every JPEG rect to RGBA before the webview sees it
+/// (`framing::decode_jpeg_rects`), after measuring WebView2's
+/// `createImageBitmap` at 89–116 ms per frame against 2–3 ms here.
 pub fn decode_jpeg_to_rgba(data: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
     decode_jpeg_to_rgba_limited(data, usize::MAX)
 }

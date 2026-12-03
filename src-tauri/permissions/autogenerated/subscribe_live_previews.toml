@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-subscribe-live-previews"
+description = "Enables the subscribe_live_previews command without any pre-configured scope."
+commands.allow = ["subscribe_live_previews"]
+
+[[permission]]
+identifier = "deny-subscribe-live-previews"
+description = "Denies the subscribe_live_previews command without any pre-configured scope."
+commands.deny = ["subscribe_live_previews"]

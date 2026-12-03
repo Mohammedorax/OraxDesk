@@ -1869,6 +1869,7 @@ impl AttachedLimb {
                 attempt,
                 next_retry_ms,
                 reason,
+                ..
             } => Some(Refusal::limb(
                 RefusalCode::NotReady,
                 format!(

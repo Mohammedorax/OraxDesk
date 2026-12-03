@@ -25,6 +25,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use remote_core::credentials::MAX_CREDENTIAL_ATTEMPTS;
 use remote_core::reconnect::{classify, Decision, RetryClassify, STABLE_UPTIME};
 use russh::ChannelMsg;
 use ssh_transport::hostkey::HostKeyVerifier;
@@ -142,7 +143,7 @@ async fn emit_state(events: &mpsc::Sender<SshEvent>, state: TerminalState) -> Re
 
 /// The supervisor loop.
 async fn supervise(
-    options: SshTermOptions,
+    mut options: SshTermOptions,
     verifier: Arc<dyn HostKeyVerifier + Send + Sync + 'static>,
     events: mpsc::Sender<SshEvent>,
     mut commands: mpsc::Receiver<SshCommand>,
@@ -156,8 +157,14 @@ async fn supervise(
 
     loop {
         let mut connected_at: Option<Instant> = None;
+        // `options` is MUTABLE here: a password a person typed at an ad-hoc
+        // prompt has to survive an automatic reconnect. Passing an immutable
+        // profile reset `cfg` to Agent on every attempt and re-opened the same
+        // dialog after every drop — hours into a session the terminal sat at
+        // "Authenticating" forever. VNC already writes its accepted credentials
+        // back into its options for exactly this reason.
         let result = run_once(
-            &options,
+            &mut options,
             &mut terminal,
             &verifier,
             &events,
@@ -222,6 +229,7 @@ async fn supervise(
                         attempt: attempts,
                         delay_ms: delay.as_millis() as u64,
                         reason: err.user_message(),
+                        symbol: err.symbol(),
                     },
                 )
                 .await
@@ -314,7 +322,7 @@ async fn wait_backoff(
 /// backoff that follows it) survives into the next attempt.
 #[allow(clippy::too_many_arguments)]
 async fn run_once(
-    options: &SshTermOptions,
+    options: &mut SshTermOptions,
     terminal: &mut crate::options::TerminalOptions,
     verifier: &Arc<dyn HostKeyVerifier + Send + Sync + 'static>,
     events: &mpsc::Sender<SshEvent>,
@@ -373,6 +381,9 @@ async fn run_once(
             }
             Err(e @ (ssh_transport::Error::Auth { .. } | ssh_transport::Error::Agent(_))) => {
                 attempt += 1;
+                if attempt > MAX_CREDENTIAL_ATTEMPTS {
+                    return Err(Error::Transport(e));
+                }
                 let hint = (!cfg.username.is_empty()).then(|| cfg.username.clone());
                 let Some((username, password)) = ask_for_credentials(
                     events,
@@ -402,6 +413,18 @@ async fn run_once(
         }
     };
 
+    // Write the working credentials back into the session options so the
+    // supervisor's NEXT attempt reuses them. Doing this only at the end (after
+    // the PTY opened) is deliberate: a successful authentication whose PTY
+    // open then fails is still a working auth method worth retrying.
+    options.ssh.username = cfg.username.clone();
+    options.ssh.auth = cfg.auth.clone();
+    options.auth_methods = {
+        let mut methods = vec![cfg.auth.clone()];
+        methods.extend(fallbacks);
+        methods
+    };
+
     // Shared rather than owned from here on, because `exec` runs on a task of
     // its own and needs the same authenticated carrier this PTY is riding
     // (`00 R50a`, RFC 4254 §6.5). One connection, several channels, which is
@@ -410,15 +433,28 @@ async fn run_once(
     // the user did once.
     let ssh = Arc::new(ssh);
 
-    let found = pty::probe_multiplexer(&ssh, &options.multiplexer).await?;
-    let session = pty::open(
-        &ssh,
-        &*terminal,
-        &options.multiplexer,
-        &found,
-        options.startup_command.as_deref(),
-    )
-    .await?;
+    // These two awaits used to be bare. Unlike the dial above they have no
+    // cancellation, so a host that stalls the probe or the PTY open could hold
+    // the connect forever while a Disclick only cancelled the token — nobody
+    // was reading it. Wrap both in the same biased select as the dial.
+    let session = {
+        let opening = async {
+            let found = pty::probe_multiplexer(&ssh, &options.multiplexer).await?;
+            pty::open(
+                &ssh,
+                &*terminal,
+                &options.multiplexer,
+                &found,
+                options.startup_command.as_deref(),
+            )
+            .await
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(Error::Cancelled),
+            r = opening => r?,
+        }
+    };
     let mut channel = session.channel;
 
     if session.multiplexer.is_none()

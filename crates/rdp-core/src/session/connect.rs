@@ -10,6 +10,7 @@
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
+use remote_core::credentials::Credentials;
 use remote_core::{ClientCommand, ConnectOptions, SessionEvent, SessionState};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -101,21 +102,33 @@ pub async fn run_once(
         None => None,
     };
 
-    let (connected, framer) = match establish(options, &opts, arc, events, commands, cancel).await {
-        Ok(pair) => pair,
-        // A broker can redirect before the session is up (MS-RDPBCGR 1.3.8),
-        // in which case there is no pump to run: the attempt is over and the
-        // next one goes to the machine the broker named. Not a failure, which
-        // is why the supervisor is handed an outcome rather than the error.
-        Err(RdpError::Redirected(redirect)) => {
-            tracing::info!(%redirect, "redirected during the connection sequence");
-            carry.redirect = Some(*redirect);
-            return Ok(Attempt::ServerDisconnect {
-                user_requested: false,
-            });
-        }
-        Err(e) => return Err(e),
-    };
+    // A password a person typed on an earlier attempt is carried forward.
+    // Without this every reconnect of a long session asked for it again.
+    let carried_creds = carry
+        .credentials
+        .clone()
+        .unwrap_or_else(|| options.credentials.clone());
+    let (connected, framer, used_creds) =
+        match establish(options, &opts, arc, carried_creds, events, commands, cancel).await {
+            Ok(triple) => triple,
+            // A broker can redirect before the session is up (MS-RDPBCGR 1.3.8),
+            // in which case there is no pump to run: the attempt is over and the
+            // next one goes to the machine the broker named. Not a failure, which
+            // is why the supervisor is handed an outcome rather than the error.
+            Err(RdpError::Redirected(redirect)) => {
+                tracing::info!(%redirect, "redirected during the connection sequence");
+                carry.redirect = Some(*redirect);
+                return Ok(Attempt::ServerDisconnect {
+                    user_requested: false,
+                });
+            }
+            Err(e) => return Err(e),
+        };
+
+    // Remember the credentials that actually worked for the NEXT attempt.
+    // A rejected password never reaches here, so only a proven-good value is
+    // carried; a stored password that failed is left alone.
+    carry.credentials = Some(used_creds);
 
     remote_core::emit_state(events, SessionState::Connected).await?;
     // What `STABLE_UPTIME` is measured from: a connection that stayed up long
@@ -166,16 +179,21 @@ async fn establish(
     options: &ConnectOptions,
     opts: &ResolvedOptions,
     arc: Option<rdp_pdu::rdp::client_info::ArcClientPrivatePacket>,
+    initial_creds: Credentials,
     events: &mpsc::Sender<SessionEvent>,
     commands: &mut mpsc::Receiver<ClientCommand>,
     cancel: &CancellationToken,
-) -> Result<(connection::Connected, Framer<vnc_transport::BoxedStream>)> {
+) -> Result<(
+    connection::Connected,
+    Framer<vnc_transport::BoxedStream>,
+    Credentials,
+)> {
     // Cloned rather than borrowed because the gate replaces them with what
     // the user types, and what they type has to survive into the next turn of
-    // this loop. The profile is never rewritten: a password the server
-    // rejected is not one to remember, and the keychain is the shell's
-    // (`crates/remote-core/src/commands.rs:64`).
-    let mut creds = options.credentials.clone();
+    // this loop AND the next supervisor attempt. The profile is never
+    // rewritten: a password the server rejected is not one to remember, and
+    // the keychain is the shell's (`crates/remote-core/src/commands.rs:64`).
+    let mut creds = initial_creds;
     let mut ask = connection::Ask::new();
 
     // The clock starts here, before the first attempt, and it is the same
@@ -269,7 +287,7 @@ async fn establish(
         };
 
         match result {
-            Ok(pair) => return Ok(pair),
+            Ok((connected, framer)) => return Ok((connected, framer, creds)),
             Err(e @ RdpError::AuthFailed(_)) if ask.prompted() && ask.may_ask_again() => {
                 tracing::info!(
                     prompts = ask.raised(),
@@ -312,7 +330,7 @@ async fn run_connected(
     framer.prime(buffered);
 
     let (outbound, rx) = mpsc::channel(WRITER_QUEUE);
-    let writer = tokio::spawn(writer::writer_task(write_half, rx, sent.clone()));
+    let mut writer = tokio::spawn(writer::writer_task(write_half, rx, sent.clone()));
 
     let mut run_loop = RunLoop::new(
         framer,
@@ -345,17 +363,20 @@ async fn run_connected(
     // finished or about to be. Joining it inside the budget is what makes the
     // close ordered rather than racing the drop.
     drop(run_loop);
-    match tokio::time::timeout(TEARDOWN_BUDGET, writer).await {
+    match tokio::time::timeout(TEARDOWN_BUDGET, &mut writer).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => tracing::debug!(error = %e, "the writer task did not finish cleanly"),
-        Err(_) => tracing::debug!("the writer task did not finish inside the teardown budget"),
+        Err(_) => {
+            tracing::debug!("the writer task did not finish inside the teardown budget");
+            writer.abort();
+            let _ = writer.await;
+        }
     }
     outcome
 }
 
 /// The whole teardown budget (PRDRDP/06 §6.4).
 ///
-/// Three seconds, chosen to sit at the shell's `REAP_TIMEOUT` so a session
-/// that will not close cleanly still releases its id before the shell gives
-/// up waiting for it.
-const TEARDOWN_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
+/// Two seconds for the writer after the run loop's one-second queueing budget,
+/// so a stalled close stays within the shell's three-second `REAP_TIMEOUT`.
+const TEARDOWN_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);

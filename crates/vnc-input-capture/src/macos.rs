@@ -39,7 +39,9 @@ use std::thread::JoinHandle;
 
 use core_foundation::base::TCFType;
 use core_foundation::mach_port::{CFMachPort, CFMachPortRef};
-use core_foundation::runloop::{kCFRunLoopCommonModes, CFRunLoop};
+use core_foundation::runloop::{
+    kCFRunLoopCommonModes, kCFRunLoopDefaultMode, CFRunLoop, CFRunLoopRunResult,
+};
 use core_graphics::event::{CGEventFlags, EventField};
 use core_graphics::sys::CGEventRef;
 use crossbeam_channel::Sender;
@@ -392,7 +394,7 @@ impl KeyboardCapture for MacCapture {
     fn stop(&mut self) {
         // Stop swallowing *first*: even if the run loop takes a moment to wind
         // down, no further key is taken from the user.
-        self.shared.running.store(false, Ordering::Relaxed);
+        self.shared.running.store(false, Ordering::Release);
         if let Some(runloop) = self.shared.runloop.lock().take() {
             runloop.stop();
         }
@@ -480,8 +482,21 @@ fn run_tap(shared: &Arc<Shared>) {
     }
     tracing::info!("macOS keyboard capture active");
 
-    // Blocks until `stop()` calls `CFRunLoopStop`.
-    CFRunLoop::run_current();
+    // A stop issued before the loop starts can miss CFRunLoopStop. Bounding
+    // each run lets the tap release itself even in that startup race.
+    while shared.running.load(Ordering::Acquire) {
+        // SAFETY: the default run loop mode is an immortal CF constant.
+        let outcome = unsafe {
+            CFRunLoop::run_in_mode(
+                kCFRunLoopDefaultMode,
+                std::time::Duration::from_millis(250),
+                false,
+            )
+        };
+        if !matches!(outcome, CFRunLoopRunResult::TimedOut) {
+            break;
+        }
+    }
 
     runloop.remove_source(&source, unsafe { kCFRunLoopCommonModes });
     drop(guard);

@@ -9,11 +9,22 @@
 
 use serde::Serialize;
 
+/// Bumped whenever the JS ↔ Rust command contract changes shape.
+///
+/// The webview carries its own copy (see `ui/src/lib/tauri.ts`) and warns up
+/// front when the two disagree, because a stale webview against a new shell
+/// fails at runtime with raw "invalid args" strings and no other hint
+/// (`IPC_CONTRACT.md`, "Mismatched builds").
+pub const IPC_CONTRACT_VERSION: u32 = 4;
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AboutInfo {
     // identity
     pub app_version: String,
+    /// The shell's copy of [`IPC_CONTRACT_VERSION`]; the webview compares it
+    /// against its own.
+    pub ipc_contract_version: u32,
     /// `git describe --tags --always --dirty`: the one-line fingerprint.
     pub git_describe: String,
     pub git_hash: String,
@@ -38,6 +49,7 @@ pub fn about_info() -> AboutInfo {
     let info = os_info::get();
     AboutInfo {
         app_version: env!("CARGO_PKG_VERSION").into(),
+        ipc_contract_version: IPC_CONTRACT_VERSION,
         git_describe: env!("DESKVNC_GIT_DESCRIBE").into(),
         git_hash: env!("DESKVNC_GIT_HASH").into(),
         git_hash_short: env!("DESKVNC_GIT_HASH_SHORT").into(),
@@ -67,6 +79,7 @@ pub fn open_about_link(app: tauri::AppHandle, target: String) -> Result<(), Stri
     use tauri_plugin_opener::OpenerExt;
     let url = match target.as_str() {
         "project" => crate::menu::PROJECT_URL,
+        "releases" => "https://github.com/Mohammedorax/OraxDesk/releases/latest",
         "contact" => crate::menu::CONTACT_URL,
         other => return Err(format!("no such About link: {other}")),
     };
@@ -102,9 +115,17 @@ mod tests {
 
     #[test]
     fn a_repo_build_carries_a_real_commit() {
-        // This test runs from the repository, so the stamp must be a hash,
-        // not the tarball fallback, and the dirty flag must be decided.
+        // In a checkout build.rs stamps a full hash and a decided dirty flag.
+        // A source export has no .git and degrades to "unknown" by design, so
+        // assert that documented fallback there instead of demanding a hash
+        // a tarball cannot have.
         let a = about_info();
+        if a.git_hash == "unknown" {
+            assert_eq!(a.git_hash_short, "unknown");
+            assert_eq!(a.git_dirty, "unknown");
+            assert_eq!(a.git_describe, "unknown");
+            return;
+        }
         assert_eq!(a.git_hash.len(), 40, "full hash expected: {}", a.git_hash);
         assert!(matches!(a.git_dirty.as_str(), "clean" | "dirty"));
         assert!(a.git_describe.contains(&a.git_hash_short) || a.git_describe.starts_with('v'));

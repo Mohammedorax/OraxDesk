@@ -16,7 +16,7 @@
 //! SECURITY INVARIANT: stored credentials are loaded in Rust (on a blocking
 //! thread) while building `ConnectOptions`, they NEVER pass through JS.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -59,13 +59,7 @@ pub const SESSIONS_STATS_EVENT: &str = "sessions://stats";
 /// Map a profile's `quality_pref` string (PRD/03 §5 schema) onto the core
 /// preset. Unknown values fall back to Auto.
 fn parse_quality(pref: &str) -> QualityPreset {
-    match pref {
-        "high" => QualityPreset::High,
-        "medium" => QualityPreset::Medium,
-        "low" => QualityPreset::Low,
-        "bw" | "black-and-white" => QualityPreset::BlackAndWhite,
-        _ => QualityPreset::Auto,
-    }
+    QualityPreset::parse_or_auto(pref)
 }
 
 /// Convert a non-framebuffer session event to its JSON payload
@@ -137,8 +131,29 @@ fn event_json(session_id: &str, event: &SessionEvent) -> Option<serde_json::Valu
         // asked for none of it (PRDAgentPlug/00 R51b).
         SessionEvent::AgentRefused(_) | SessionEvent::AgentServed(_) => return None,
         SessionEvent::Protocol(ProtocolEvent::Rdp(event)) => rdp_event_json(event)?,
-        SessionEvent::Protocol(ProtocolEvent::Boundary { control, tools }) => {
-            json!({ "type": "boundary-control", "control": control, "tools": tools })
+        SessionEvent::Protocol(ProtocolEvent::Boundary {
+            control,
+            tools,
+            files,
+            clipboard,
+            audio,
+            screen_quality,
+        }) => {
+            json!({ "type": "boundary-control", "control": control, "tools": tools, "files": files, "clipboard": clipboard, "audio": audio, "screenQuality": screen_quality })
+        }
+        SessionEvent::Protocol(ProtocolEvent::BoundaryNetwork {
+            route,
+            rtt_ms,
+            screen_slow,
+            received_fps,
+        }) => {
+            use remote_core::events::BoundaryRoute;
+            let route = match route {
+                BoundaryRoute::Direct => "direct",
+                BoundaryRoute::Relay => "relay",
+                BoundaryRoute::Unknown => "unknown",
+            };
+            json!({ "type": "boundary-network", "route": route, "rttMs": rtt_ms, "screenSlow": screen_slow, "receivedFps": received_fps })
         }
         // Terminal bytes never become JSON. They go out on the binary channel
         // (`framing::encode_pty`) for the same reason framebuffer rectangles
@@ -293,17 +308,12 @@ fn write_credentials(
     profile_id: &str,
     pending: &PendingCredentialSave,
 ) {
+    if store.ensure_writable().is_err() {
+        return;
+    }
     // Merge rather than replace: a host may already have an SSH
     // passphrase stored alongside its VNC password.
-    let existing = match credentials.load(profile_id) {
-        Ok(existing) => existing,
-        Err(e) => {
-            tracing::warn!("could not read existing credentials before save: {e}");
-            None
-        }
-    };
-    let merged = pending.merge_into(existing);
-    if let Err(e) = credentials.save(profile_id, &merged) {
+    if let Err(e) = credentials.update(profile_id, |existing| pending.merge_into(existing)) {
         tracing::warn!(profile = %profile_id, "failed to save credentials: {e}");
         return;
     }
@@ -386,6 +396,12 @@ fn adopt_session_host(
         // of them should now behave as they would for a host the user had
         // added by hand.
         if let Some(entry) = sessions.lock().get_mut(&session_id) {
+            // Freeze the endpoint identity BEFORE adopting the profile, or a
+            // second quick-connect to the same address stops matching this
+            // live session and opens a duplicate window.
+            if entry.dedup_key.is_none() {
+                entry.dedup_key = Some(entry.machine_key());
+            }
             entry.profile_id = Some(profile.id.clone());
         }
         // The connection this host was born from is live, so the tile would
@@ -657,6 +673,198 @@ fn state_tag(state: &SessionState) -> Option<String> {
     Some(value.get("state")?.as_str()?.to_string())
 }
 
+/// Roughly two 4K RGBA frames. A count-only channel of 256 updates can hold
+/// several gigabytes when the webview stalls; bound the queued payload instead.
+const SESSION_EVENT_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+
+/// Payload bytes an event will keep alive while queued. Control events cost
+/// zero and are never shed; a single frame larger than the budget is allowed
+/// through because dropping it would not make the queue smaller.
+fn session_event_bytes(event: &SessionEvent) -> usize {
+    use remote_core::events::{ProtocolEvent, RectPayload, SshEvent};
+    match event {
+        SessionEvent::FramebufferUpdate { rects, .. } => rects
+            .iter()
+            .map(|decoded| match &decoded.payload {
+                RectPayload::Rgba(bytes) => bytes.len(),
+                RectPayload::Jpeg(bytes) => bytes.len(),
+                RectPayload::H264 { data, .. } => data.len(),
+                RectPayload::CopyRect { .. } => 0,
+            })
+            .sum(),
+        SessionEvent::CursorUpdate(shape) => shape.pixels.len(),
+        SessionEvent::Audio(packet) => packet.pcm.len().saturating_mul(2),
+        SessionEvent::Protocol(ProtocolEvent::Ssh(SshEvent::Output(data))) => data.len(),
+        _ => 0,
+    }
+}
+
+const HIDDEN_FRAME_GAP: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn presentation_due(visible: bool, last: Option<Instant>, now: Instant) -> bool {
+    visible || last.is_none_or(|last| now.saturating_duration_since(last) >= HIDDEN_FRAME_GAP)
+}
+
+/// Limit hidden presentation before decoding or queuing. An active agent
+/// still needs the complete stream for its mirror and damage tracking.
+fn prepare_session_event(
+    app: &AppHandle,
+    session_id: &str,
+    event: SessionEvent,
+    last_presented: &mut Option<Instant>,
+) -> Option<SessionEvent> {
+    let SessionEvent::FramebufferUpdate { rects, damage } = event else {
+        return Some(event);
+    };
+    let state = app.try_state::<AppState>();
+    let visible = state.as_ref().is_none_or(|state| {
+        state
+            .sessions
+            .lock()
+            .get(session_id)
+            .is_none_or(|entry| entry.facts.lock().presentation_visible)
+    });
+    let now = Instant::now();
+    let present = presentation_due(visible, *last_presented, now);
+    let tracked = state
+        .as_ref()
+        .is_some_and(|state| state.agent.tracks_frames(session_id));
+    if !present && !tracked {
+        return None;
+    }
+    let rects = framing::decode_jpeg_rects(rects);
+    if let Some(state) = state {
+        state.agent.feed(session_id, &rects);
+    }
+    if present {
+        *last_presented = Some(now);
+        Some(SessionEvent::FramebufferUpdate { rects, damage })
+    } else {
+        None
+    }
+}
+
+fn trim_event_queue(queue: &mut VecDeque<(SessionEvent, usize)>, bytes: &mut usize) {
+    while *bytes > SESSION_EVENT_BYTE_BUDGET {
+        // Keep the newest pixel/audio/PTY event even when that one event is
+        // larger than the budget; controls around it are weightless.
+        if queue.iter().filter(|(_, weight)| *weight > 0).count() <= 1 {
+            break;
+        }
+        let Some(index) = queue.iter().position(|(_, weight)| *weight > 0) else {
+            break;
+        };
+        let (_, dropped) = queue.remove(index).expect("position was just found");
+        *bytes = bytes.saturating_sub(dropped);
+    }
+}
+
+/// Relay driver events through a byte-bounded queue.
+///
+/// The driver keeps its small mpsc surface, while a stalled webview can no
+/// longer turn 256 full-screen updates into gigabytes. Old pixel/audio/PTY
+/// payloads are dropped first; state, credential and terminal events are kept.
+fn bound_session_events(
+    app: AppHandle,
+    session_id: String,
+    mut rx: mpsc::Receiver<SessionEvent>,
+) -> mpsc::Receiver<SessionEvent> {
+    let (tx, out) = mpsc::channel::<SessionEvent>(16);
+    tauri::async_runtime::spawn(async move {
+        let mut queue: VecDeque<(SessionEvent, usize)> = VecDeque::new();
+        let mut bytes = 0usize;
+        let mut last_presented = None;
+        loop {
+            if queue.is_empty() {
+                let Some(event) = rx.recv().await else { break };
+                let Some(event) =
+                    prepare_session_event(&app, &session_id, event, &mut last_presented)
+                else {
+                    continue;
+                };
+                let weight = session_event_bytes(&event);
+                bytes = bytes.saturating_add(weight);
+                queue.push_back((event, weight));
+            }
+            // Take everything already available so one slow encode cannot let
+            // the small driver channel hide an unbounded backlog.
+            for _ in 0..128 {
+                let Ok(event) = rx.try_recv() else { break };
+                let Some(event) =
+                    prepare_session_event(&app, &session_id, event, &mut last_presented)
+                else {
+                    continue;
+                };
+                let weight = session_event_bytes(&event);
+                bytes = bytes.saturating_add(weight);
+                queue.push_back((event, weight));
+                trim_event_queue(&mut queue, &mut bytes);
+            }
+            let (event, weight) = queue.pop_front().expect("queue was filled above");
+            bytes = bytes.saturating_sub(weight);
+            if tx.send(event).await.is_err() {
+                break;
+            }
+        }
+        // The driver ended: preserve control events and the newest pixels that
+        // still fit rather than silently losing the terminal state.
+        while let Some((event, _)) = queue.pop_front() {
+            if tx.send(event).await.is_err() {
+                break;
+            }
+        }
+    });
+    out
+}
+
+#[cfg(test)]
+mod event_budget_tests {
+    use super::*;
+    use remote_core::geometry::Rect;
+    use remote_core::{DecodedRect, RectPayload};
+
+    #[test]
+    fn hidden_previews_are_throttled_and_visible_frames_are_immediate() {
+        let now = Instant::now();
+        assert!(presentation_due(false, None, now));
+        assert!(!presentation_due(false, Some(now), now));
+        assert!(presentation_due(false, Some(now), now + HIDDEN_FRAME_GAP));
+        assert!(presentation_due(true, Some(now), now));
+    }
+
+    fn frame() -> SessionEvent {
+        SessionEvent::FramebufferUpdate {
+            rects: vec![DecodedRect {
+                rect: Rect::new(0, 0, 1, 1),
+                payload: RectPayload::Rgba(bytes::Bytes::from_static(&[0; 4])),
+            }],
+            damage: Rect::new(0, 0, 1, 1),
+        }
+    }
+
+    #[test]
+    fn over_budget_drops_old_pixels_but_keeps_control_events() {
+        let huge = SESSION_EVENT_BYTE_BUDGET + 1;
+        let mut queue = VecDeque::from([(frame(), huge), (SessionEvent::Bell, 0), (frame(), huge)]);
+        let mut bytes = huge.saturating_mul(2);
+        trim_event_queue(&mut queue, &mut bytes);
+        assert_eq!(queue.len(), 2);
+        assert!(matches!(queue[0].0, SessionEvent::Bell));
+        assert!(matches!(queue[1].0, SessionEvent::FramebufferUpdate { .. }));
+        assert_eq!(bytes, huge);
+    }
+
+    #[test]
+    fn a_single_oversize_frame_is_not_dropped() {
+        let huge = SESSION_EVENT_BYTE_BUDGET + 1;
+        let mut queue = VecDeque::from([(frame(), huge)]);
+        let mut bytes = huge;
+        trim_event_queue(&mut queue, &mut bytes);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(bytes, huge);
+    }
+}
+
 /// Forward a session's events, retiring the registry entry when the terminal
 /// state passes through, and finishing whatever is left when the event stream
 /// ends.
@@ -676,6 +884,7 @@ fn forward_events(
     session_id: String,
     window_label: String,
     endpoint: SessionEndpoint,
+    facts: Arc<Mutex<crate::state::SessionFacts>>,
     mut rx: mpsc::Receiver<SessionEvent>,
     channel: Channel<InvokeResponseBody>,
 ) {
@@ -724,10 +933,24 @@ fn forward_events(
                 // commands and files. That is the consent an agent needs to be
                 // on the session at all, so taking it back also takes the
                 // wheel from any agent already attached.
-                SessionEvent::Protocol(ProtocolEvent::Boundary { control, tools }) => {
+                SessionEvent::Protocol(ProtocolEvent::Boundary {
+                    control,
+                    tools,
+                    files,
+                    clipboard,
+                    audio: allowed_audio,
+                    ..
+                }) => {
+                    if !*allowed_audio {
+                        audio = None;
+                        audio_format = None;
+                    }
                     let was = sessions.lock().get(&session_id).map(|entry| {
                         let mut facts = entry.facts.lock();
                         facts.control = Some(*control);
+                        facts.files = *files;
+                        facts.clipboard = *clipboard;
+                        facts.audio_allowed = *allowed_audio;
                         std::mem::replace(&mut facts.tools, *tools)
                     });
                     let revoked = (was == Some(true) && !*tools)
@@ -867,22 +1090,9 @@ fn forward_events(
             );
             match event {
                 SessionEvent::FramebufferUpdate { rects, damage } => {
-                    // JPEG tiles become pixels here, once, for both consumers
-                    // below. See `framing::decode_jpeg_rects` for the numbers.
-                    let rects = framing::decode_jpeg_rects(rects);
-                    // The agent plane is the SECOND consumer of this stream and
-                    // it must stay second: the webview's frame is what a person
-                    // is looking at, so it goes first and is never delayed by
-                    // anything an agent asked for (PRDAgentPlug/03 §2.1). With
-                    // no mirror attached this is a lock and a length check.
-                    if let Some(state) = app.try_state::<AppState>() {
-                        state.agent.feed(&session_id, &rects);
-                    }
-                    // Fed above from EVERY update, before the flow control
-                    // below can merge or prune anything: what an agent
-                    // perceives must not depend on how busy the person's
-                    // webview happens to be.
-                    //
+                    // `bound_session_events` already decoded JPEG and fed every
+                    // update to the agent before applying the webview byte budget.
+                    // What arrives here is only the person's presentation stream.
                     // Sent straight through, deliberately.
                     //
                     // This used to go through a credit scheme: hold at most a
@@ -913,13 +1123,17 @@ fn forward_events(
                     // feed above keep running, because the agent plane is not
                     // the webview and must not stop perceiving.
                     if !frame_channel_dead {
-                        let bytes = framing::encode_frame(&rects, &damage);
-                        let len = bytes.len();
-                        if let Err(e) = channel.send(InvokeResponseBody::Raw(bytes)) {
-                            tracing::warn!(session = %session_id, "frame channel send failed: {e}");
-                            frame_channel_dead = true;
-                        } else if protocol_trace_enabled() {
-                            tracing::info!(bytes = len, "frame -> webview");
+                        match framing::send_frame(rects, &damage, |bytes| {
+                            channel.send(InvokeResponseBody::Raw(bytes))
+                        }) {
+                            Err(e) => {
+                                tracing::warn!(session = %session_id, "frame channel send failed: {e}");
+                                frame_channel_dead = true;
+                            }
+                            Ok(len) if protocol_trace_enabled() => {
+                                tracing::info!(bytes = len, "frame -> webview");
+                            }
+                            Ok(_) => {}
                         }
                     }
                 }
@@ -966,9 +1180,13 @@ fn forward_events(
                 // the device on its own thread; this arm only hands it a
                 // packet, which never blocks the session.
                 SessionEvent::Audio(packet) => {
-                    audio
-                        .get_or_insert_with(crate::audio::AudioPlayer::start)
-                        .play(packet);
+                    if facts.lock().audio_muted {
+                        audio = None;
+                    } else {
+                        audio
+                            .get_or_insert_with(crate::audio::AudioPlayer::start)
+                            .play(packet);
+                    }
                 }
                 other => {
                     if let Some(payload) = event_json(&session_id, &other) {
@@ -1132,19 +1350,30 @@ pub(crate) fn resolve_protocol(
 }
 
 fn device_number_candidate(address: &str, protocol: Option<&str>) -> Option<String> {
-    let separators_only = address
-        .chars()
-        .all(|c| c.is_ascii_digit() || c.is_ascii_whitespace() || c == '-' || c == '.');
-    let compact: String = address.chars().filter(|c| c.is_ascii_digit()).collect();
-    if !separators_only || compact.len() != 9 {
+    // Only an explicit Boundary intent may reinterpret a nine-digit address as
+    // a device number. A saved host whose DNS name happens to be nine digits
+    // must be dialed as typed, not silently redirected through the registry;
+    // the webview already resolves device numbers before invoking this command.
+    if !protocol.is_some_and(|p| p.eq_ignore_ascii_case("boundary")) {
         return None;
     }
-    if protocol
-        .is_some_and(|p| !p.eq_ignore_ascii_case("vnc") && !p.eq_ignore_ascii_case("boundary"))
-    {
-        return None;
+    let mut number = String::with_capacity(9);
+    for character in address.chars() {
+        let digit = match character {
+            '0'..='9' => character,
+            '\u{660}'..='\u{669}' | '\u{6f0}'..='\u{6f9}' => {
+                char::from(b'0' + (character as u32 & 0xf) as u8)
+            }
+            '-' | '.' | '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2066}'..='\u{2069}' => continue,
+            character if character.is_whitespace() => continue,
+            _ => return None,
+        };
+        number.push(digit);
+        if number.len() > 9 {
+            return None;
+        }
     }
-    Some(compact)
+    (number.len() == 9).then_some(number)
 }
 
 async fn registry_device_id(
@@ -1274,6 +1503,8 @@ pub async fn connect_session(
     // profile, which is what a fixed resolution wants anyway.
     viewport_width: Option<u16>,
     viewport_height: Option<u16>,
+    audio_muted: Option<bool>,
+    boundary_password: Option<String>,
     on_event: Channel<InvokeResponseBody>,
 ) -> Result<SessionConnectOutcome, String> {
     let id = match session_id {
@@ -1319,6 +1550,12 @@ pub async fn connect_session(
             None => (address, port, protocol),
         };
     let kind = resolve_protocol(protocol.as_deref(), profile.as_ref())?;
+    if boundary_password
+        .as_ref()
+        .is_some_and(|password| kind != ProtocolKind::Boundary || password.len() > 4096)
+    {
+        return Err("Invalid session password".into());
+    }
     let driver = state
         .protocols
         .get(kind)
@@ -1350,16 +1587,22 @@ pub async fn connect_session(
         let store = state.store.clone();
         let host = options.host.clone();
         let port = options.port;
-        if let Ok(pins) = super::blocking(move || store.list_cert_pins(&host, port)).await {
-            for pin in pins {
-                match vnc_core::PinScheme::parse(&pin.scheme) {
-                    Some(scheme) => options.cert_pins.set(scheme, Some(pin.sha256_spki)),
-                    // A row from a newer build. Ignored, never guessed at, // a pin applied to the wrong key is worse than no pin.
-                    None => tracing::warn!(
-                        scheme = %pin.scheme,
-                        "ignoring a stored pin with an unrecognised scheme"
-                    ),
-                }
+        // A failed store read must NOT silently disable TOFU: a locked or
+        // damaged database is exactly when pin verification matters most.
+        // Refuse the connect with an actionable error instead of trusting a
+        // new key with no stored pin to compare it against.
+        let pins = super::blocking(move || store.list_cert_pins(&host, port))
+            .await
+            .map_err(|e| format!("Could not read the trusted keys for this machine: {e}"))?;
+        for pin in pins {
+            match vnc_core::PinScheme::parse(&pin.scheme) {
+                Some(scheme) => options.cert_pins.set(scheme, Some(pin.sha256_spki)),
+                // A row from a newer build. Ignored, never guessed at: a pin
+                // applied to the wrong key is worse than no pin.
+                None => tracing::warn!(
+                    scheme = %pin.scheme,
+                    "ignoring a stored pin with an unrecognised scheme"
+                ),
             }
         }
     }
@@ -1483,6 +1726,22 @@ pub async fn connect_session(
     }
     {
         let key = MachineKey::new(kind, profile_id.as_deref(), &options.host, port);
+        if kind == ProtocolKind::Boundary {
+            let mut opening = state.opening_windows.lock();
+            if let Some(pending) = opening.get_mut(&id) {
+                if pending.window_label == window.label()
+                    && pending.key == key
+                    && pending.opened_at.elapsed() < crate::state::OPENING_GRACE
+                {
+                    if let Some(password) = pending.boundary_password.take() {
+                        options.credentials.password = Some(password);
+                    }
+                }
+            }
+        }
+        if let Some(password) = boundary_password.filter(|password| !password.is_empty()) {
+            options.credentials.password = Some(password);
+        }
         let typed = state.typed_usernames.lock().get(&key).cloned();
         prefill_typed_username(kind, &mut options.credentials, typed);
     }
@@ -1630,25 +1889,30 @@ pub async fn connect_session(
         }
     }
 
-    let (event_tx, event_rx) = mpsc::channel::<SessionEvent>(256);
+    let (event_tx, event_rx) = mpsc::channel::<SessionEvent>(16);
     let address = options.host.clone();
     let handle = driver
         .spawn(id.clone(), options, event_tx)
         .map_err(|e| e.to_string())?;
 
     let window_label = window.label().to_string();
+    let facts = Arc::new(Mutex::new(crate::state::SessionFacts {
+        audio_muted: audio_muted == Some(true),
+        ..Default::default()
+    }));
     state.sessions.lock().insert(
         id.clone(),
         SessionEntry {
             handle,
             window_label: window_label.clone(),
             profile_id: profile_id.clone(),
+            dedup_key: None,
             address: address.clone(),
             port,
             started_at: Instant::now(),
             thumbnails: Default::default(),
             last_pointer_mask: Arc::new(std::sync::atomic::AtomicI32::new(-1)),
-            facts: Default::default(),
+            facts: facts.clone(),
         },
     );
     // The window has stopped "opening", from here the registry entry above is
@@ -1667,6 +1931,7 @@ pub async fn connect_session(
             "protocol": kind,
         }),
     );
+    let event_rx = bound_session_events(app.clone(), id.clone(), event_rx);
     forward_events(
         app,
         state.sessions.clone(),
@@ -1684,6 +1949,7 @@ pub async fn connect_session(
             port,
             protocol: kind,
         },
+        facts,
         event_rx,
         on_event,
     );
@@ -1828,10 +2094,11 @@ async fn reap_existing_session(state: &AppState, id: &str) -> Result<(), String>
 /// fallback, so waiting for a slot is never the right trade.
 #[tauri::command]
 pub async fn disconnect_session(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<(), String> {
-    let sender = state.command_sender(&session_id)?;
+    let sender = state.command_sender(&session_id, window.label())?;
     match sender.try_send(ClientCommand::Disconnect) {
         Ok(()) => return Ok(()),
         Err(tokio::sync::mpsc::error::TrySendError::Full(command)) => {
@@ -2159,6 +2426,7 @@ mod takeover_tests {
 #[tauri::command]
 pub async fn send_input(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     request: tauri::ipc::Request<'_>,
 ) -> Result<(), String> {
@@ -2253,7 +2521,13 @@ pub async fn send_input(
                     // at here. `admit` has already raised the release barrier
                     // for everything below this number, so a late predecessor
                     // arriving now is dropped instead of landing after it.
-                    let _ = send_command(&state, &session_id, ClientCommand::ReleaseAllKeys).await;
+                    let _ = send_command(
+                        &state,
+                        &session_id,
+                        window.label(),
+                        ClientCommand::ReleaseAllKeys,
+                    )
+                    .await;
                 }
                 Admission::Admitted => {}
             }
@@ -2262,7 +2536,7 @@ pub async fn send_input(
         _ => None,
     };
 
-    let (sender, last_pointer_mask) = match state.command_channel(&session_id) {
+    let (sender, last_pointer_mask) = match state.command_channel(&session_id, window.label()) {
         Ok(channel) => channel,
         Err(error) => {
             // The session is gone, so the order that was just created for it
@@ -2359,15 +2633,23 @@ pub fn trace_marks(marks: Vec<TraceMark>) {
 
 #[tauri::command]
 pub async fn set_quality(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     session_id: String,
     preset: QualityPreset,
 ) -> Result<(), String> {
-    send_command(&state, &session_id, ClientCommand::SetQuality(preset)).await
+    send_command(
+        &state,
+        &session_id,
+        window.label(),
+        ClientCommand::SetQuality(preset),
+    )
+    .await
 }
 
 #[tauri::command]
 pub async fn request_resize(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     session_id: String,
     width: u16,
@@ -2376,6 +2658,7 @@ pub async fn request_resize(
     send_command(
         &state,
         &session_id,
+        window.label(),
         ClientCommand::RequestResize { width, height },
     )
     .await
@@ -2383,8 +2666,12 @@ pub async fn request_resize(
 
 /// Force a full (non-incremental) framebuffer update.
 #[tauri::command]
-pub async fn refresh_session(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
-    send_command(&state, &session_id, ClientCommand::Refresh).await
+pub async fn refresh_session(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<(), String> {
+    send_command(&state, &session_id, window.label(), ClientCommand::Refresh).await
 }
 
 /// Keep re-fetching the whole screen every second.
@@ -2395,6 +2682,7 @@ pub async fn refresh_session(state: State<'_, AppState>, session_id: String) -> 
 /// default.
 #[tauri::command]
 pub async fn set_always_refresh(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     session_id: String,
     enabled: bool,
@@ -2402,6 +2690,7 @@ pub async fn set_always_refresh(
     send_command(
         &state,
         &session_id,
+        window.label(),
         ClientCommand::SetAlwaysRefresh(enabled),
     )
     .await
@@ -2409,17 +2698,41 @@ pub async fn set_always_refresh(
 
 #[tauri::command]
 pub async fn set_view_only(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     session_id: String,
     view_only: bool,
 ) -> Result<(), String> {
-    send_command(&state, &session_id, ClientCommand::SetViewOnly(view_only)).await
+    send_command(
+        &state,
+        &session_id,
+        window.label(),
+        ClientCommand::SetViewOnly(view_only),
+    )
+    .await
+}
+
+#[tauri::command]
+pub fn set_session_presentation(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    session_id: String,
+    visible: bool,
+) -> Result<(), String> {
+    let sessions = state.sessions.lock();
+    let entry = sessions
+        .get(&session_id)
+        .filter(|entry| entry.window_label == window.label())
+        .ok_or_else(|| "session is no longer available".to_string())?;
+    entry.facts.lock().presentation_visible = visible;
+    Ok(())
 }
 
 /// Keyboard mode: `true` prefers QEMU scancodes ("match the remote layout"),
 /// `false` sends layout-aware keysyms only ("match my local layout").
 #[tauri::command]
 pub async fn set_prefer_scancodes(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     session_id: String,
     prefer: bool,
@@ -2427,6 +2740,7 @@ pub async fn set_prefer_scancodes(
     send_command(
         &state,
         &session_id,
+        window.label(),
         ClientCommand::SetPreferScancodes(prefer),
     )
     .await
@@ -2435,11 +2749,30 @@ pub async fn set_prefer_scancodes(
 /// Push local clipboard text to the remote (text is user data, sent verbatim).
 #[tauri::command]
 pub async fn send_clipboard(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     session_id: String,
     text: String,
 ) -> Result<(), String> {
-    send_command(&state, &session_id, ClientCommand::ClipboardText(text)).await
+    // A diagnostic line at the command boundary: the only proof that a paste
+    // reached the shell is this line plus the driver's `TX ClientCutText`.
+    // Without it a silent paste has no trace anywhere in the log.
+    let bytes = text.len();
+    let outcome = send_command(
+        &state,
+        &session_id,
+        window.label(),
+        ClientCommand::ClipboardText(text),
+    )
+    .await;
+    tracing::info!(
+        session = %session_id,
+        window = %window.label(),
+        bytes,
+        ok = outcome.is_ok(),
+        "clipboard -> session"
+    );
+    outcome
 }
 
 /// Write text the remote copied into the OS clipboard.
@@ -2465,17 +2798,34 @@ pub fn read_local_clipboard(app: AppHandle) -> Result<String, String> {
 
 /// Reset the reconnect backoff and retry immediately.
 #[tauri::command]
-pub async fn reconnect_now(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
-    send_command(&state, &session_id, ClientCommand::ReconnectNow).await
+pub async fn reconnect_now(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<(), String> {
+    send_command(
+        &state,
+        &session_id,
+        window.label(),
+        ClientCommand::ReconnectNow,
+    )
+    .await
 }
 
 /// Release every pressed key (window blur / disconnect safety).
 #[tauri::command]
 pub async fn release_all_keys(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<(), String> {
-    send_command(&state, &session_id, ClientCommand::ReleaseAllKeys).await
+    send_command(
+        &state,
+        &session_id,
+        window.label(),
+        ClientCommand::ReleaseAllKeys,
+    )
+    .await
 }
 
 /// Accept a server key at the TOFU prompt. When `permanent`, the SHA-256 SPKI
@@ -2488,6 +2838,7 @@ pub async fn release_all_keys(
 /// changed identity for a server that changed nothing.
 #[tauri::command]
 pub async fn trust_certificate(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     session_id: String,
     fingerprint: String,
@@ -2499,11 +2850,13 @@ pub async fn trust_certificate(
         .sessions
         .lock()
         .get(&session_id)
+        .filter(|e| e.window_label == window.label())
         .map(|e| (e.address.clone(), e.port));
 
     send_command(
         &state,
         &session_id,
+        window.label(),
         ClientCommand::TrustCertificate {
             fingerprint: fingerprint.clone(),
             permanent,
@@ -2531,7 +2884,11 @@ pub async fn trust_certificate(
                 last_seen_at: now,
                 security_type: None,
             };
-            super::blocking(move || store.save_cert_pin(&pin)).await?;
+            // Never overwrite a pin already trusted for this endpoint. A
+            // changed identity must be handled through the explicit forget
+            // flow; echoing a new fingerprint from a webview is not consent
+            // to replace it.
+            super::blocking(move || store.save_cert_pin_if_absent(&pin)).await?;
         }
     }
     Ok(())
@@ -2550,6 +2907,7 @@ pub async fn trust_certificate(
 /// webview; there is deliberately no `get_password` counterpart.
 #[tauri::command]
 pub async fn provide_credentials(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     session_id: String,
     username: Option<String>,
@@ -2567,6 +2925,7 @@ pub async fn provide_credentials(
         let sessions = state.sessions.lock();
         let entry = sessions
             .get(&session_id)
+            .filter(|e| e.window_label == window.label())
             .ok_or_else(|| format!("unknown session: {session_id}"))?;
         (
             entry.handle.commands.clone(),
@@ -2651,12 +3010,22 @@ fn qualified_username(
 /// forget anything the user had asked to remember.
 #[tauri::command]
 pub async fn cancel_credentials(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<(), String> {
+    // Verify ownership before touching the pending maps, or one window could
+    // clear another session's prompt.
+    state.command_sender(&session_id, window.label())?;
     state.pending_credentials.lock().remove(&session_id);
     state.pending_prompts.lock().remove(&session_id);
-    send_command(&state, &session_id, ClientCommand::CancelCredentials).await
+    send_command(
+        &state,
+        &session_id,
+        window.label(),
+        ClientCommand::CancelCredentials,
+    )
+    .await
 }
 
 /// The credential prompt this session is currently blocked on, if any.
@@ -2692,7 +3061,25 @@ pub fn boundary_permission(
     let sessions = state.sessions.lock();
     let facts = sessions.get(&session_id)?.facts.lock();
     let control = facts.control?;
-    Some(serde_json::json!({ "control": control, "tools": facts.tools }))
+    Some(
+        serde_json::json!({ "control": control, "tools": facts.tools, "files": facts.files, "clipboard": facts.clipboard, "audio": facts.audio_allowed }),
+    )
+}
+
+#[tauri::command]
+pub fn set_session_audio_muted(
+    state: State<'_, AppState>,
+    window: tauri::WebviewWindow,
+    session_id: String,
+    muted: bool,
+) -> Result<(), String> {
+    let sessions = state.sessions.lock();
+    let entry = sessions.get(&session_id).ok_or("Session ended")?;
+    if entry.window_label != window.label() {
+        return Err("Session belongs to a different window".into());
+    }
+    entry.facts.lock().audio_muted = muted;
+    Ok(())
 }
 
 /// One row of [`list_active_sessions`], the same identity every
@@ -2735,16 +3122,12 @@ pub fn list_active_sessions(state: State<'_, AppState>) -> Result<Vec<ActiveSess
 
 /// Save a thumbnail for the session's host profile (PRD/03 §3).
 ///
-/// The session window's renderer already holds the current frame, so it
-/// sends the raw RGBA pixels here (no extra frame-export API in vnc-core,
-/// no base64); `vnc_store` does the SIMD downscale + PNG encode:
+/// The renderer downscales the current frame before reading it back as
+/// raw RGBA. `vnc_store` encodes the PNG and also downscales wider inputs:
 /// `invoke("capture_thumbnail", rgbaBuf, { headers: { "x-session-id": id,
 /// "x-width": w, "x-height": h } })`.
 ///
-/// Row order is top-down, matching the framebuffer as decoded: the webview's
-/// `readFramebufferRGBA()` reads back an FBO whose colour attachment IS the
-/// frame texture, so `readPixels` returns rows in texture-upload order and
-/// needs no vertical flip.
+/// Row order is top-down (see `WebGLRenderer.readPreviewRGBA`).
 ///
 /// Silently does nothing (rather than erroring) when there is no host to
 /// attach the image to, ad-hoc sessions, or when the capture arrives inside
@@ -2754,6 +3137,7 @@ pub fn list_active_sessions(state: State<'_, AppState>) -> Result<Vec<ActiveSess
 #[tauri::command]
 pub fn capture_thumbnail(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     request: tauri::ipc::Request<'_>,
 ) -> Result<(), String> {
@@ -2772,17 +3156,23 @@ pub fn capture_thumbnail(
     let height: u32 = header(&request, "x-height")?
         .parse()
         .map_err(|_| "invalid x-height header".to_string())?;
-    let bytes = match request.body() {
-        InvokeBody::Raw(bytes) => bytes.clone(),
+    // Geometry and body are both webview-supplied, bound them and require an
+    // exact RGBA8888 length before handing anything to the store. Both cheap
+    // checks run on the BORROWED body: a capture the policy refuses (or the
+    // 500 ms debounce drops) must not pay a copy of the whole frame first.
+    let body = match request.body() {
+        InvokeBody::Raw(bytes) => bytes,
         InvokeBody::Json(_) => return Err("capture_thumbnail expects a raw RGBA body".into()),
     };
-    // Geometry and body are both webview-supplied, bound them and require an
-    // exact RGBA8888 length before handing anything to the store.
-    crate::thumbnail::validate_frame(width, height, bytes.len())?;
+    crate::thumbnail::validate_frame(width, height, body.len())?;
 
-    let Some(profile_id) = state.claim_thumbnail(&session_id, Instant::now()) else {
+    let Some(profile_id) = state.claim_thumbnail(&session_id, window.label(), Instant::now())
+    else {
         return Ok(());
     };
+    // Only a capture that is actually going to the store takes the copy; the
+    // blocking task below needs a 'static buffer.
+    let bytes = body.clone();
     let store = state.store.clone();
     // Resize + PNG encode is a few ms of CPU, keep it off the IPC path.
     tauri::async_runtime::spawn_blocking(move || {
@@ -2804,6 +3194,106 @@ pub fn capture_thumbnail(
             tracing::warn!("could not announce the new thumbnail: {e}");
         }
     });
+    Ok(())
+}
+
+/// Subscribe this window's binary preview lane (Library window only).
+///
+/// One channel per window label, replaced on re-subscribe. A frame that cannot
+/// land (the webview went away) removes the channel; previews are decorative,
+/// so a dead subscriber is never an error to the publisher.
+#[tauri::command]
+pub fn subscribe_live_previews(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    on_event: Channel<InvokeResponseBody>,
+) -> Result<(), String> {
+    state
+        .preview_channels
+        .lock()
+        .insert(window.label().to_string(), on_event);
+    Ok(())
+}
+
+/// Publish one live tile preview: a raw JPEG body with geometry headers.
+///
+/// The tile key is resolved from the live session registry, never from a
+/// webview header, and only the window that owns the session may publish it.
+/// Without a subscriber this returns `Ok(())` after the cheap checks — the
+/// Library can be closed while sessions keep running.
+#[tauri::command]
+pub fn publish_live_preview(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<(), String> {
+    fn header(request: &tauri::ipc::Request<'_>, name: &str) -> Result<String, String> {
+        request
+            .headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+            .ok_or_else(|| format!("missing {name} header"))
+    }
+    let session_id = header(&request, "x-session-id")?;
+    let width: u16 = header(&request, "x-width")?
+        .parse()
+        .map_err(|_| "invalid x-width header".to_string())?;
+    let height: u16 = header(&request, "x-height")?
+        .parse()
+        .map_err(|_| "invalid x-height header".to_string())?;
+    let body = match request.body() {
+        InvokeBody::Raw(bytes) => bytes,
+        InvokeBody::Json(_) => return Err("publish_live_preview expects a raw JPEG body".into()),
+    };
+    // All checks are on the BORROWED body: a frame the policy drops must not
+    // pay a copy. The publisher downscales to 360 px, but the cap here is the
+    // general thumbnail one so a future tile size does not need an IPC change.
+    if width == 0 || height == 0 || width > 4096 || height > 4096 {
+        return Err("preview geometry is out of range".into());
+    }
+    if body.is_empty() || body.len() > framing::MAX_PREVIEW_BYTES {
+        return Err("preview payload is out of range".into());
+    }
+    if !body.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Err("preview payload is not a JPEG".into());
+    }
+
+    let key = {
+        let sessions = state.sessions.lock();
+        let Some(entry) = sessions.get(&session_id) else {
+            return Ok(());
+        };
+        if entry.window_label != window.label() {
+            return Ok(());
+        }
+        entry
+            .profile_id
+            .clone()
+            .unwrap_or_else(|| crate::thumbnail::discovered_key(&entry.address, entry.port))
+    };
+    if key.is_empty() || key.len() > framing::MAX_PREVIEW_KEY_LEN {
+        return Ok(());
+    }
+
+    let bytes = framing::encode_preview(&key, width, height, body);
+    let mut dead = Vec::new();
+    {
+        for (label, channel) in state.preview_channels.lock().iter() {
+            if channel
+                .send(InvokeResponseBody::Raw(bytes.clone()))
+                .is_err()
+            {
+                dead.push(label.clone());
+            }
+        }
+    }
+    if !dead.is_empty() {
+        let mut channels = state.preview_channels.lock();
+        for label in dead {
+            channels.remove(&label);
+        }
+    }
     Ok(())
 }
 
@@ -2933,6 +3423,7 @@ pub async fn open_session_window(
     // An agent's open. Nothing is raised or focused, so whatever the person
     // is doing keeps the screen and the keyboard.
     background: Option<bool>,
+    boundary_password: Option<String>,
 ) -> Result<SessionWindowOutcome, String> {
     let quiet = background == Some(true);
     let id = match session_id {
@@ -2969,6 +3460,13 @@ pub async fn open_session_window(
             None => (address, resolved_port, resolved_protocol, None),
         };
     let kind = resolve_protocol(resolved_protocol.as_deref(), None)?;
+    let boundary_password = boundary_password.filter(|password| !password.is_empty());
+    if boundary_password
+        .as_ref()
+        .is_some_and(|password| kind != ProtocolKind::Boundary || password.len() > 4096)
+    {
+        return Err("Invalid session password".into());
+    }
 
     // The registry answers "what port does this protocol default to", so 5900
     // and 3389 live on the protocol rather than as literals here.
@@ -2993,12 +3491,9 @@ pub async fn open_session_window(
     // Off the runtime: the store is synchronous SQLite behind a lock, and
     // this is the path every connect gesture takes.
     let store = state.store.clone();
-    let allow_multiple = allow_multiple_sessions(
-        super::blocking(move || store.get_setting(ALLOW_MULTIPLE_SESSIONS_KEY))
-            .await
-            .unwrap_or_default()
-            .as_deref(),
-    );
+    // A failed store read must not silently override the person's preference.
+    let stored = super::blocking(move || store.get_setting(ALLOW_MULTIPLE_SESSIONS_KEY)).await?;
+    let allow_multiple = allow_multiple_sessions(stored.as_deref());
     let existing = window_to_focus(allow_multiple, force_new == Some(true), || {
         let app = app.clone();
         let window_exists = move |label: &str| app.get_webview_window(label).is_some();
@@ -3049,7 +3544,12 @@ pub async fn open_session_window(
     // `connect_session` for a few hundred milliseconds, and a second connect
     // gesture inside that gap must find this one.
     if as_tab == Some(true) {
-        state.note_opening_window(&id, key, windows::MAIN_WINDOW_LABEL.to_string());
+        state.note_opening_window(
+            &id,
+            key,
+            windows::MAIN_WINDOW_LABEL.to_string(),
+            boundary_password,
+        );
         return Ok(SessionWindowOutcome {
             session_id: id,
             reused: false,
@@ -3073,7 +3573,7 @@ pub async fn open_session_window(
         protocol: kind,
         focus: !quiet,
     };
-    state.note_opening_window(&id, key, windows::session_label(&id));
+    state.note_opening_window(&id, key, windows::session_label(&id), boundary_password);
     if let Err(e) = windows::open_session_window(&app, &params, &name) {
         state.opening_windows.lock().remove(&id);
         return Err(e.to_string());
@@ -3132,9 +3632,10 @@ pub async fn fullscreen_session(
 async fn send_command(
     state: &AppState,
     session_id: &str,
+    window_label: &str,
     command: ClientCommand,
 ) -> Result<(), String> {
-    let sender = state.command_sender(session_id)?;
+    let sender = state.command_sender(session_id, window_label)?;
     sender
         .send(command)
         .await
@@ -3315,35 +3816,31 @@ mod device_number_tests {
     use super::*;
 
     #[test]
-    fn a_grouped_number_is_a_device_number() {
+    fn a_grouped_number_is_only_a_number_with_explicit_boundary_intent() {
         assert_eq!(
-            device_number_candidate("910 002 600", None),
-            Some("910002600".into())
+            device_number_candidate("250 739 098", Some("boundary")),
+            Some("250739098".into())
         );
         assert_eq!(
-            device_number_candidate("910002600", Some("vnc")),
-            Some("910002600".into())
+            device_number_candidate("250-739-098", Some("boundary")),
+            Some("250739098".into())
         );
         assert_eq!(
-            device_number_candidate("910 002 600", Some("boundary")),
-            Some("910002600".into())
+            device_number_candidate("250.739.098", Some("boundary")),
+            Some("250739098".into())
         );
-        assert_eq!(
-            device_number_candidate("910-002-600", None),
-            Some("910002600".into())
-        );
-        assert_eq!(
-            device_number_candidate("910.002.600", Some("vnc")),
-            Some("910002600".into())
-        );
+        // No hint or a VNC hint means "dial this exact address": a nine-digit
+        // hostname must not be silently redirected through the registry.
+        assert_eq!(device_number_candidate("250739098", None), None);
+        assert_eq!(device_number_candidate("250739098", Some("vnc")), None);
     }
 
     #[test]
     fn an_explicit_other_protocol_keeps_the_address_as_typed() {
-        assert_eq!(device_number_candidate("910002600", Some("rdp")), None);
-        assert_eq!(device_number_candidate("910002600", Some("ssh")), None);
+        assert_eq!(device_number_candidate("250739098", Some("rdp")), None);
+        assert_eq!(device_number_candidate("250739098", Some("ssh")), None);
         assert_eq!(device_number_candidate("office", None), None);
-        assert_eq!(device_number_candidate("91000260", None), None);
+        assert_eq!(device_number_candidate("25073909", Some("boundary")), None);
     }
 }
 

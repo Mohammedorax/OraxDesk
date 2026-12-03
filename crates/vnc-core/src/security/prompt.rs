@@ -21,8 +21,8 @@
 //! Nothing here logs a credential, and [`Credentials`] keeps its redacting
 //! `Debug`.
 
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
 
 use tokio::sync::{mpsc, oneshot};
 
@@ -59,8 +59,9 @@ pub struct CredentialAsk {
 pub type CredentialPrompt = mpsc::Sender<CredentialAsk>;
 
 /// How many times we ask before giving up on one connection (PRD/10 §3.4).
-/// The first attempt counts, so this is "one prompt plus two retries".
-pub const MAX_CREDENTIAL_ATTEMPTS: u32 = 3;
+/// Kept as a protocol-local alias for callers; the value lives in
+/// [`remote_core::MAX_CREDENTIAL_ATTEMPTS`] so VNC and RDP cannot drift.
+pub const MAX_CREDENTIAL_ATTEMPTS: u32 = remote_core::MAX_CREDENTIAL_ATTEMPTS;
 
 /// Everything a security module needs to obtain a secret it does not already
 /// have: the (optional) channel to the user, plus the retry context the dialog
@@ -158,7 +159,7 @@ impl<'a> CredentialSource<'a> {
 
     /// The user name the user supplied, for prefilling the retry prompt.
     pub fn last_username(&self) -> Option<String> {
-        self.last_username.lock().expect("not poisoned").clone()
+        self.last_username.lock().clone()
     }
 
     /// Record that the security handshake succeeded with what this attempt
@@ -180,7 +181,7 @@ impl<'a> CredentialSource<'a> {
         if !self.authenticated.load(Ordering::Relaxed) {
             return None;
         }
-        self.supplied.lock().expect("not poisoned").clone()
+        self.supplied.lock().clone()
     }
 
     /// Resolve credentials for one security method.
@@ -328,13 +329,13 @@ impl<'a> CredentialSource<'a> {
             return Err(VncError::CredentialsRequired(missing_message(method, kind)));
         }
 
-        *self.last_username.lock().expect("not poisoned") = username.clone();
+        *self.last_username.lock() = username.clone();
         let answer = Credentials {
             username,
             password,
             domain: None,
         };
-        *self.supplied.lock().expect("not poisoned") = Some(answer.clone());
+        *self.supplied.lock() = Some(answer.clone());
         Ok(answer)
     }
 }

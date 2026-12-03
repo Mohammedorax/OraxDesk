@@ -355,7 +355,14 @@ pub(crate) async fn handshake(
                 tracing::warn!(%fingerprint, "server certificate is not yet trusted (TOFU prompt required)");
             }
             // `tls::upgrade` turns a mismatch into an error before we get here.
-            TrustDecision::Changed { .. } => unreachable!("mismatch is reported as an error"),
+            // Still refuse defensively: a future path that reaches this arm
+            // must not panic the shared Tauri process.
+            TrustDecision::Changed { .. } => {
+                return Err(VncError::Protocol(
+                    "a changed certificate reached the VeEncrypt trust step, which must refuse it"
+                        .into(),
+                ));
+            }
         }
         trust = Some(ServerIdentity {
             scheme: PinScheme::Tls,

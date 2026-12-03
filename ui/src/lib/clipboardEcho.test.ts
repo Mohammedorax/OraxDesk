@@ -64,6 +64,24 @@ describe("ClipboardEcho", () => {
     expect(echo.shouldPush("text", false)).toBe(true);
   });
 
+  it("keeps two sessions independent: a push in one cannot suppress the other", async () => {
+    // Each Session owns its own ClipboardEcho. A shared or module-level echo
+    // would let session A's copy mark session B's different text as already
+    // pushed, which is a cross-session clipboard leak.
+    const a = new ClipboardEcho();
+    const b = new ClipboardEcho();
+    a.moved("from A");
+    expect(a.shouldPush("from A", false)).toBe(false);
+    expect(b.shouldPush("from A", false)).toBe(true);
+    b.moved("from B");
+    expect(a.shouldPush("from B", false)).toBe(true);
+    expect(b.shouldPush("from B", false)).toBe(false);
+    // A reconnect epoch in one session must not reset the other.
+    a.connected();
+    expect(a.shouldPush("from A", false)).toBe(true);
+    expect(b.shouldPush("from B", false)).toBe(false);
+  });
+
   it("keeps a newer remote clipboard event when a local send finishes", async () => {
     const echo = new ClipboardEcho();
     let release!: () => void;

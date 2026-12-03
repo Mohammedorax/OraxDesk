@@ -147,7 +147,10 @@ pub fn convert_to_rgba(src: &[u8], pf: &PixelFormat, count: usize) -> Vec<u8> {
 /// lookup table. Covers every real-world layout (5/6/8/10-bit channels).
 const LUT_LEN: usize = 1024;
 /// Below this pixel count, building the tables costs more than it saves.
-const LUT_MIN_PIXELS: usize = 512;
+/// One hextile tile is 256 pixels (16x16), and at 16bpp the build is only
+/// ~(32+64+32) divisions against 768 scalar ones the tile would otherwise
+/// pay — so a whole raw tile now takes the table path.
+const LUT_MIN_PIXELS: usize = 256;
 
 /// Per-channel `0..=max` -> `0..=255` tables, so the generic path does three
 /// array reads per pixel instead of three integer divisions.
@@ -228,18 +231,34 @@ pub fn convert_to_rgba_mapped(
     count: usize,
     map: Option<&ColourMap>,
 ) -> Vec<u8> {
-    let bpp = pf.bytes_per_pixel();
     let mut out = vec![0u8; count * 4];
+    convert_to_rgba_mapped_into(src, pf, count, map, &mut out);
+    out
+}
+
+/// Convert into a caller-owned RGBA buffer, reusing it across rectangles or
+/// tiles. `out` must be at least `count * 4` bytes. A short source is padded
+/// with opaque black, exactly like [`convert_to_rgba_mapped`].
+pub fn convert_to_rgba_mapped_into(
+    src: &[u8],
+    pf: &PixelFormat,
+    count: usize,
+    map: Option<&ColourMap>,
+    out: &mut [u8],
+) {
+    let out = &mut out[..count * 4];
+    let bpp = pf.bytes_per_pixel();
     if bpp == 0 || bpp > 4 {
-        return out;
+        return;
     }
     let n = count.min(src.len() / bpp);
-    // Pixels the (short) input does not cover stay opaque black.
-    for i in n..count {
-        out[i * 4 + 3] = 255;
+    // Pixels the (short) input does not cover become opaque black regardless
+    // of what the caller's reusable buffer held before.
+    for px in out[n * 4..count * 4].as_chunks_mut::<4>().0.iter_mut() {
+        px.copy_from_slice(&[0, 0, 0, 255]);
     }
     if n == 0 {
-        return out;
+        return;
     }
     let src = &src[..n * bpp];
     let dst = &mut out[..n * 4];
@@ -257,7 +276,7 @@ pub fn convert_to_rgba_mapped(
             d[2] = s[0];
             d[3] = 255;
         }
-        return out;
+        return;
     }
 
     // Indexed colour: collapse the map into one 256-entry RGBA table.
@@ -271,7 +290,7 @@ pub fn convert_to_rgba_mapped(
             *slot = [r, g, b, 255];
         }
         map_pixels(src, dst, bpp, pf.big_endian, |v| table[(v & 0xff) as usize]);
-        return out;
+        return;
     }
 
     let (rs, gs, bs) = (pf.red_shift, pf.green_shift, pf.blue_shift);
@@ -287,7 +306,7 @@ pub fn convert_to_rgba_mapped(
                 255,
             ]
         });
-        return out;
+        return;
     }
 
     // Narrow channels: hoist the three per-pixel divisions into tables. The
@@ -303,7 +322,7 @@ pub fn convert_to_rgba_mapped(
                     255,
                 ]
             });
-            return out;
+            return;
         }
     }
 
@@ -315,7 +334,6 @@ pub fn convert_to_rgba_mapped(
             255,
         ]
     });
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -622,6 +640,16 @@ mod tests {
         // Without a map: grayscale identity fallback.
         let rgba = convert_to_rgba(&[0x40], &pf, 1);
         assert_eq!(rgba, vec![0x40, 0x40, 0x40, 255]);
+    }
+
+    #[test]
+    fn reusable_destination_matches_allocating_conversion_and_pads_short_input() {
+        let pf = PixelFormat::bgra8888();
+        let src = [1u8, 2, 3, 4];
+        let mut out = [9u8; 8];
+        convert_to_rgba_mapped_into(&src, &pf, 2, None, &mut out);
+        assert_eq!(out, [3, 2, 1, 255, 0, 0, 0, 255]);
+        assert_eq!(convert_to_rgba_mapped(&src, &pf, 2, None), out.to_vec());
     }
 
     /// Every fast path must agree, pixel for pixel, with the scalar reference

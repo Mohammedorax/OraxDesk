@@ -20,6 +20,7 @@
  */
 import type { WebGLRenderer } from "./WebGLRenderer";
 import { traceMark } from "./trace";
+import { tNow } from "../lib/i18n";
 import { codePointToKeysym, keyEventToIds, KEYSYM, type KeyIds } from "./keysyms";
 
 /**
@@ -56,7 +57,13 @@ const MAX_WHEEL_CLICKS_PER_EVENT = 10; // cap a single momentum-scroll flick
  * anyway. A wedged clipboard read must degrade to "pastes slightly stale
  * text", never to "typing is frozen".
  */
-const PASTE_SYNC_TIMEOUT_MS = 300;
+// A cold start of the packaged app can spend well over 300 ms between the
+// native clipboard read and the `send_clipboard` invoke. If the timer wins,
+// V goes out before the text and the remote pastes whatever it held before —
+// which looks exactly like "paste does nothing". Keep a safety valve so a
+// wedged read cannot freeze typing, but give it enough room to lose to the
+// real push in every normal case.
+const PASTE_SYNC_TIMEOUT_MS = 3000;
 
 /**
  * How long a synthesised right click waits for a real button-2 press to show
@@ -120,6 +127,38 @@ function isLocalUiTarget(e: KeyboardEvent): boolean {
   // it are precisely the ones that belong to the remote desktop.
   if (el.closest("[data-remote-capture]") !== null) return false;
   return el.closest(LOCAL_UI_SELECTOR) !== null;
+}
+
+/**
+ * Enter/Space aimed at a focused button (session toolbar, pane header,
+ * overlay actions) is an ACTIVATION, not typing: the browser must run the
+ * button's click. Without this the unconditional `preventDefault()` below
+ * swallowed it and the key went to the remote instead, which left every
+ * toolbar control keyboard-dead while Tab could still reach it.
+ *
+ * Tab on an already focused control must also stay local so focus can move
+ * between controls. From the desktop itself, Tab still goes to the remote.
+ */
+function isLocalControlKey(e: KeyboardEvent): boolean {
+  if (e.ctrlKey || e.metaKey || e.altKey) return false;
+  const isActivationKey =
+    e.key === "Enter" || e.key === " " || e.key === "Spacebar" || e.code === "NumpadEnter";
+  const isTab = e.key === "Tab";
+  const isNavKey =
+    e.key === "ArrowLeft" ||
+    e.key === "ArrowRight" ||
+    e.key === "ArrowUp" ||
+    e.key === "ArrowDown" ||
+    e.key === "Home" ||
+    e.key === "End";
+  if (!isActivationKey && !isNavKey && !isTab) return false;
+  const el = e.target as Element | null;
+  if (!el || typeof el.closest !== "function") return false;
+  if (el.closest("[data-remote-capture]") !== null) return false;
+  // Arrows/Home/End belong to the toolbar's own roving navigation (the
+  // WAI-ARIA pattern in SessionToolbar) and go nowhere else.
+  if (isNavKey) return el.closest('[role="toolbar"]') !== null;
+  return el.closest('button, [role="button"]') !== null;
 }
 
 /**
@@ -347,7 +386,10 @@ export class SessionInput {
   }
 
   setNaturalScroll(v: boolean): void {
+    if (this.naturalScroll === v) return;
     this.naturalScroll = v;
+    this.wheelAccumX = 0;
+    this.wheelAccumY = 0;
   }
 
   /** Toolbar ▸ Scaling ▸ "Lock zoom": ignore pinch-to-zoom gestures. */
@@ -450,7 +492,7 @@ export class SessionInput {
     // invisible and clicks fall through to the canvas, but to accessibility
     // machinery it is an honest, focused, canvas-sized text area. This also
     // puts IME candidate windows near the session instead of a corner.
-    el.setAttribute("aria-label", "Remote desktop keyboard input");
+    el.setAttribute("aria-label", tNow()("session.keyboardCaptureAria"));
     el.setAttribute("data-remote-capture", "true");
     el.setAttribute("autocapitalize", "off");
     el.setAttribute("autocomplete", "off");
@@ -1017,6 +1059,8 @@ export class SessionInput {
     // also covers every keystroke of an in-progress dead-key sequence once
     // focus has moved to the composition overlay below.
     if (isLocalUiTarget(e)) return;
+    // Preserve keyboard activation and navigation on our own controls.
+    if (isLocalControlKey(e)) return;
     if (this.onAppHotkey(e)) {
       e.preventDefault();
       // And say so to everyone else. This hook is on `window` in the capture
@@ -1048,6 +1092,14 @@ export class SessionInput {
       return;
     }
     if (this.handleAltGrPair(e)) return;
+    // OS auto-repeat must not be forwarded as a fresh key-down. The remote
+    // OS generates its own repeat while a key is held; forwarding both made
+    // held letters arrive several times per physical keystroke (worst on the
+    // plain-key path that a non-Latin local layout selects).
+    if (e.repeat) {
+      e.preventDefault();
+      return;
+    }
     e.preventDefault();
     if (this.viewOnly) return;
     if (this.handleComposedChar(e)) return;

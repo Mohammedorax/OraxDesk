@@ -63,15 +63,18 @@
 #![forbid(unsafe_code)]
 
 pub mod bell;
+pub mod driver;
 pub mod error;
 pub mod events;
 pub mod exec;
 pub mod modes;
+pub mod multiplexer;
 pub mod options;
 pub mod pty;
 pub mod session;
 
 pub use bell::BellLimiter;
+pub use driver::SshDriver;
 pub use error::{Error, Result};
 pub use events::{SshCommand, SshEvent, TerminalState};
 pub use exec::{ExecRequest, DEFAULT_MAX_OUTPUT, MAX_OUTPUT_CEILING};
@@ -81,11 +84,6 @@ pub use multiplexer::{
 };
 pub use options::{dialer_for, ReconnectPolicy, SshTermOptions, TerminalOptions, DEFAULT_TERM};
 pub use session::SshSession;
-pub mod multiplexer;
-
-pub mod driver;
-
-pub use driver::SshDriver;
 
 #[cfg(test)]
 pub(crate) mod test_support {

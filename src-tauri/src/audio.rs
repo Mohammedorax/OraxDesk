@@ -33,7 +33,7 @@
 //! desktop keeps working, silently.
 
 use std::collections::VecDeque;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -58,7 +58,8 @@ const IDLE_POLL: Duration = Duration::from_millis(250);
 /// Dropping it closes the channel, and the thread then drops the device
 /// stream. Nothing else has to be told the session ended.
 pub struct AudioPlayer {
-    tx: Option<Sender<Command>>,
+    tx: Option<SyncSender<Command>>,
+    drop_warned: std::sync::atomic::AtomicBool,
 }
 
 enum Command {
@@ -70,18 +71,28 @@ impl AudioPlayer {
     /// first packet, so a session that never sends audio costs no device.
     #[must_use]
     pub fn start() -> Self {
-        let (tx, rx) = mpsc::channel();
+        // Bounded handoff: the sink's own ring is the smoothing layer, this
+        // queue only carries packets to it. Unbounded here meant a wedged
+        // audio driver could grow the session's heap for as long as the
+        // server kept sending sound.
+        let (tx, rx) = mpsc::sync_channel(64);
         let spawned = std::thread::Builder::new()
             .name("rdp-audio".to_string())
             .spawn(move || run(rx));
         match spawned {
-            Ok(_) => Self { tx: Some(tx) },
+            Ok(_) => Self {
+                tx: Some(tx),
+                drop_warned: std::sync::atomic::AtomicBool::new(false),
+            },
             Err(error) => {
                 tracing::warn!(
                     %error,
                     "could not start the audio thread; this session will be silent"
                 );
-                Self { tx: None }
+                Self {
+                    tx: None,
+                    drop_warned: std::sync::atomic::AtomicBool::new(false),
+                }
             }
         }
     }
@@ -90,7 +101,24 @@ impl AudioPlayer {
     /// queue is full or the thread has gone, the block is dropped.
     pub fn play(&self, packet: AudioPacket) {
         if let Some(tx) = &self.tx {
-            let _ = tx.send(Command::Play(packet));
+            enqueue_audio(tx, packet, &self.drop_warned);
+        }
+    }
+}
+
+/// Bounded, non-blocking handoff. Kept separate so the full-queue policy can
+/// be tested without opening an audio device or starting a thread.
+fn enqueue_audio(
+    tx: &mpsc::SyncSender<Command>,
+    packet: AudioPacket,
+    drop_warned: &std::sync::atomic::AtomicBool,
+) {
+    // `try_send`, not `send`: `sync_channel` is bounded and `send`
+    // would block a stalled audio device back into the session. Full
+    // queue and gone thread both mean "drop", exactly as documented.
+    if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(Command::Play(packet)) {
+        if !drop_warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!("audio queue is full; dropping blocks until it drains");
         }
     }
 }
@@ -411,7 +439,28 @@ fn map_channels(pcm: &[i16], frames: usize, src_channels: usize, dst_channels: u
 
 #[cfg(test)]
 mod tests {
-    use super::Converter;
+    use super::{enqueue_audio, AudioPacket, Command, Converter};
+    use std::sync::{
+        atomic::AtomicBool,
+        mpsc::{self, TryRecvError},
+    };
+
+    #[test]
+    fn a_full_audio_queue_drops_without_blocking_and_warns_once() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let warned = AtomicBool::new(false);
+        let packet = AudioPacket {
+            pcm: vec![0; 4],
+            sample_rate: 48_000,
+            channels: 2,
+            timestamp_ms: 0,
+        };
+        enqueue_audio(&tx, packet.clone(), &warned);
+        enqueue_audio(&tx, packet, &warned);
+        assert!(warned.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(matches!(rx.try_recv(), Ok(Command::Play(_))));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+    }
 
     fn converter(
         src_rate: u32,

@@ -11,9 +11,8 @@
 //! be handed back to the webview, the same invariant `StoredCredentials`
 //! holds for VNC passwords.
 
-pub use ssh_transport::config::{
-    canonical_host, host_port, resolver_host, SshAuth, SshConfig, DEFAULT_SSH_PORT,
-};
+use ssh_transport::config::SshConfig;
+pub use ssh_transport::config::DEFAULT_SSH_PORT;
 
 /// Everything needed to open the sidecar. Built in Rust from the host profile
 /// plus the keychain; the webview supplies host/port/user/auth-kind only.
@@ -57,6 +56,7 @@ impl FileTransferConfig {
 mod tests {
     use super::*;
     use crate::transfer::ConflictPolicy;
+    use ssh_transport::config::SshAuth;
     use std::path::PathBuf;
 
     /// The whole point of `#[serde(flatten)]` here: this is the exact JSON the

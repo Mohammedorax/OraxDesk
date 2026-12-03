@@ -18,7 +18,7 @@
 use boundary_provision::{autostart, network::Profile};
 use boundary_session::{
     unattended::{self, Access, Listener, Notice, SecretKey, MIN_PASSWORD},
-    Approval, Event, Session,
+    Approval, Event, Grants, Session,
 };
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -47,6 +47,22 @@ const AUTOSTART: autostart::Entry = autostart::Entry {
 pub(crate) fn migrate_autostart() {
     let _ = autostart::migrate(AUTOSTART, "DeskVNC");
 }
+#[cfg(all(windows, not(debug_assertions)))]
+pub(crate) fn initialize_windows_autostart(store: &vnc_store::Store) {
+    const INITIALIZED: &str = "windows_autostart_initialized";
+    let result = (|| -> anyhow::Result<()> {
+        if store.get_setting(INITIALIZED)?.is_none() {
+            if !autostart::enabled(AUTOSTART) {
+                autostart::set(AUTOSTART, true)?;
+            }
+            store.set_setting(INITIALIZED, "true")?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        tracing::warn!(%error, "could not initialize Windows startup");
+    }
+}
 /// How often a switched on but stopped listener tries again, for when
 /// OraxDesk Support held the lock and has since quit.
 const RETRY: Duration = Duration::from_secs(15);
@@ -61,6 +77,7 @@ struct Pending {
     name: String,
     peer: String,
     tools: bool,
+    separate_grants: bool,
     answer: oneshot::Sender<Approval>,
 }
 
@@ -71,9 +88,11 @@ struct Active {
     /// it was meant for even if another one left in the meantime.
     id: u64,
     name: String,
+    peer: String,
     control: bool,
     tools: bool,
     activity: Vec<String>,
+    clipboard_too_long: bool,
     session: Session,
 }
 
@@ -83,6 +102,7 @@ struct Ask {
     name: String,
     peer: String,
     tools: bool,
+    separate_grants: bool,
     answer: oneshot::Sender<unattended::Asked>,
 }
 
@@ -120,11 +140,13 @@ struct Model {
     tools_offered: bool,
     tools: bool,
     activity: Vec<String>,
+    clipboard_too_long: bool,
     invitation: String,
     status: String,
     error: bool,
     pending: Option<Pending>,
     approved_name: String,
+    separate_grants: bool,
     helper: Option<(String, String)>,
     // Unattended access.
     access_path: PathBuf,
@@ -176,7 +198,11 @@ pub struct View {
     control: bool,
     tools_offered: bool,
     tools: bool,
+    grants: Grants,
+    audio_available: bool,
+    separate_grants: bool,
     activity: Vec<String>,
+    clipboard_too_long: bool,
     route: Option<String>,
     warning: Option<String>,
     network: Profile,
@@ -194,6 +220,8 @@ struct PendingView {
     name: String,
     peer: String,
     tools: bool,
+    #[serde(rename = "separateGrants")]
+    separate_grants: bool,
 }
 #[derive(Serialize)]
 struct HelperView {
@@ -222,7 +250,10 @@ struct ActiveView {
     name: String,
     control: bool,
     tools: bool,
+    grants: Grants,
     activity: Vec<String>,
+    #[serde(rename = "clipboardTooLong")]
+    clipboard_too_long: bool,
 }
 
 fn keep(activity: &mut Vec<String>, line: String) {
@@ -262,11 +293,13 @@ impl Model {
             tools_offered: false,
             tools: false,
             activity: Vec::new(),
+            clipboard_too_long: false,
             invitation: String::new(),
             status,
             error,
             pending: None,
             approved_name: String::new(),
+            separate_grants: false,
             helper: None,
             access_path: PathBuf::new(),
             machine: String::new(),
@@ -388,17 +421,19 @@ impl Model {
         self.tools_offered = false;
         self.tools = false;
         self.activity.clear();
+        self.clipboard_too_long = false;
         self.invitation.clear();
         self.helper = None;
         self.status = "Session ended".into();
         self.error = false;
     }
-    fn answer(&mut self, decision: Approval, allow_tools: bool) -> Result<(), String> {
+    fn answer(&mut self, decision: Approval, grants: Grants) -> Result<(), String> {
         let pending = self
             .pending
             .take()
             .ok_or("Nobody is waiting for an answer")?;
-        let allow = pending.tools && allow_tools && !matches!(decision, Approval::Deny);
+        let offered = pending.tools && !matches!(decision, Approval::Deny);
+        let grants = if offered { grants } else { Grants::default() };
         // The grant only exists if there is a session to grant it to, and
         // only if the answer was actually delivered. The host worker denies
         // the helper the moment the answer channel is dropped without a
@@ -406,7 +441,7 @@ impl Model {
         // "tools allowed".
         let delivered = match &self.session {
             Some(session) => {
-                session.set_tools(allow);
+                session.set_grants(grants);
                 pending.answer.send(decision).is_ok()
             }
             None => false,
@@ -421,8 +456,9 @@ impl Model {
             // refusal is not exploitable today; the panel showing a control
             // that means nothing is still wrong, and the control is what a
             // person reads to decide whether the helper is trusted.
-            self.tools_offered = pending.tools && allow;
-            self.tools = allow;
+            self.tools_offered = offered;
+            self.separate_grants = pending.separate_grants;
+            self.tools = grants.tools;
             self.approved_name = pending.name;
         } else {
             self.tools_offered = false;
@@ -435,27 +471,47 @@ impl Model {
         if self.session.is_none() {
             return Err("No helper is connected".into());
         }
-        // The session is asked FIRST, so a pairing that cannot be offered
-        // does not leave the helper trusted in the stored access list. The
-        // order used to be the other way round, which wrote the helper into
-        // `access.json` and then failed to tell them, so the interface
-        // showed them as paired and the listener would let them in
-        // unattended without their ever knowing.
-        self.session
+        // Persist the trust BEFORE telling the helper. The previous order told
+        // them first and then saved, so a failed save left the two sides
+        // disagreeing: they believed they were paired, while a restored
+        // access list did not. Now a failed save means nobody was told.
+        self.access
+            .trust(&peer, &name, self.control)
+            .map_err(|e| format!("{e:#}"))?;
+        // What they may do later starts as what they may do now.
+        if let Some(helper) = self
+            .access
+            .helpers
+            .iter_mut()
+            .find(|helper| helper.id == peer)
+        {
+            helper.set_grants(
+                self.session
+                    .as_ref()
+                    .map(|s| s.grants())
+                    .unwrap_or_default(),
+            );
+        }
+        self.access.enabled = true;
+        self.save()?;
+
+        // Offer last. If the offer fails, roll the durable trust back so the
+        // listener never admits a helper who was told the pairing failed.
+        if let Err(e) = self
+            .session
             .as_ref()
             .ok_or("No helper is connected")?
             .offer_pairing(
                 self.machine.clone(),
                 boundary_provision::platform::computer_name(),
             )
-            .map_err(|e| format!("{e:#}"))?;
-        self.access
-            .trust(&peer, &name, true)
-            .map_err(|e| format!("{e:#}"))?;
-        // What they may do later starts as what they may do now.
-        self.access.allow_tools(&peer, self.tools);
-        self.access.enabled = true;
-        self.save()?;
+            .map_err(|e| format!("{e:#}"))
+        {
+            self.access.helpers.retain(|h| h.id != peer);
+            self.access.enabled = !self.access.helpers.is_empty();
+            let _ = self.save();
+            return Err(e);
+        }
         self.start_listener();
         self.say(format!(
             "{name} can now connect to this computer any time. Remove them under Unattended access to stop it"
@@ -591,17 +647,19 @@ impl Model {
                         name,
                         peer,
                         tools,
+                        separate_grants,
                         answer,
                     } => {
                         self.pending = Some(Pending {
                             name,
                             peer,
                             tools,
+                            separate_grants,
                             answer,
                         });
                         raise = true;
                     }
-                    Event::Connected { peer, control } => {
+                    Event::Connected { peer, control, .. } => {
                         self.codes.clear();
                         self.pending = None;
                         self.connected = true;
@@ -612,8 +670,9 @@ impl Model {
                     }
                     Event::Control(control) => self.control = control,
                     // On the helper's side only.
-                    Event::Tools(_) | Event::Paired { .. } => {}
+                    Event::Tools(_) | Event::Clipboard(_) | Event::Paired { .. } => {}
                     Event::Activity(line) => keep(&mut self.activity, line),
+                    Event::ClipboardTooLong(value) => self.clipboard_too_long = value,
                     Event::Finished(result) => finished = Some(result),
                 }
             }
@@ -664,6 +723,7 @@ impl Model {
                     }
                     Notice::Connected {
                         name,
+                        peer,
                         control,
                         session,
                         ..
@@ -677,9 +737,11 @@ impl Model {
                         self.active.push(Active {
                             id: self.next_active,
                             name,
+                            peer,
                             control,
                             tools: session.tools_allowed(),
                             activity: Vec::new(),
+                            clipboard_too_long: false,
                             session,
                         });
                         arrived = true;
@@ -688,12 +750,14 @@ impl Model {
                         name,
                         peer,
                         tools,
+                        separate_grants,
                         answer,
                     } => {
                         self.ask = Some(Ask {
                             name,
                             peer,
                             tools,
+                            separate_grants,
                             answer,
                         });
                         arrived = true;
@@ -714,6 +778,7 @@ impl Model {
             match active.session.events.try_recv() {
                 Ok(Event::Control(control)) => active.control = control,
                 Ok(Event::Activity(line)) => keep(&mut active.activity, line),
+                Ok(Event::ClipboardTooLong(value)) => active.clipboard_too_long = value,
                 Ok(Event::Finished(_)) | Err(mpsc::error::TryRecvError::Disconnected) => {
                     break false;
                 }
@@ -779,6 +844,7 @@ impl Model {
                 name: p.name.clone(),
                 peer: p.peer.clone(),
                 tools: p.tools,
+                separate_grants: p.separate_grants,
             }),
             helper: self.helper.as_ref().map(|(name, peer)| HelperView {
                 name: name.clone(),
@@ -788,7 +854,15 @@ impl Model {
             control: self.control,
             tools_offered: self.tools_offered,
             tools: self.tools,
+            grants: self
+                .session
+                .as_ref()
+                .map(Session::grants)
+                .unwrap_or_default(),
+            audio_available: cfg!(windows),
+            separate_grants: self.separate_grants,
             activity: self.activity.clone(),
+            clipboard_too_long: self.clipboard_too_long,
             route,
             warning: connectivity.warning,
             network: self.network.clone(),
@@ -812,13 +886,16 @@ impl Model {
                         name: a.name.clone(),
                         control: a.control,
                         tools: a.tools,
+                        grants: a.session.grants(),
                         activity: a.activity.clone(),
+                        clipboard_too_long: a.clipboard_too_long,
                     })
                     .collect(),
                 ask: self.ask.as_ref().map(|a| PendingView {
                     name: a.name.clone(),
                     peer: a.peer.clone(),
                     tools: a.tools,
+                    separate_grants: a.separate_grants,
                 }),
             },
         }
@@ -999,6 +1076,7 @@ pub async fn support_answer(
     support: Shared<'_>,
     decision: String,
     allow_tools: bool,
+    grants: Option<Grants>,
 ) -> Result<(), String> {
     let decision = match decision.as_str() {
         "control" => Approval::Control,
@@ -1012,7 +1090,10 @@ pub async fn support_answer(
                 "Accessibility permission is needed for control. You can allow viewing now".into(),
             );
         }
-        m.answer(decision, allow_tools)
+        m.answer(
+            decision,
+            grants.unwrap_or_else(|| Grants::legacy(allow_tools)),
+        )
     })
 }
 #[tauri::command]
@@ -1036,14 +1117,16 @@ pub async fn support_set_tools(
     app: AppHandle,
     support: Shared<'_>,
     allowed: bool,
+    grants: Option<Grants>,
 ) -> Result<(), String> {
     support.act(&app, |m| {
         if !m.tools_offered {
             return Err("This helper sends no commands".into());
         }
         let session = m.session.as_ref().ok_or("No helper is connected")?;
-        session.set_tools(allowed);
-        m.tools = allowed;
+        let grants = grants.unwrap_or_else(|| Grants::legacy(allowed));
+        session.set_grants(grants);
+        m.tools = grants.tools;
         Ok(())
     })
 }
@@ -1066,6 +1149,7 @@ pub async fn support_set_helper(
     id: String,
     control: bool,
     tools: bool,
+    grants: Option<Grants>,
 ) -> Result<(), String> {
     support.act(&app, |m| {
         let helper = m
@@ -1075,8 +1159,16 @@ pub async fn support_set_helper(
             .find(|h| h.id == id)
             .ok_or("That helper is no longer paired")?;
         helper.control = control;
-        helper.tools = tools;
-        m.save()
+        let grants = grants.unwrap_or_else(|| Grants::legacy(tools));
+        helper.set_grants(grants);
+        m.save()?;
+        for active in m.active.iter_mut().filter(|active| active.peer == id) {
+            active.session.set_control(control);
+            active.session.set_grants(grants);
+            active.control = control;
+            active.tools = grants.tools;
+        }
+        Ok(())
     })
 }
 #[tauri::command]
@@ -1095,6 +1187,7 @@ pub async fn support_remove_helper(
             .ok_or("That helper is no longer paired")?;
         m.access.forget(&id);
         m.save()?;
+        m.active.retain(|active| active.peer != id);
         m.say(format!("{name} can no longer connect unattended"));
         Ok(())
     })
@@ -1189,6 +1282,7 @@ pub async fn support_answer_ask(
     support: Shared<'_>,
     decision: String,
     allow_tools: bool,
+    grants: Option<Grants>,
     pair: bool,
 ) -> Result<(), String> {
     let approval = match decision.as_str() {
@@ -1205,12 +1299,17 @@ pub async fn support_answer_ask(
         }
         let ask = m.ask.take().ok_or("Nobody is asking to connect")?;
         let allowed = !matches!(approval, Approval::Deny);
-        let tools = allowed && allow_tools && ask.tools;
+        let grants = if allowed && ask.tools {
+            grants.unwrap_or_else(|| Grants::legacy(allow_tools))
+        } else {
+            Grants::default()
+        };
         let pair = allowed && pair;
         ask.answer
             .send(unattended::Asked {
                 approval,
-                tools,
+                tools: grants.tools,
+                grants: Some(grants),
                 pair,
             })
             .map_err(|_| format!("{} stopped waiting", ask.name))?;
@@ -1225,16 +1324,26 @@ pub async fn support_stop_unattended_tools(
     app: AppHandle,
     support: Shared<'_>,
     id: u64,
+    permission: Option<String>,
 ) -> Result<(), String> {
     support.act(&app, |m| {
         let Some(active) = m.active.iter_mut().find(|a| a.id == id) else {
             return Ok(());
         };
-        active.session.set_tools(false);
-        active.tools = false;
+        let mut grants = active.session.grants();
+        match permission.as_deref() {
+            Some("files") => grants.files = false,
+            Some("clipboard") => grants.clipboard = false,
+            Some("audio") => grants.audio = false,
+            Some("tools") => grants.tools = false,
+            Some(_) => return Err("Invalid support permission".into()),
+            None => grants = Grants::default(),
+        }
+        active.session.set_grants(grants);
+        active.tools = grants.tools;
         let name = active.name.clone();
         m.say(format!(
-            "{name}'s tools can no longer run commands in this session"
+            "{name}'s additional permissions have been stopped in this session"
         ));
         Ok(())
     })
@@ -1366,7 +1475,7 @@ mod tests {
         let pending = model.view().pending.unwrap();
         assert_eq!(pending.name, "Test helper");
         assert!(pending.tools);
-        model.answer(Approval::View, true).unwrap();
+        model.answer(Approval::View, Grants::legacy(true)).unwrap();
         until(&mut model, "the connection", |m| m.connected).await;
         assert!(model.tools && model.tools_offered && !model.control);
 

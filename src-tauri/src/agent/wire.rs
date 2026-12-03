@@ -511,16 +511,11 @@ pub fn command_name(command: &ClientCommand) -> &'static str {
 /// falling back to Auto: a person's mistyped profile should still connect, and
 /// an agent's mistyped argument should be told.
 pub fn quality(preset: &str) -> Result<QualityPreset, String> {
-    match preset {
-        "auto" => Ok(QualityPreset::Auto),
-        "high" => Ok(QualityPreset::High),
-        "medium" => Ok(QualityPreset::Medium),
-        "low" => Ok(QualityPreset::Low),
-        "bw" | "black-and-white" => Ok(QualityPreset::BlackAndWhite),
-        other => Err(format!(
-            "`{other}` is not a quality preset; the presets are auto, high, medium, low and bw"
-        )),
-    }
+    QualityPreset::parse(preset).ok_or_else(|| {
+        format!(
+            "`{preset}` is not a quality preset; the presets are auto, high, medium, low and bw"
+        )
+    })
 }
 
 /// The other direction, so `limb.detach` can name the preset it put back.
@@ -529,13 +524,7 @@ pub fn quality(preset: &str) -> Result<QualityPreset, String> {
 /// under a name the same wire will not parse is worse than reporting nothing:
 /// a client that echoes it back gets a refusal for a value we gave it.
 pub fn quality_name(preset: QualityPreset) -> &'static str {
-    match preset {
-        QualityPreset::Auto => "auto",
-        QualityPreset::High => "high",
-        QualityPreset::Medium => "medium",
-        QualityPreset::Low => "low",
-        QualityPreset::BlackAndWhite => "bw",
-    }
+    preset.as_str()
 }
 
 #[cfg(test)]

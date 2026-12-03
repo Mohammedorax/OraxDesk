@@ -93,9 +93,8 @@ pub mod plane;
 pub mod setup;
 pub mod watch;
 
-pub use error::{ToolError, DVV_VERSION};
-pub use plane::{LimbCard, Plane, SessionSource};
-pub use watch::WatchEvent;
+pub use error::DVV_VERSION;
+pub use plane::{Plane, SessionSource};
 
 /// The newest MCP revision this adapter speaks, and the one it describes
 /// itself under in `server/discover`.

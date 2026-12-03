@@ -33,17 +33,10 @@ pub async fn save_password(
     let credentials = state.credentials.clone();
     let store = state.store.clone();
     super::blocking(move || {
-        let existing = match credentials.load(&host_id) {
-            Ok(existing) => existing.unwrap_or_default(),
-            Err(e) => {
-                // An unreadable (e.g. locked) store must not eat the new
-                // secret; save what was sent rather than failing the dialog.
-                tracing::warn!("could not read existing credentials before save: {e}");
-                StoredCredentials::default()
-            }
-        };
-        let merged = merge_dialog_write(creds, existing);
-        credentials.save(&host_id, &merged)?;
+        store.ensure_writable()?;
+        let merged = credentials.update(&host_id, |existing| {
+            merge_dialog_write(creds, existing.unwrap_or_default())
+        })?;
         // The library row carries the flag the editor and the key icon read.
         // Only a successful connect used to set it, so a password saved in
         // the editor came back looking blank the next time it was opened.
@@ -73,6 +66,75 @@ fn mark_saved(store: &vnc_store::Store, host_id: &str, saved: bool) {
     if let Err(e) = store.set_has_password(host_id, saved) {
         tracing::warn!(host = %host_id, "could not update has_password: {e}");
     }
+}
+
+/// Host ids whose profile was deleted while the encrypted vault was locked.
+///
+/// The profile deletion must still succeed: refusing it would keep a machine
+/// the person explicitly removed. The secret is unreachable while locked, so
+/// queue its deletion and drain the queue immediately after a successful
+/// unlock instead of letting it outlive the profile forever.
+const PENDING_CREDENTIAL_DELETIONS: &str = "pending_credential_deletions";
+
+fn pending_deletions(store: &vnc_store::Store) -> Vec<String> {
+    let Ok(Some(raw)) = store.get_setting(PENDING_CREDENTIAL_DELETIONS) else {
+        return Vec::new();
+    };
+    match serde_json::from_str(&raw) {
+        Ok(ids) => ids,
+        Err(error) => {
+            // A partial write or a hand-edited value must not become an empty
+            // list that a later flush overwrites, orphaning the secrets forever.
+            // Quarantine the raw text so a support recovery can find the ids.
+            let _ = store.set_setting("pending_credential_deletions.bad", &raw);
+            tracing::error!(
+                %error,
+                "a pending credential deletion queue could not be read; quarantined it"
+            );
+            Vec::new()
+        }
+    }
+}
+
+fn write_pending_deletions(store: &vnc_store::Store, ids: &[String]) {
+    if let Err(error) = store.set_setting(
+        PENDING_CREDENTIAL_DELETIONS,
+        &serde_json::to_string(ids).unwrap_or_else(|_| "[]".into()),
+    ) {
+        tracing::warn!(error = %error, "could not persist pending credential deletions");
+    }
+}
+
+pub(crate) fn defer_credential_delete(store: &vnc_store::Store, host_id: &str) {
+    let mut ids = pending_deletions(store);
+    if !ids.iter().any(|id| id == host_id) {
+        ids.push(host_id.to_string());
+        write_pending_deletions(store, &ids);
+    }
+}
+
+pub(crate) fn flush_pending_credential_deletes(
+    store: &vnc_store::Store,
+    credentials: &vnc_store::CredentialStore,
+) {
+    let ids = pending_deletions(store);
+    if ids.is_empty() {
+        return;
+    }
+    let mut remaining = Vec::new();
+    for host_id in ids {
+        match credentials.delete(&host_id) {
+            Ok(()) => {}
+            Err(error) => {
+                // A still-locked vault or a temporarily unavailable keychain
+                // stays queued. A later unlock retries it; never silently drop
+                // the id and leave the secret behind.
+                tracing::warn!(host_id = %host_id, error = %error, "pending credential delete retried");
+                remaining.push(host_id);
+            }
+        }
+    }
+    write_pending_deletions(store, &remaining);
 }
 
 /// The account names saved for a host, so the editor can show them. A user
@@ -172,6 +234,7 @@ pub async fn delete_password(state: State<'_, AppState>, host_id: String) -> Res
     let credentials = state.credentials.clone();
     let store = state.store.clone();
     super::blocking(move || {
+        store.ensure_writable()?;
         credentials.delete(&host_id)?;
         // Without this the key icon came back on the next start.
         mark_saved(&store, &host_id, false);
@@ -219,12 +282,56 @@ pub async fn unlock_credentials(
     master_password: String,
 ) -> Result<(), String> {
     let credentials = state.credentials.clone();
-    super::blocking(move || credentials.unlock(&master_password)).await
+    let store = state.store.clone();
+    super::blocking(move || {
+        credentials.unlock(&master_password)?;
+        flush_pending_credential_deletes(&store, &credentials);
+        Ok::<(), vnc_store::Error>(())
+    })
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_locked_delete_is_queued_once_and_drained_after_unlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = vnc_store::Store::open(Some(dir.path().to_path_buf())).unwrap();
+        let credentials =
+            vnc_store::CredentialStore::new_with_file_backend(dir.path().to_path_buf());
+        credentials.unlock("master password").unwrap();
+        credentials
+            .save(
+                "deleted-host",
+                &StoredCredentials {
+                    vnc_password: Some("secret".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        defer_credential_delete(&store, "deleted-host");
+        defer_credential_delete(&store, "deleted-host");
+        let queued = pending_deletions(&store);
+        assert_eq!(queued, ["deleted-host"]);
+
+        flush_pending_credential_deletes(&store, &credentials);
+        assert!(credentials.load("deleted-host").unwrap().is_none());
+        assert!(pending_deletions(&store).is_empty());
+    }
+
+    #[test]
+    fn a_delete_that_still_cannot_run_stays_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = vnc_store::Store::open(Some(dir.path().to_path_buf())).unwrap();
+        let credentials =
+            vnc_store::CredentialStore::new_with_file_backend(dir.path().to_path_buf());
+        defer_credential_delete(&store, "locked-host");
+        flush_pending_credential_deletes(&store, &credentials);
+        assert_eq!(pending_deletions(&store), ["locked-host"]);
+    }
 
     /// The payload exactly as `vncCredentialPayload` in
     /// `ui/src/lib/hostDraft.ts` sends it over IPC.

@@ -76,5 +76,4 @@ pub use remote_core::commands::ClientCommand;
 pub use remote_core::driver::ProtocolKind;
 pub use remote_core::events::ScreenInfo;
 pub use remote_core::geometry::Rect;
-pub use remote_core::options::QualityPreset;
 pub use remote_core::stats::SessionStats;

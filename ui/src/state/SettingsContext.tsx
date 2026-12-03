@@ -32,6 +32,8 @@ export interface Settings {
   theme: ThemeChoice;
   libraryView: LibraryView;
   compact: boolean;
+  showRunbooks: boolean;
+  showSessionMenu: boolean;
   onboarded: boolean;
   /**
    * Draw the remote machine's own pointer.
@@ -77,6 +79,8 @@ export const DEFAULTS: Settings = {
   theme: "system",
   libraryView: "grid",
   compact: false,
+  showRunbooks: false,
+  showSessionMenu: false,
   onboarded: false,
   showRemoteCursor: true,
   localCursor: "standard",
@@ -98,6 +102,8 @@ export function loadSettings(): Settings {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return DEFAULTS;
     const merged = { ...DEFAULTS, ...(JSON.parse(raw) as Partial<Settings>) };
+    merged.showRunbooks = merged.showRunbooks === true;
+    merged.showSessionMenu = merged.showSessionMenu === true;
     // localStorage is hand-editable, and a history that is not an array would
     // throw on every render of the QuickConnect bar rather than degrade.
     if (!Array.isArray(merged.quickConnectHistory)) merged.quickConnectHistory = [];

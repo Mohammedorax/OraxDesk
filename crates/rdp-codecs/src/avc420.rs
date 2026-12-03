@@ -115,7 +115,7 @@ const NAL_IDR_SLICE: u8 = 5;
 /// Right and bottom are **exclusive**, which is the surface command
 /// convention and not the legacy bitmap update one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Rect16 {
+pub struct Avc420Region {
     /// `left`.
     pub left: u16,
     /// `top`.
@@ -126,7 +126,10 @@ pub struct Rect16 {
     pub bottom: u16,
 }
 
-impl Rect16 {
+/// Compatibility name for callers using the earlier AVC420 API.
+pub type Rect16 = Avc420Region;
+
+impl Avc420Region {
     /// Width, saturating at zero for an inverted rectangle. A server may send
     /// one and it is damage rather than a drawing target, so it is clamped
     /// rather than refused.
@@ -204,7 +207,7 @@ impl QuantQuality {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Region {
     /// The rectangle, in surface coordinates.
-    pub rect: Rect16,
+    pub rect: Avc420Region,
     /// Its `RDPGFX_H264_QUANT_QUALITY`.
     pub quality: QuantQuality,
 }
@@ -257,7 +260,7 @@ impl<'a> Avc420Stream<'a> {
             .iter()
             .zip(self.quants.as_chunks::<QUANT_QUALITY_LEN>().0.iter())
             .map(|(r, q)| Region {
-                rect: Rect16::from_wire(r),
+                rect: Avc420Region::from_wire(r),
                 quality: QuantQuality {
                     qp_val: q[0],
                     quality_val: q[1],
@@ -278,16 +281,16 @@ impl<'a> Avc420Stream<'a> {
     /// case and a few hundred bytes in practice. The scan that had to be fast
     /// is [`contains_idr`], which walks the whole access unit.
     #[must_use]
-    pub fn bounds(&self) -> Option<Rect16> {
-        let mut acc: Option<Rect16> = None;
+    pub fn bounds(&self) -> Option<Avc420Region> {
+        let mut acc: Option<Avc420Region> = None;
         for c in self.rects.as_chunks::<RECT16_LEN>().0.iter() {
-            let r = Rect16::from_wire(c);
+            let r = Avc420Region::from_wire(c);
             if r.is_empty() {
                 continue;
             }
             acc = Some(match acc {
                 None => r,
-                Some(a) => Rect16 {
+                Some(a) => Avc420Region {
                     left: a.left.min(r.left),
                     top: a.top.min(r.top),
                     right: a.right.max(r.right),
@@ -453,7 +456,7 @@ mod tests {
 
     /// Assemble a metablock. Hand written rather than generated, because the
     /// point of the vectors below is the byte layout.
-    fn metablock(regions: &[(Rect16, QuantQuality)], bitstream: &[u8]) -> Vec<u8> {
+    fn metablock(regions: &[(Avc420Region, QuantQuality)], bitstream: &[u8]) -> Vec<u8> {
         let mut v = Vec::new();
         v.extend_from_slice(&(regions.len() as u32).to_le_bytes());
         for (r, _) in regions {
@@ -529,7 +532,7 @@ mod tests {
         let r: Vec<Region> = s.regions().collect();
         assert_eq!(
             r[0].rect,
-            Rect16 {
+            Avc420Region {
                 left: 0,
                 top: 0,
                 right: 0x40,
@@ -538,7 +541,7 @@ mod tests {
         );
         assert_eq!(
             r[1].rect,
-            Rect16 {
+            Avc420Region {
                 left: 0x40,
                 top: 0,
                 right: 0x80,
@@ -565,7 +568,10 @@ mod tests {
     #[test]
     fn the_bitstream_is_a_borrow_of_the_caller_s_buffer() {
         let annex_b = idr_access_unit();
-        let src = metablock(&[(Rect16::default(), QuantQuality::default())], &annex_b);
+        let src = metablock(
+            &[(Avc420Region::default(), QuantQuality::default())],
+            &annex_b,
+        );
         let s = parse(&src).unwrap();
         assert_eq!(s.bitstream, &annex_b[..]);
         // Same allocation, at the offset the metablock ends at.
@@ -592,7 +598,7 @@ mod tests {
         let src = metablock(
             &[
                 (
-                    Rect16 {
+                    Avc420Region {
                         left: 100,
                         top: 50,
                         right: 200,
@@ -603,7 +609,7 @@ mod tests {
                 // Empty: right equals left. A padded array must not drag the
                 // box back to the origin.
                 (
-                    Rect16 {
+                    Avc420Region {
                         left: 0,
                         top: 0,
                         right: 0,
@@ -612,7 +618,7 @@ mod tests {
                     q,
                 ),
                 (
-                    Rect16 {
+                    Avc420Region {
                         left: 16,
                         top: 64,
                         right: 32,
@@ -622,7 +628,7 @@ mod tests {
                 ),
                 // Inverted: bottom above top. Skipped for the same reason.
                 (
-                    Rect16 {
+                    Avc420Region {
                         left: 900,
                         top: 900,
                         right: 910,
@@ -636,7 +642,7 @@ mod tests {
         let s = parse(&src).unwrap();
         assert_eq!(
             s.bounds(),
-            Some(Rect16 {
+            Some(Avc420Region {
                 left: 16,
                 top: 50,
                 right: 200,
@@ -647,7 +653,7 @@ mod tests {
 
     #[test]
     fn rect_dimensions_saturate_rather_than_wrapping() {
-        let r = Rect16 {
+        let r = Avc420Region {
             left: 40,
             top: 40,
             right: 10,
@@ -656,7 +662,7 @@ mod tests {
         assert_eq!(r.width(), 0);
         assert_eq!(r.height(), 0);
         assert!(r.is_empty());
-        let r = Rect16 {
+        let r = Avc420Region {
             left: 0,
             top: 0,
             right: 1920,
@@ -707,10 +713,10 @@ mod tests {
             qp_val: 0x96,
             quality_val: 100,
         };
-        let regions: Vec<(Rect16, QuantQuality)> = (0..7)
+        let regions: Vec<(Avc420Region, QuantQuality)> = (0..7)
             .map(|i| {
                 (
-                    Rect16 {
+                    Avc420Region {
                         left: i * 16,
                         top: 0,
                         right: i * 16 + 16,

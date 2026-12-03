@@ -5,9 +5,9 @@
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use super::{derr, read_exact_vec};
+use super::{derr, read_exact_into};
 use crate::error::Result;
-use crate::pixel::convert::{convert_to_rgba_mapped, pixel_to_rgba};
+use crate::pixel::convert::{convert_to_rgba_mapped_into, pixel_to_rgba};
 use crate::pixel::ColourMap;
 use crate::types::{PixelFormat, Rect, RectPayload};
 
@@ -34,6 +34,12 @@ pub(crate) async fn decode<R: AsyncRead + Unpin>(
     let mut px_buf = [0u8; 4];
 
     let mut ty = 0usize;
+    // One wire buffer for every raw tile of the rect: a fresh Vec per tile is
+    // two heap allocations per 16x16 tile on a frame that can hold thousands.
+    let mut tile_wire = Vec::new();
+    // One RGBA destination for every raw tile as well. A 16x16 tile is 1 KiB;
+    // allocating that per tile dominated small-update frames.
+    let mut tile_rgba = vec![0u8; 16 * 16 * 4];
     while ty < h {
         let th = (h - ty).min(16);
         let mut tx = 0usize;
@@ -42,9 +48,10 @@ pub(crate) async fn decode<R: AsyncRead + Unpin>(
             let sub = reader.read_u8().await?;
 
             if sub & RAW != 0 {
-                let data = read_exact_vec(reader, tw * th * bpp, "hextile").await?;
-                let rgba = convert_to_rgba_mapped(&data, pf, tw * th, map);
-                blit(&mut out, w, tx, ty, tw, th, &rgba);
+                read_exact_into(reader, &mut tile_wire, tw * th * bpp, "hextile").await?;
+                tile_rgba.resize(tw * th * 4, 0);
+                convert_to_rgba_mapped_into(&tile_wire, pf, tw * th, map, &mut tile_rgba);
+                blit(&mut out, w, tx, ty, tw, th, &tile_rgba);
                 tx += tw;
                 continue;
             }

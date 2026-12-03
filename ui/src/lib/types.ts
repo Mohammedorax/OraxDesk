@@ -14,6 +14,8 @@
  * `remote_core::ProtocolKind`, serde `rename_all = "kebab-case"`, which for
  * these three spells them exactly as they are written here.
  */
+import type { MessageKey, Translate } from "./i18n";
+
 export type ProtocolKind = "vnc" | "rdp" | "ssh" | "boundary";
 
 /**
@@ -88,15 +90,15 @@ export function protocolLabel(p: string): string {
  * compile error instead of it silently reading whatever the last branch
  * happened to fall through to.
  */
-const PROTOCOL_NAMES: Record<ProtocolKind, string> = {
-  boundary: "OraxDesk Support (remote help)",
-  rdp: "Remote Desktop (RDP)",
-  ssh: "Terminal (SSH)",
-  vnc: "Screen sharing (VNC)",
+const PROTOCOL_NAME_KEYS: Record<ProtocolKind, MessageKey> = {
+  boundary: "host.protocolNameBoundary",
+  rdp: "host.protocolNameRdp",
+  ssh: "host.protocolNameSsh",
+  vnc: "host.protocolNameVnc",
 };
 
-export function protocolName(p: ProtocolKind): string {
-  return PROTOCOL_NAMES[p];
+export function protocolName(p: ProtocolKind, t: Translate): string {
+  return t(PROTOCOL_NAME_KEYS[p]);
 }
 
 /**
@@ -106,15 +108,15 @@ export function protocolName(p: ProtocolKind): string {
  * the full name is a sentence: it goes in the tooltip and the screen reader
  * label, and the button itself gets these.
  */
-const PROTOCOL_SHORT_NAMES: Record<ProtocolKind, string> = {
-  boundary: "Support",
-  rdp: "Remote Desktop",
-  ssh: "Terminal",
-  vnc: "Screen sharing",
+const PROTOCOL_SHORT_NAME_KEYS: Record<ProtocolKind, MessageKey> = {
+  boundary: "host.protocolBoundary",
+  rdp: "host.protocolRdp",
+  ssh: "host.protocolSsh",
+  vnc: "host.protocolVnc",
 };
 
-export function protocolShortName(p: ProtocolKind): string {
-  return PROTOCOL_SHORT_NAMES[p];
+export function protocolShortName(p: ProtocolKind, t: Translate): string {
+  return t(PROTOCOL_SHORT_NAME_KEYS[p]);
 }
 
 export type OsHint = "macos" | "windows" | "linux" | "qemu" | "unknown";
@@ -366,6 +368,8 @@ export interface StoredCredentials {
   vencryptUser?: string | null;
   vencryptPass?: string | null;
   sshPassphrase?: string | null;
+  sshUser?: string | null;
+  sshPassword?: string | null;
   /** Bare `sAMAccountName` with the domain beside it, or a UPN like
    *  `alice@corp.example` with `rdpDomain` left null. Stored as typed. */
   rdpUser?: string | null;
@@ -531,7 +535,7 @@ export type SessionState =
   | { state: "authenticating"; method: string }
   | { state: "negotiating" }
   | { state: "connected" }
-  | { state: "reconnecting"; attempt: number; next_retry_ms: number; reason: string }
+  | { state: "reconnecting"; attempt: number; next_retry_ms: number; reason: string; symbol?: string }
   | {
       state: "disconnected";
       reason: string;
@@ -647,8 +651,16 @@ export interface DisplayOption extends RemoteScreen {
  * the SAME object, the payload is flat, there is no nested `event` field.
  * Cursor SHAPES are not here: they arrive as binary msg_type 2 on the channel.
  */
+export interface BoundaryNetwork {
+  route: "direct" | "relay" | "unknown";
+  rttMs: number | null;
+  screenSlow?: boolean;
+  receivedFps?: number | null;
+}
+
 export type SessionEvent =
-  | { type: "boundary-control"; control: boolean }
+  | { type: "boundary-control"; control: boolean; files: boolean; clipboard: boolean; audio: boolean; screenQuality?: boolean }
+  | ({ type: "boundary-network" } & BoundaryNetwork)
   | { type: "state-changed"; state: SessionState }
   | { type: "desktop-resize"; width: number; height: number }
   | { type: "desktop-name"; name: string }

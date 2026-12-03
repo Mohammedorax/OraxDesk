@@ -14,7 +14,12 @@ use std::time::{Duration, Instant};
 pub const THUMBNAIL_EVENT: &str = "library://thumbnail";
 
 /// Upper bound on the framebuffer geometry the webview may claim.
-const MAX_DIMENSION: u32 = 16_384;
+///
+/// 4096 covers every real desktop (8K is 7680 wide, but a thumbnail is a
+/// downscaled tile snapshot, not the framebuffer itself). The old 16384
+/// admitted a claimed 1 GiB RGBA buffer through the debounce, because the
+/// only rate limit is [`MIN_CAPTURE_GAP`].
+const MAX_DIMENSION: u32 = 4096;
 
 /// Minimum gap between two stored thumbnails for the same session.
 ///

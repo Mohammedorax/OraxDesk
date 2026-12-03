@@ -87,7 +87,7 @@ const CLW_ENTROPY_RLGR3: u16 = 4;
 
 /// A rectangle in destination coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Rect {
+pub struct RfxRect {
     /// Left edge.
     pub x: u16,
     /// Top edge.
@@ -98,9 +98,9 @@ pub struct Rect {
     pub h: u16,
 }
 
-impl Rect {
+impl RfxRect {
     /// The intersection, or `None` when they do not overlap.
-    pub(crate) fn intersect(self, other: Rect) -> Option<Rect> {
+    pub(crate) fn intersect(self, other: RfxRect) -> Option<RfxRect> {
         let x0 = self.x.max(other.x);
         let y0 = self.y.max(other.y);
         let x1 = (self.x as u32 + self.w as u32).min(other.x as u32 + other.w as u32);
@@ -108,7 +108,7 @@ impl Rect {
         if x1 <= x0 as u32 || y1 <= y0 as u32 {
             return None;
         }
-        Some(Rect {
+        Some(RfxRect {
             x: x0,
             y: y0,
             w: (x1 - x0 as u32) as u16,
@@ -117,12 +117,12 @@ impl Rect {
     }
 
     /// The smallest rectangle covering both.
-    pub(crate) fn union(self, other: Rect) -> Rect {
+    pub(crate) fn union(self, other: RfxRect) -> RfxRect {
         let x0 = self.x.min(other.x);
         let y0 = self.y.min(other.y);
         let x1 = (self.x as u32 + self.w as u32).max(other.x as u32 + other.w as u32);
         let y1 = (self.y as u32 + self.h as u32).max(other.y as u32 + other.h as u32);
-        Rect {
+        RfxRect {
             x: x0,
             y: y0,
             w: (x1 - x0 as u32) as u16,
@@ -134,7 +134,7 @@ impl Rect {
 /// The clip region of a `TS_RFX_REGION`, as a borrow of the rectangle array
 /// still inside the payload (MS-RDPRFX 2.2.2.3.3).
 ///
-/// It is a borrow rather than a `Vec<Rect>` because PRDRDP/04 §4.1 rule two
+/// It is a borrow rather than a `Vec<RfxRect>` because PRDRDP/04 §4.1 rule two
 /// forbids a per call allocation and a region can carry hundreds of
 /// rectangles. Every tile is tested against it by walking these bytes again,
 /// which is eight bytes per rectangle out of L1 and cheaper than the
@@ -157,8 +157,8 @@ impl<'a> Region<'a> {
         self.rects.len() / 8
     }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item = Rect> + '_ {
-        self.rects.as_chunks::<8>().0.iter().map(|c| Rect {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = RfxRect> + '_ {
+        self.rects.as_chunks::<8>().0.iter().map(|c| RfxRect {
             x: u16::from_le_bytes([c[0], c[1]]),
             y: u16::from_le_bytes([c[2], c[3]]),
             w: u16::from_le_bytes([c[4], c[5]]),
@@ -180,11 +180,11 @@ pub struct RfxFrame {
     /// which PRDRDP/04 §4.6.7 asks for because the check is free.
     pub decoded: u32,
     /// The bounding box of everything written, in destination coordinates.
-    pub damage: Option<Rect>,
+    pub damage: Option<RfxRect>,
 }
 
 impl RfxFrame {
-    fn touch(&mut self, r: Rect) {
+    fn touch(&mut self, r: RfxRect) {
         self.damage = Some(match self.damage {
             Some(d) => d.union(r),
             None => r,
@@ -577,13 +577,13 @@ fn decode_tile(
             got: (x_idx.max(y_idx)) as u32,
         });
     }
-    let tile_rect = Rect {
+    let tile_rect = RfxRect {
         x: tx as u16,
         y: ty as u16,
         w: TILE as u16,
         h: TILE as u16,
     };
-    let bounds = Rect {
+    let bounds = RfxRect {
         x: 0,
         y: 0,
         w: dst.width(),
@@ -651,8 +651,8 @@ pub(crate) fn blit(
     y: &[i16],
     cb: &[i16],
     cr: &[i16],
-    tile: Rect,
-    part: Rect,
+    tile: RfxRect,
+    part: RfxRect,
     dst: &mut DstView<'_>,
 ) {
     let bgra = matches!(dst.format(), OutFormat::Bgra);
@@ -683,20 +683,20 @@ mod tests {
 
     #[test]
     fn rect_intersection_and_union_agree_with_the_obvious_cases() {
-        let a = Rect {
+        let a = RfxRect {
             x: 10,
             y: 10,
             w: 20,
             h: 20,
         };
         assert_eq!(
-            a.intersect(Rect {
+            a.intersect(RfxRect {
                 x: 20,
                 y: 0,
                 w: 40,
                 h: 15
             }),
-            Some(Rect {
+            Some(RfxRect {
                 x: 20,
                 y: 10,
                 w: 10,
@@ -704,7 +704,7 @@ mod tests {
             })
         );
         assert_eq!(
-            a.intersect(Rect {
+            a.intersect(RfxRect {
                 x: 30,
                 y: 10,
                 w: 5,
@@ -713,13 +713,13 @@ mod tests {
             None
         );
         assert_eq!(
-            a.union(Rect {
+            a.union(RfxRect {
                 x: 0,
                 y: 0,
                 w: 5,
                 h: 5
             }),
-            Rect {
+            RfxRect {
                 x: 0,
                 y: 0,
                 w: 30,
@@ -733,13 +733,13 @@ mod tests {
     /// ceiling, so this is reachable from a two byte wire field.
     #[test]
     fn rect_intersection_does_not_wrap_at_the_u16_ceiling() {
-        let a = Rect {
+        let a = RfxRect {
             x: 65472,
             y: 0,
             w: 64,
             h: 64,
         };
-        let b = Rect {
+        let b = RfxRect {
             x: 0,
             y: 0,
             w: u16::MAX,
@@ -747,7 +747,7 @@ mod tests {
         };
         assert_eq!(
             a.intersect(b),
-            Some(Rect {
+            Some(RfxRect {
                 x: 65472,
                 y: 0,
                 w: 63,
@@ -805,7 +805,7 @@ mod tests {
                     assert_eq!(frame.decoded, 1);
                     assert_eq!(
                         frame.damage,
-                        Some(Rect {
+                        Some(RfxRect {
                             x: 0,
                             y: 0,
                             w: 64,
@@ -883,7 +883,7 @@ mod tests {
         assert!(px(80, 10)[2] > 200 && px(80, 10)[0] < 60);
         assert_eq!(
             frame.damage,
-            Some(Rect {
+            Some(RfxRect {
                 x: 0,
                 y: 0,
                 w: 100,
@@ -903,7 +903,7 @@ mod tests {
             &[(0, 0, white)],
             64,
             64,
-            &[Rect {
+            &[RfxRect {
                 x: 8,
                 y: 8,
                 w: 16,
@@ -919,7 +919,7 @@ mod tests {
         };
         assert_eq!(
             frame.damage,
-            Some(Rect {
+            Some(RfxRect {
                 x: 8,
                 y: 8,
                 w: 16,
@@ -944,7 +944,7 @@ mod tests {
             &[(0, 0, white.clone()), (1, 0, white)],
             128,
             64,
-            &[Rect {
+            &[RfxRect {
                 x: 0,
                 y: 0,
                 w: 64,

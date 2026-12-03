@@ -19,6 +19,11 @@ import {
   tokenExportLine,
 } from "./agentSetup";
 
+// `registerLine` answers in the app's default language, Arabic. Other helpers
+// here are asserted through their English catalogue keys where that is what
+// the product shows.
+const ta = translatorFor("ar");
+
 describe("quoting a path so it survives being pasted", () => {
   it("leaves an ordinary path exactly as it is", () => {
     // A person compares this against what `dvv doctor` printed. Quoting a path
@@ -262,22 +267,26 @@ describe("what the button says afterwards", () => {
   });
 
   it("says the thing that actually gets a fresh registration noticed", () => {
-    expect(registerLine({ outcome: "registered", detail: "" })).toContain("restart it");
-    expect(registerLine({ outcome: "already", detail: "" })).toContain("nothing left to do");
+    expect(registerLine({ outcome: "registered", detail: "" })).toBe(
+      ta("agent.register.registered"),
+    );
+    expect(registerLine({ outcome: "already", detail: "" })).toBe(
+      ta("agent.register.already"),
+    );
   });
 
   it("repeats what the shell said, when the shell said anything", () => {
-    expect(registerLine({ outcome: "failed", detail: "claude exited 2" })).toContain(
-      "claude exited 2",
+    expect(registerLine({ outcome: "failed", detail: "claude exited 2" })).toBe(
+      ta("agent.register.failedWithDetail", { detail: "claude exited 2" }),
     );
-    // And admits the silence rather than inventing a reason for it.
-    expect(registerLine({ outcome: "failed", detail: "" })).toContain("did not say why");
+    expect(registerLine({ outcome: "failed", detail: "" })).toBe(
+      ta("agent.register.failed"),
+    );
   });
 
   it("does not blame this application for Claude Code being absent", () => {
     const line = registerLine({ outcome: "no-claude", detail: "" });
-    expect(line).toContain("not on this computer");
-    expect(line).toContain("Install it");
+    expect(line).toBe(ta("agent.register.noClaude"));
   });
 
   it("colours a success, a shrug and a problem differently", () => {

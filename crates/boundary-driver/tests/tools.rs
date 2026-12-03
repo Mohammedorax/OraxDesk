@@ -273,3 +273,247 @@ async fn nothing_runs_when_the_person_only_allowed_viewing() {
     .await
     .expect("view only test timed out");
 }
+
+struct MediaDesktop {
+    clipboard: std::sync::Arc<std::sync::Mutex<String>>,
+    audio: Option<boundary_session::AudioSender>,
+}
+
+impl Desktop for MediaDesktop {
+    fn capture(&mut self) -> anyhow::Result<Frame> {
+        if let Some(tx) = &self.audio {
+            let _ = tx.try_send(boundary_session::Audio {
+                pcm: vec![100, -100],
+                sample_rate: 48_000,
+                channels: 2,
+                timestamp_ms: 0,
+            });
+        }
+        Still.capture()
+    }
+    fn input(&mut self, _: Input) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn release(&mut self) {}
+    fn clipboard(&mut self) -> Option<String> {
+        Some(self.clipboard.lock().unwrap().clone())
+    }
+    fn set_clipboard(&mut self, text: String) -> bool {
+        *self.clipboard.lock().unwrap() = text;
+        true
+    }
+    fn start_audio(&mut self, tx: boundary_session::AudioSender) -> anyhow::Result<()> {
+        self.audio = Some(tx);
+        Ok(())
+    }
+    fn stop_audio(&mut self) {
+        self.audio = None;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_only_grants_keep_commands_off_and_media_requires_consent() {
+    use boundary_session::Grants;
+    timeout(Duration::from_secs(40), async {
+        let clipboard = std::sync::Arc::new(std::sync::Mutex::new("existing text".to_string()));
+        let copy = clipboard.clone();
+        let mut host = boundary_session::host(
+            HostOptions {
+                relay: false,
+                ..Default::default()
+            },
+            move || {
+                Ok(Box::new(MediaDesktop {
+                    clipboard: copy,
+                    audio: None,
+                }))
+            },
+        );
+        let ticket = loop {
+            if let Some(Event::Invitation(ticket)) = host.events.recv().await {
+                break ticket;
+            }
+        };
+        let driver = BoundaryDriver::default();
+        let id = driver
+            .prepare(ticket, "Boundary permission test".into())
+            .unwrap();
+        let (tx, mut rx) = mpsc::channel(64);
+        let handle = driver
+            .spawn("file-only".into(), ConnectOptions::boundary(id), tx)
+            .unwrap();
+        loop {
+            if let Some(Event::Approval {
+                separate_grants,
+                answer,
+                ..
+            }) = host.events.recv().await
+            {
+                assert!(separate_grants);
+                host.set_grants(Grants {
+                    files: true,
+                    ..Grants::default()
+                });
+                answer.send(Approval::View).ok().unwrap();
+                break;
+            }
+        }
+        loop {
+            if let Some(SessionEvent::Protocol(ProtocolEvent::Boundary {
+                tools,
+                files,
+                clipboard,
+                audio,
+                ..
+            })) = rx.recv().await
+            {
+                assert!(files && !tools && !clipboard && !audio);
+                break;
+            }
+        }
+        handle
+            .send(ClientCommand::ClipboardText("not allowed".into()))
+            .await
+            .unwrap();
+        handle.send(run(99, "must not run")).await.unwrap();
+        assert!(matches!(
+            answer(&mut rx).await,
+            SessionEvent::AgentRefused(_)
+        ));
+
+        let client = driver.tools("file-only").unwrap();
+        let wait = Duration::from_secs(5);
+        let local =
+            std::env::temp_dir().join(format!("oraxdesk-file-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&local).unwrap();
+        let staged = local.join(format!(".oraxdesk-{}.part", uuid::Uuid::new_v4()));
+        let target = local.join("target");
+        let stage = staged.to_string_lossy().into_owned();
+        let final_path = target.to_string_lossy().into_owned();
+        let (reply, _) = client
+            .call(
+                &Request::CreateUpload {
+                    path: stage.clone(),
+                },
+                &[],
+                wait,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(reply, Reply::Path(_)), "{reply:?}");
+        let (reply, _) = client
+            .call(
+                &Request::Put {
+                    path: stage.clone(),
+                    offset: 0,
+                    mode: None,
+                },
+                b"exact file bytes",
+                wait,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(reply, Reply::Wrote { written: 16, .. }),
+            "{reply:?}"
+        );
+        std::fs::write(&target, b"original").unwrap();
+        let publish = Request::PublishUpload {
+            from: stage,
+            to: final_path.clone(),
+        };
+        let (reply, _) = client.call(&publish, &[], wait).await.unwrap();
+        assert!(matches!(&reply, Reply::Failed(reason) if reason == boundary_session::tools::UPLOAD_DESTINATION_EXISTS), "{reply:?}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+        std::fs::remove_file(&target).unwrap();
+        let (reply, _) = client.call(&publish, &[], wait).await.unwrap();
+        assert!(matches!(reply, Reply::Path(_)), "{reply:?}");
+        let (reply, received) = client
+            .call(
+                &Request::Get {
+                    path: final_path,
+                    offset: 0,
+                    length: 1024,
+                },
+                &[],
+                wait,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(reply, Reply::Window { size: 16, .. }), "{reply:?}");
+        assert_eq!(received, b"exact file bytes");
+        assert_eq!(*clipboard.lock().unwrap(), "existing text");
+
+        host.set_grants(Grants {
+            clipboard: true,
+            audio: true,
+            ..Grants::default()
+        });
+        loop {
+            if let Some(SessionEvent::Protocol(ProtocolEvent::Boundary {
+                clipboard: true,
+                audio: true,
+                ..
+            })) = rx.recv().await
+            {
+                break;
+            }
+        }
+        let (reply, _) = client.call(&Request::Home, &[], wait).await.unwrap();
+        assert!(matches!(reply, Reply::Refused(_)), "{reply:?}");
+        handle
+            .send(ClientCommand::ClipboardText("نص من المساعد".into()))
+            .await
+            .unwrap();
+        loop {
+            if *clipboard.lock().unwrap() == "نص من المساعد" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        *clipboard.lock().unwrap() = "ا".repeat(8192);
+        while !matches!(
+            host.events.recv().await.expect("host ended before reporting clipboard size"),
+            Event::ClipboardTooLong(true)
+        ) {}
+        *clipboard.lock().unwrap() = "نص من المضيف".into();
+        while !matches!(
+            host.events.recv().await.expect("host ended before clearing clipboard warning"),
+            Event::ClipboardTooLong(false)
+        ) {}
+        let (mut heard, mut copied) = (false, false);
+        while !heard || !copied {
+            match rx.recv().await.expect("session ended before media arrived") {
+                SessionEvent::Audio(packet) => heard = packet.pcm == [100, -100],
+                SessionEvent::ClipboardText(text) => copied = text == "نص من المضيف",
+                _ => {}
+            }
+        }
+        host.set_grants(Grants::default());
+        loop {
+            if let Some(SessionEvent::Protocol(ProtocolEvent::Boundary {
+                clipboard: false,
+                audio: false,
+                ..
+            })) = rx.recv().await
+            {
+                break;
+            }
+        }
+        handle
+            .send(ClientCommand::ClipboardText(
+                "blocked after revocation".into(),
+            ))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(*clipboard.lock().unwrap(), "نص من المضيف");
+        assert!(!matches!(rx.try_recv(), Ok(SessionEvent::Audio(_))));
+        std::fs::remove_file(target).unwrap();
+        std::fs::remove_dir(local).unwrap();
+        handle.shutdown();
+        host.stop();
+    })
+    .await
+    .expect("Boundary file and media test must finish");
+}

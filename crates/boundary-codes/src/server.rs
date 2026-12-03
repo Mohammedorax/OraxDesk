@@ -1,4 +1,9 @@
 //! A bounded, temporary invitation directory. Deploy behind trusted HTTPS.
+//!
+//! The per-IP rate limit follows the CLIENT through a reverse proxy (see
+//! [`client_ip`]). Only loopback is trusted by default; set
+//! `BOUNDARY_TRUSTED_PROXIES` to a comma-separated allowlist when the proxy is
+//! on another private host.
 use crate::{Issued, Lookup, Register, Revoke, normalize_code};
 use axum::{
     Json, Router,
@@ -26,11 +31,31 @@ struct Store {
     rates: HashMap<IpAddr, (Instant, u32)>,
     total: Option<(Instant, u32)>,
 }
-#[derive(Clone, Default)]
-pub struct Service(Arc<Mutex<Store>>);
+#[derive(Clone)]
+pub struct Service {
+    store: Arc<Mutex<Store>>,
+    /// Only these direct peers may supply X-Forwarded-For. Loopback is the
+    /// safe default for a same-host reverse proxy; LAN proxies must opt in.
+    trusted_proxies: Vec<IpAddr>,
+}
+impl Default for Service {
+    fn default() -> Self {
+        Self {
+            store: Arc::new(Mutex::new(Store::default())),
+            trusted_proxies: vec![
+                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            ],
+        }
+    }
+}
 impl Service {
+    pub fn with_trusted_proxies(mut self, proxies: Vec<IpAddr>) -> Self {
+        self.trusted_proxies = proxies;
+        self
+    }
     pub fn router(self) -> Router {
-        let weak = Arc::downgrade(&self.0);
+        let weak = Arc::downgrade(&self.store);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(30)).await;
@@ -53,15 +78,42 @@ impl Service {
             .with_state(self)
     }
 }
+/// The address the limiter counts under.
+///
+/// Behind an explicitly trusted reverse proxy every client shares the proxy's
+/// TCP address, so the first `X-Forwarded-For` hop is used. A direct peer that
+/// is not on the allowlist can never choose its limiter key by sending the
+/// header; private LAN peers are not trusted merely for being private.
+fn client_ip(
+    peer: SocketAddr,
+    request: &axum::extract::Request,
+    trusted_proxies: &[IpAddr],
+) -> IpAddr {
+    let direct = peer.ip();
+    if !trusted_proxies.contains(&direct) {
+        return direct;
+    }
+    request
+        .headers()
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(direct)
+}
+
 async fn limit(
     State(service): State<Service>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     request: axum::extract::Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
+    // Resolved before the request is moved on: behind a proxy the per-IP
+    // budget must count the CLIENT, not the proxy.
+    let client = client_ip(peer, &request, &service.trusted_proxies);
     {
         let mut store = service
-            .0
+            .store
             .lock()
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let now = Instant::now();
@@ -80,7 +132,7 @@ async fn limit(
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
         *total += 1;
-        let (_, count) = store.rates.entry(peer.ip()).or_insert((now, 0));
+        let (_, count) = store.rates.entry(client).or_insert((now, 0));
         if *count >= 20 {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
@@ -123,7 +175,7 @@ async fn register(
         .as_secs();
     let duration = Duration::from_secs(invitation.expires.saturating_sub(now).min(600));
     let mut store = service
-        .0
+        .store
         .lock()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if store.entries.len() >= 1024 {
@@ -152,7 +204,7 @@ async fn resolve(
 ) -> Result<Json<Register>, StatusCode> {
     let code = normalize_code(&body.code).map_err(|_| StatusCode::BAD_REQUEST)?;
     let mut store = service
-        .0
+        .store
         .lock()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let entry = store.entries.remove(&code).ok_or(StatusCode::NOT_FOUND)?;
@@ -171,7 +223,7 @@ async fn revoke(
         return Err(StatusCode::BAD_REQUEST);
     }
     let mut store = service
-        .0
+        .store
         .lock()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     store.entries.retain(|_, entry| entry.revoke != body.token);
@@ -184,10 +236,40 @@ mod tests {
     use crate::Client;
     use boundary_session::{Approval, Desktop, Event, Frame, HostOptions, Input, Session};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn request_with_forwarded(value: &str) -> axum::extract::Request {
+        axum::extract::Request::builder()
+            .header("x-forwarded-for", value)
+            .body(())
+            .unwrap()
+    }
+
+    #[test]
+    fn forwarded_ip_is_honored_only_for_an_explicitly_trusted_proxy() {
+        let loopback: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        let lan: SocketAddr = "192.168.1.10:1234".parse().unwrap();
+        let request = request_with_forwarded("203.0.113.7");
+        let defaults = Service::default();
+        assert_eq!(
+            client_ip(loopback, &request, &defaults.trusted_proxies),
+            "203.0.113.7".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            client_ip(lan, &request, &defaults.trusted_proxies),
+            lan.ip()
+        );
+        let trusted =
+            Service::default().with_trusted_proxies(vec!["192.168.1.10".parse().unwrap()]);
+        assert_eq!(
+            client_ip(lan, &request, &trusted.trusted_proxies),
+            "203.0.113.7".parse::<IpAddr>().unwrap()
+        );
+    }
+
     struct Fake(Arc<AtomicUsize>);
     impl Desktop for Fake {
         fn capture(&mut self) -> anyhow::Result<Frame> {
-            self.0.fetch_add(1, Ordering::SeqCst);
+            self.store.fetch_add(1, Ordering::SeqCst);
             Ok(Frame {
                 width: 1,
                 height: 1,
@@ -204,6 +286,7 @@ mod tests {
             relay: false,
             relay_url: None,
             bind_ip: None,
+            directory: None,
         }
     }
     async fn ticket() -> (Session, String, Arc<AtomicUsize>) {
@@ -258,10 +341,13 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(
-            viewer.frames.borrow().as_ref().unwrap().rgba,
-            vec![1, 2, 3, 255]
-        );
+        // A viewer that takes JPEG gets a LOSSY round trip, and on a 1x1
+        // pixel JPEG shifts channels by a step or two. What this asserts is
+        // that the right frame arrived, not colour fidelity.
+        let rgba = viewer.frames.borrow().as_ref().unwrap().rgba.clone();
+        for (got, want) in rgba.iter().zip([1i32, 2, 3, 255]) {
+            assert!((*got as i32 - want).abs() <= 2, "got {rgba:?}");
+        }
         host.stop();
         viewer.stop();
         task.abort();
@@ -274,7 +360,7 @@ mod tests {
         let code = lease.code.clone();
         drop(lease);
         tokio::time::timeout(Duration::from_secs(2), async {
-            while service.0.lock().unwrap().entries.contains_key(&code) {
+            while service.store.lock().unwrap().entries.contains_key(&code) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -283,7 +369,7 @@ mod tests {
         assert!(client.resolve(&code).await.is_err());
         let lease = client.register(ticket).await.unwrap();
         service
-            .0
+            .store
             .lock()
             .unwrap()
             .entries

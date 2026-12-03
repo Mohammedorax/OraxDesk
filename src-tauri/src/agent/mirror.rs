@@ -635,6 +635,10 @@ impl Mirrors {
         }
     }
 
+    pub(super) fn is_tracking(&self, session_id: &str) -> bool {
+        self.inner.lock().contains_key(session_id)
+    }
+
     /// Free this session's mirror and hand back the preset to restore.
     ///
     /// `None` when nothing was renegotiated, which is a session that was never

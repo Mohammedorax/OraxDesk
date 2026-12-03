@@ -24,6 +24,7 @@ async fn wait_reconnecting(events: &mut Events, within: Duration) -> (u32, u64, 
                 attempt,
                 next_retry_ms,
                 reason,
+                ..
             } => Some((*attempt, *next_retry_ms, reason.clone())),
             _ => None,
         })

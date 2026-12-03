@@ -1,6 +1,8 @@
 /** Session window: WebGL2 canvas + floating toolbar + reconnect UX (PRD/05). */
 import {
   Component,
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -19,17 +21,19 @@ import {
   type SessionParams,
 } from "../hooks/useSession";
 import { useLivePreview } from "../hooks/useLivePreview";
+import { usePanePainted } from "../components/Pane";
 import { useAgentActivity } from "../state/AgentActivityContext";
 import { useT } from "../lib/i18n";
 import { SessionStatusDetails, SessionToolbar } from "../components/SessionToolbar";
+import { sessionReport } from "../lib/sessionReport";
+import { useLocalOffline } from "../hooks/useLocalOffline";
 import { CertPrompt } from "../components/CertPrompt";
 import { CredentialPrompt } from "../components/CredentialPrompt";
 import { SshHostKeyPrompt } from "../components/SshHostKeyPrompt";
+import { QuickFilePanel } from "../components/QuickFilePanel";
 import { DropOverlay, FilePanel } from "../components/FilePanel";
-import { SshTerminal } from "../components/SshTerminal";
 import { ConnectingOverlay, DisconnectedOverlay, ReconnectOverlay } from "../components/SessionOverlays";
 import { BoundaryConnect } from "../components/BoundaryConnect";
-import { SshSession } from "./SshSession";
 import { useFiles } from "../hooks/useFiles";
 import type { RdpResolution } from "../lib/rdp";
 import { parseRdpSettings } from "../lib/rdp";
@@ -38,7 +42,7 @@ import { ToastShelf } from "../components/primitives";
 import { useToasts } from "../state/ToastContext";
 import { useSettings } from "../state/SettingsContext";
 import { HostsProvider } from "../state/HostsContext";
-import { classNames } from "../lib/util";
+import { classNames, describeError } from "../lib/util";
 import { emit } from "@tauri-apps/api/event";
 import { EDIT_HOST_EVENT } from "../lib/editHost";
 import { Dialog } from "../components/primitives";
@@ -69,12 +73,13 @@ import {
   PREF_FORWARD_INSERTED_TEXT,
   PREF_TYPE_LOCAL_PASTE,
   PREF_CLIPBOARD_ON_FOCUS,
+  PREF_CHANGED_EVENT,
   PREF_HIDE_TOOLBAR,
-  PREF_MATCH_LOCAL_LAYOUT,
   PREF_NATURAL_SCROLL,
   PREF_EDGE_PAN,
   PREF_ZOOM_LOCKED,
   readBoolPref,
+  readMatchLocalLayout,
   readToolbarHidden,
   writeBoolPref,
 } from "../lib/prefs";
@@ -86,6 +91,7 @@ import {
   captureStop,
   captureRequestPermission,
   filesProbe,
+  mustInvoke,
   inTauri,
   listenCapture,
   openExternal,
@@ -98,6 +104,20 @@ import {
   hasSavedPassword,
 } from "../lib/tauri";
 
+const SshSession = lazy(() => import("./SshSession").then((mod) => ({ default: mod.SshSession })));
+const SshTerminal = lazy(() =>
+  import("../components/SshTerminal").then((mod) => ({ default: mod.SshTerminal })),
+);
+
+function TerminalLoading(): ReactNode {
+  const t = useT();
+  return (
+    <div role="status" className="absolute inset-0 z-20 grid place-items-center bg-scrim text-sm text-primary">
+      {t("files.loading")}
+    </div>
+  );
+}
+
 /**
  * How long to let the desktop settle after `connected` before grabbing the
  * library thumbnail. Long enough that the first frames have painted a real
@@ -107,6 +127,9 @@ import {
 const THUMBNAIL_SETTLE_MS = 1200;
 /** How often a capture that found no picture yet tries again. */
 const THUMBNAIL_RETRY_MS = 1500;
+/** Match the stored thumbnail width, with a height cap for portrait desktops. */
+const THUMBNAIL_MAX_WIDTH = 480;
+const THUMBNAIL_MAX_HEIGHT = 960;
 
 /** Longest a closing session window will wait for its exit capture. */
 const CAPTURE_CLOSE_BUDGET_MS = 700;
@@ -248,7 +271,9 @@ export function Session(props: SessionProps = {}): ReactNode {
   return (
     <SessionErrorBoundary embedded={props.embedded} onClose={props.onClose}>
       {params.protocol === "ssh" ? (
-        <SshSession {...props} params={params} />
+        <Suspense fallback={<TerminalLoading />}>
+          <SshSession {...props} params={params} />
+        </Suspense>
       ) : (
         <SessionView {...props} />
       )}
@@ -270,6 +295,7 @@ function SessionView({
 }: SessionProps): ReactNode {
   const t = useT();
   const params = useMemo(() => paramsProp ?? readSessionParams(), [paramsProp]);
+  const isBoundary = params.protocol === "boundary";
   /**
    * Two questions that used to be one, and are not the same once a tab can be
    * split between several sessions at once.
@@ -304,7 +330,7 @@ function SessionView({
   const inputRef = useRef<SessionInput | null>(null);
   /** Last-chance thumbnail capture, run before the renderer is disposed. */
   const teardownCaptureRef = useRef<() => void>(() => undefined);
-  const { push } = useToasts();
+  const { push, dismiss: dismissToast } = useToasts();
   const { settings, update } = useSettings();
 
   // Honour the "show remote pointer" preference (Preferences ▸ Input). Purely
@@ -372,6 +398,7 @@ function SessionView({
    * in a session window, which has no library around it.
    */
   const [reinviteOpen, setReinviteOpen] = useState(false);
+  const [retryPassword, setRetryPassword] = useState<string | null>(null);
   /**
    * Bumped by every native-menu action, so the menu's state is re-asserted
    * after the render even when the action changed nothing. See the note where
@@ -429,6 +456,11 @@ function SessionView({
   const [desiredDisplay, setDesiredDisplay] = useState<DisplayChoice | null>(stored.display);
   const [scrimFading, setScrimFading] = useState(false);
   const [filesOpen, setFilesOpen] = useState(false);
+  const [quickFilesOpen, setQuickFilesOpen] = useState(false);
+  const [endAction, setEndAction] = useState<((keepCheckpoints?: boolean) => void) | null>(null);
+  const guardEndRef = useRef((action: () => void) => action());
+  const [audioMuted, setAudioMuted] = useState(false);
+  const [audioBusy, setAudioBusy] = useState(false);
   /** null while the SSH probe runs; false disables the Files button. */
   const [sshAvailable, setSshAvailable] = useState<boolean | null>(null);
   /**
@@ -449,9 +481,28 @@ function SessionView({
   /** Frames applied so far, lets the preview publisher skip idle ticks. */
   const frameCountRef = useRef(0);
 
+  /** The shell throttles hidden panes; the browser demo has no shell. */
+  const FRAME_GATE_WINDOW_MS = 500;
+  const frameGate = useRef({ lastApplied: 0 });
+  const presentationVisible = useRef<boolean | undefined>(undefined);
+  const presentationChange = useRef(Promise.resolve());
+  useEffect(() => () => {
+    presentationVisible.current = undefined;
+  }, []);
+  const panePainted = usePanePainted();
+  const panePaintedRef = useRef(panePainted);
+  panePaintedRef.current = panePainted;
+
   const bridge = useMemo(
     (): SessionBridge => ({
       onFrame: (msg) => {
+        const painted = panePaintedRef.current && !document.hidden;
+        const now = performance.now();
+        const gate = frameGate.current;
+        if (!inTauri() && !painted && now - gate.lastApplied < FRAME_GATE_WINDOW_MS) {
+          return;
+        }
+        gate.lastApplied = now;
         frameCountRef.current += 1;
         rendererRef.current?.applyFrame(msg);
       },
@@ -469,7 +520,57 @@ function SessionView({
     [],
   );
 
-  const session = useSession(params, bridge, frame);
+  const session = useSession(params, bridge, frame, audioMuted);
+  const sessionTitle = isBoundary ? params.name : session.desktopName;
+  const localOffline = useLocalOffline();
+  const connected = session.state.state === "connected";
+  const networkWeak = connected && session.connectionQuality?.weak === true;
+  const screenDeliverySlow = session.connectionQuality?.sample.screenSlow === true;
+  const warning = localOffline && connected ? "offline" : networkWeak ? "weak" : null;
+  const warned = useRef({ offline: false, weak: false });
+  useEffect(() => {
+    if (!localOffline || !connected) warned.current.offline = false;
+    if (!networkWeak) warned.current.weak = false;
+  }, [connected, localOffline, networkWeak]);
+  useEffect(() => {
+    if (!warning || !owns || warned.current[warning]) return;
+    warned.current[warning] = true;
+    const toastId = push("warning", t(warning === "offline" ? "diagnose.localOffline"
+      : "session.networkWeakToast"), {
+      label: t("session.networkDetails"),
+      run: () => {
+        canvasRef.current?.focus({ preventScroll: true });
+        setConnectionInfoOpen(true);
+      },
+    });
+    return () => dismissToast(toastId);
+  }, [dismissToast, owns, push, t, warning]);
+  /** A hidden pane may miss incremental rectangles. Request a full repaint
+   * after the shell has resumed presenting every update. */
+  const refreshScreenRef = useRef<() => void>(() => undefined);
+  refreshScreenRef.current = session.refreshScreen;
+  useEffect(() => {
+    if (!connected) {
+      presentationVisible.current = undefined;
+      return;
+    }
+    const syncPresentation = () => {
+      const visible = panePaintedRef.current && !document.hidden;
+      const previous = presentationVisible.current;
+      if (previous === visible) return;
+      presentationVisible.current = visible;
+      presentationChange.current = presentationChange.current.then(async () => {
+        if (presentationVisible.current !== visible) return;
+        await session.setPresentationVisible(visible);
+        if (previous === false && visible && presentationVisible.current) {
+          refreshScreenRef.current();
+        }
+      });
+    };
+    syncPresentation();
+    document.addEventListener("visibilitychange", syncPresentation);
+    return () => document.removeEventListener("visibilitychange", syncPresentation);
+  }, [connected, panePainted, session.setPresentationVisible]);
   const viewOnly = requestedViewOnly || session.boundaryControl === false;
   viewOnlyRef.current = viewOnly;
   const sessionRef = useRef(session);
@@ -533,10 +634,22 @@ function SessionView({
       // the transcript and not whatever the remote heard about last. Behind
       // both the master sync switch and its own preference: with either off,
       // nothing leaves this machine implicitly.
-      onForwardedPaste: () =>
-        readBoolPref(PREF_CLIPBOARD_AUTO, true) && readBoolPref(PREF_CLIPBOARD_ON_PASTE, true)
-          ? pushClipboardRef.current(false)
-          : Promise.resolve("unchanged" as const),
+      onForwardedPaste: async () => {
+        if (
+          !readBoolPref(PREF_CLIPBOARD_AUTO, true) ||
+          !readBoolPref(PREF_CLIPBOARD_ON_PASTE, true)
+        ) {
+          return "unchanged" as const;
+        }
+        // An explicit paste must never be deduped away.
+        const outcome = await pushClipboardRef.current(true);
+        if (outcome === "unreadable") {
+          // pushClipboard already toasts on a caught send error; the unreadable
+          // path is the silent one, so say why nothing reached the remote.
+          push("warning", t("session.clipboardSendFailed"));
+        }
+        return outcome;
+      },
       onAppHotkey: (e) => {
         // Something has already acted on this. Claim it anyway rather than
         // falling through: a consumed keystroke must not go on to reach the
@@ -717,7 +830,7 @@ function SessionView({
       inputRef.current?.setTypeLocalPaste(readBoolPref(PREF_TYPE_LOCAL_PASTE, true));
       setHideToolbar(readToolbarHidden());
       if (sid) {
-        const matchLocal = readBoolPref(PREF_MATCH_LOCAL_LAYOUT, false);
+        const matchLocal = readMatchLocalLayout();
         void safeInvoke(
           "set_prefer_scancodes",
           { sessionId: sid, prefer: !matchLocal },
@@ -727,7 +840,15 @@ function SessionView({
     };
     sync();
     window.addEventListener("focus", sync);
-    return () => window.removeEventListener("focus", sync);
+    // A preference can change in Preferences while this window is behind it,
+    // and the layout detection resolves asynchronously at startup. Both arrive
+    // as this event, so re-apply rather than waiting for the window to be
+    // focused again.
+    window.addEventListener(PREF_CHANGED_EVENT, sync);
+    return () => {
+      window.removeEventListener("focus", sync);
+      window.removeEventListener(PREF_CHANGED_EVENT, sync);
+    };
   }, [viewReady, painted, params.sessionId]);
 
   // --------------------------------------------------- native key capture
@@ -791,7 +912,7 @@ function SessionView({
     const sid = params.sessionId;
     if (!sid) return;
     if (session.state.state === "disconnected") void captureStop(sid);
-  }, [session.state.state, params.sessionId]);
+  }, [session.state.state, params.sessionId, owns]);
 
   // …and on unmount, belt-and-braces alongside the shell's window hooks.
   useEffect(() => {
@@ -970,7 +1091,7 @@ function SessionView({
   connectedRef.current = session.state.state === "connected";
   useEffect(() => {
     const id = params.profileId;
-    if (!id || params.protocol === "ssh") return;
+    if (!id || params.protocol === "ssh" || !owns) return;
     if (hasStoredViewPref(prefsKey, "passthrough")) return;
     let cancelled = false;
     void safeInvoke<{ passthrough?: boolean } | null>("get_host", { hostId: id }, null).then(
@@ -987,7 +1108,7 @@ function SessionView({
     return () => {
       cancelled = true;
     };
-  }, [params.profileId, params.protocol, params.sessionId, prefsKey]);
+  }, [params.profileId, params.protocol, params.sessionId, prefsKey, owns]);
 
   // The same for the profile's "Scaling": how the remote screen fits the
   // window to begin with.
@@ -1111,7 +1232,12 @@ function SessionView({
     // never reach a machine merely because it had once been connected to.
     if (sameViewPrefs(next, stored)) return;
     const t = window.setTimeout(() => writeViewPrefs(prefsKey, next), SETTINGS_WRITE_MS);
-    return () => window.clearTimeout(t);
+    // Closing the tab within the debounce window used to lose the change
+    // entirely, because cleanup cancelled the timer without a flush.
+    return () => {
+      window.clearTimeout(t);
+      writeViewPrefs(prefsKey, next);
+    };
   }, [
     stored,
     prefsKey,
@@ -1142,7 +1268,7 @@ function SessionView({
   const restoreRef = useRef({ quality, viewOnly: requestedViewOnly, alwaysRefresh, passthrough });
   restoreRef.current = { quality, viewOnly: requestedViewOnly, alwaysRefresh, passthrough };
   useEffect(() => {
-    if (session.state.state !== "connected") return;
+    if (session.state.state !== "connected" || !owns) return;
     const want = restoreRef.current;
     const api = sessionRef.current;
     api.setQuality(want.quality);
@@ -1153,7 +1279,7 @@ function SessionView({
     // A refusal leaves the badge and the menu showing what really happened.
     const sid = params.sessionId;
     if (want.passthrough && sid) void captureStart(sid).then(setCapture);
-  }, [session.state.state, params.sessionId]);
+  }, [session.state.state, params.sessionId, owns]);
 
   // Window title: name + resolution. A tab does not own the window title,
   // the shell sets it from whichever tab is in front.
@@ -1197,17 +1323,58 @@ function SessionView({
   }, [session.state]);
 
   /**
+   * One-time-per-host advisory when the session negotiated a legacy security
+   * method (DES VncAuth, MS-Logon's 64-bit DH, Apple's 512-bit DH, or no
+   * authentication at all). The credential prompt path already warns, but a
+   * SAVED password means no prompt appears — the person never hears that the
+   * connection they opened today is protected by 1990s cryptography.
+   */
+  const lastMethodRef = useRef<string | null>(null);
+  const advisedRef = useRef(false);
+  useEffect(() => {
+    const s = session.state;
+    if (s.state === "authenticating") {
+      lastMethodRef.current = s.method;
+      return;
+    }
+    if (s.state !== "connected" || advisedRef.current) return;
+    advisedRef.current = true;
+    const method = lastMethodRef.current ?? "";
+    const weak =
+      method === "VncAuth" || method === "MsLogonII" || method === "AppleDh" || method === "None";
+    if (!weak) return;
+    const hostKey = params.profileId ?? params.address ?? "unknown";
+    const settingKey = `weak_security_advised:${hostKey}`;
+    void safeInvoke<string | null>("get_app_setting", { key: settingKey }, null).then((seen) => {
+      if (seen === "1") return;
+      push("warning", t("security.weakMethod", { method }), {
+        label: t("security.weakDontShow"),
+        run: () => {
+          void safeInvoke("set_app_setting", { key: settingKey, value: "1" }, null);
+        },
+      });
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session.state]);
+
+  /**
    * The text most recently moved in either direction, so neither automatic
    * half of the sync repeats itself. Forgotten on every (re)connect: see
    * `ClipboardEcho`.
    */
   const [clipboardEcho] = useState(() => new ClipboardEcho());
+  /** The last local clipboard value this window actually read (a push or a
+   *  paste). Any other value on the local clipboard is a copy the person made
+   *  in another application — the one thing the remote must not destroy. */
+  const lastLocalSeenRef = useRef<string | null>(null);
+  /** The last text this window wrote INTO the local clipboard, from remote. */
+  const lastWrittenFromRemoteRef = useRef<string | null>(null);
 
   // Remote clipboard -> local (text only). The write is native: the webview's
   // own clipboard API is gesture-gated and this text arrives from the socket.
   useEffect(() => {
     const text = session.remoteClipboard;
-    if (text === null) return;
+    if (text === null || (isBoundary && !session.boundaryClipboard)) return;
     // The incoming direction honours the same preference as the outgoing one:
     // with clipboard sync off, a server must not be able to replace what the
     // person has on their local clipboard (the classic "swap the crypto
@@ -1215,8 +1382,31 @@ function SessionView({
     // copy of the same string is not pushed straight back.
     clipboardEcho.moved(text);
     if (!readBoolPref(PREF_CLIPBOARD_AUTO, true)) return;
-    void writeClipboard(text);
-  }, [session.remoteClipboard, clipboardEcho]);
+    void (async () => {
+      const current = await readClipboard();
+      if (isBoundary && !sessionRef.current.boundaryClipboard) return;
+      const notThePersonsCopy =
+        current === null ||
+        current === "" ||
+        current === lastWrittenFromRemoteRef.current ||
+        current === lastLocalSeenRef.current;
+      if (!notThePersonsCopy) {
+        // A newer local copy exists. Keep it; the remote text stays one click
+        // away instead of silently replacing what the person last copied.
+        push("warning", t("clipboard.remoteWouldReplace"), {
+          label: t("clipboard.useRemoteText"),
+          run: () => {
+            if (isBoundary && !sessionRef.current.boundaryClipboard) return;
+            lastWrittenFromRemoteRef.current = text;
+            void writeClipboard(text);
+          },
+        });
+        return;
+      }
+      lastWrittenFromRemoteRef.current = text;
+      void writeClipboard(text);
+    })();
+  }, [session.remoteClipboard, session.boundaryClipboard, isBoundary, clipboardEcho, push, t]);
 
   /**
    * Local clipboard -> remote.
@@ -1225,10 +1415,24 @@ function SessionView({
    * when the text has not changed. The automatic callers pass false, so an
    * unchanged clipboard costs nothing on the wire.
    */
+  const warnedAboutClipboardSize = useRef(false);
   const pushClipboard = useCallback(
     async (force: boolean): Promise<"sent" | "unchanged" | "unreadable" | "failed"> => {
+      if (isBoundary && !session.boundaryClipboard) {
+        warnedAboutClipboardSize.current = false;
+        if (force) push("warning", t("session.clipboardNeedsPermission"));
+        return "unchanged";
+      }
       const text = await readClipboard();
       if (text === null) return "unreadable";
+      if (isBoundary && (text.length > 8192
+        || new TextEncoder().encode(JSON.stringify({ Clipboard: text })).length > 8192)) {
+        if (force || !warnedAboutClipboardSize.current) push("warning", t("session.clipboardTooLong"));
+        warnedAboutClipboardSize.current = true;
+        return "failed";
+      }
+      warnedAboutClipboardSize.current = false;
+      lastLocalSeenRef.current = text;
       // Await the enqueue: the paste-chord sync (SessionInput.deferForPaste)
       // relies on this resolving only once the text is ordered ahead of any
       // keystroke sent after it.
@@ -1240,7 +1444,7 @@ function SessionView({
         return "failed";
       }
     },
-    [session, clipboardEcho, push, t],
+    [session, isBoundary, clipboardEcho, push, t],
   );
 
   /**
@@ -1276,7 +1480,7 @@ function SessionView({
     if (clipboardReady) clipboardEcho.connected();
   }, [clipboardReady, clipboardEcho]);
   useEffect(() => {
-    if (!clipboardReady || !owns) return;
+    if (!clipboardReady || !owns || isBoundary) return;
     const sync = (): void => {
       if (!readBoolPref(PREF_CLIPBOARD_AUTO, true)) return;
       if (!readBoolPref(PREF_CLIPBOARD_ON_FOCUS, true)) return;
@@ -1287,7 +1491,36 @@ function SessionView({
     sync();
     window.addEventListener("focus", sync);
     return () => window.removeEventListener("focus", sync);
-  }, [clipboardReady, owns]);
+  }, [clipboardReady, owns, isBoundary]);
+
+  // The library can delete the machine under a live session. The window keeps
+  // running (it captured the address at connect time), but the person must
+  // know the profile and its saved password are gone before the next
+  // reconnect asks for a password they believe is stored.
+  useEffect(() => {
+    const profileId = params.profileId;
+    if (!profileId) return;
+    const notify = { push, t, disconnect: session.disconnect };
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    void safeListen<{ hostId?: string; deleted?: boolean }>("hosts://changed", (ev) => {
+      if (cancelled) return;
+      if (ev.deleted && ev.hostId === profileId) {
+        notify.push("warning", notify.t("session.hostDeleted"), {
+          label: notify.t("session.hostDeletedClose"),
+          run: () => guardEndRef.current(notify.disconnect),
+        });
+      }
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [params.profileId]);
 
   // Bell: brief visual pulse via toast
   useEffect(() => {
@@ -1333,11 +1566,11 @@ function SessionView({
     // A session that never rendered a real frame (auth cancelled, connection
     // failed at the handshake) still has a texture, it is just blank. Storing
     // it would overwrite a perfectly good tile picture with a black rectangle.
-    if (!rendererRef.current?.hasFrame()) return false;
-    const frame = rendererRef.current?.readFramebufferRGBA();
+    const renderer = rendererRef.current;
+    if (!renderer?.hasFrame()) return false;
+    const frame = renderer.readPreviewRGBA(THUMBNAIL_MAX_WIDTH, THUMBNAIL_MAX_HEIGHT);
     if (!frame) return false;
-    await sessionRef.current.captureThumbnail(frame.width, frame.height, frame.pixels);
-    return true;
+    return sessionRef.current.captureThumbnail(frame.width, frame.height, frame.pixels);
   }, []);
 
   // Debounced to once per session: the settle timer is armed by the first
@@ -1345,7 +1578,7 @@ function SessionView({
   // reconnect) cannot turn into a PNG encode per frame.
   const settledCapture = useRef(false);
   useEffect(() => {
-    if (session.state.state !== "connected") return;
+    if (session.state.state !== "connected" || !owns) return;
     if (settledCapture.current) return;
     // A connection can be up before its first picture is: a Boundary screen
     // over a slow uplink takes seconds. Trying once and giving up left those
@@ -1422,12 +1655,14 @@ function SessionView({
       .then(({ getCurrentWindow }) => {
         const win = getCurrentWindow();
         return win.onCloseRequested((event) => {
-          if (closingWindow) return; // already on the way out, let it close
-          closingWindow = true;
+          if (closingWindow) return;
           event.preventDefault();
-          return Promise.race([captureOnExit(), delay(CAPTURE_CLOSE_BUDGET_MS)])
-            .catch(() => undefined)
-            .then(() => closeSessionWindow(params.sessionId));
+          guardEndRef.current(() => {
+            closingWindow = true;
+            void Promise.race([captureOnExit(), delay(CAPTURE_CLOSE_BUDGET_MS)])
+              .catch(() => undefined)
+              .then(() => closeSessionWindow(params.sessionId));
+          });
         });
       })
       .then((fn) => {
@@ -1455,14 +1690,33 @@ function SessionView({
   // Kept mounted whenever SFTP is usable so drag-and-drop uploads and their
   // progress events keep working with the panel closed (PRD/08 §3.1:
   // "transfers continue while the user keeps working in the session").
-  const files = useFiles(params.sessionId ?? "", sshAvailable === true);
+  const filesAvailable = isBoundary
+    ? session.state.state === "connected" && session.boundaryFiles
+    : sshAvailable;
+  const files = useFiles(params.sessionId ?? "", filesAvailable === true, isBoundary, params.profileId ?? null);
+  const endingTransfers = endAction && isBoundary && params.profileId
+    ? files.transfers.filter((row) => row.state === "queued" || row.state === "running" || row.state === "interrupted")
+    : [];
+  const endingRecovery = endingTransfers.length ? files.recoveryStatus(endingTransfers) : null;
+  const reconnectFileQueue = isBoundary && (files.active.length > 0 ||
+    files.transfers.some((row) => row.state === "interrupted"));
   const filesRef = useRef(files);
   filesRef.current = files;
+  guardEndRef.current = (action) => {
+    const finish = (keepCheckpoints = false) => {
+      const transfers = filesRef.current;
+      if (transfers.conn.state !== "idle" || reconnectFileQueue || transfers.active.length || transfers.hasPendingRequest()) {
+        void transfers.disconnect(keepCheckpoints).finally(action);
+      } else action();
+    };
+    if (files.active.length || files.hasPendingRequest() || (params.profileId && reconnectFileQueue)) setEndAction(() => finish);
+    else finish();
+  };
 
   // Capability probe (PRD/08 §2.1), quiet: a closed port is the normal case
   // for a Windows box without OpenSSH Server, not an error worth a toast.
   useEffect(() => {
-    if (!params.address || session.state.state !== "connected") return;
+    if (isBoundary || !params.address || session.state.state !== "connected") return;
     let cancelled = false;
     void filesProbe(params.address, 22).then((ok) => {
       if (!cancelled) setSshAvailable(ok);
@@ -1471,7 +1725,7 @@ function SessionView({
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [params.address, session.state.state]);
+  }, [isBoundary, params.address, session.state.state]);
 
   /** Where a drop lands: whatever the remote pane shows, else the remote home. */
   const dropDir = useCallback((): string => {
@@ -1484,7 +1738,7 @@ function SessionView({
   /** Open the sidecar on demand; safe to call repeatedly. */
   const ensureFilesConnected = useCallback((): void => {
     const api = filesRef.current;
-    if (!params.address) return;
+    if (!filesAvailable || !params.address) return;
     if (api.conn.state !== "idle" && api.conn.state !== "error") return;
     void api.connect({
       host: params.address,
@@ -1495,11 +1749,21 @@ function SessionView({
       auth: "stored",
       profileId: params.profileId,
     });
-  }, [params.address, params.profileId]);
+  }, [filesAvailable, params.address, params.profileId]);
 
   useEffect(() => {
-    if (filesOpen) ensureFilesConnected();
-  }, [filesOpen, ensureFilesConnected]);
+    if (isBoundary && !filesAvailable) {
+      if (session.state.state === "connected") {
+        setFilesOpen(false);
+        setQuickFilesOpen(false);
+        if (filesRef.current.conn.state !== "idle") filesRef.current.disconnect();
+      } else if (filesRef.current.conn.state !== "idle") {
+        filesRef.current.suspend();
+      }
+    } else if (filesOpen || quickFilesOpen || reconnectFileQueue) {
+      ensureFilesConnected();
+    }
+  }, [isBoundary, filesAvailable, filesOpen, quickFilesOpen, ensureFilesConnected, session.state.state, reconnectFileQueue]);
 
   /**
    * Same host, same "same user as here" stored credential as the file
@@ -1551,7 +1815,7 @@ function SessionView({
   // means files go to the pane you last clicked in, which is also the only
   // reading of "here" the OS gives us anything to work with.
   useEffect(() => {
-    if (!inTauri() || sshAvailable !== true || !owns) return;
+    if (!inTauri() || filesAvailable !== true || !owns) return;
     let unlisten: (() => void) | undefined;
     let cancelled = false;
     void import("@tauri-apps/api/webview")
@@ -1569,8 +1833,9 @@ function SessionView({
               const paths = payload.paths ?? [];
               if (paths.length === 0) return;
               const target = dropDir();
-              void filesRef.current.upload(paths, target).then(() => {
-                push("info", t("session.sendingFiles", { count: paths.length, target }));
+              void filesRef.current.upload(paths, target).then((queued) => {
+                if (queued) push("info", t("session.sendingFiles", { count: paths.length, target }));
+                else setQuickFilesOpen(true);
               });
               break;
             }
@@ -1589,7 +1854,7 @@ function SessionView({
       cancelled = true;
       unlisten?.();
     };
-  }, [sshAvailable, owns, ensureFilesConnected, dropDir, push]);
+  }, [filesAvailable, owns, ensureFilesConnected, dropDir, push]);
 
   // ------------------------------------------------------------- actions
 
@@ -1603,7 +1868,7 @@ function SessionView({
       sessionRef.current.disconnect();
     });
   }, [captureOnExit]);
-  disconnectRef.current = disconnectWithThumbnail;
+  disconnectRef.current = () => guardEndRef.current(disconnectWithThumbnail);
 
   /**
    * The menu bar has to go with it, which is why this goes through the backend
@@ -1769,9 +2034,14 @@ function SessionView({
   }, [pushClipboard, push]);
 
   const changeQuality = useCallback((q: QualityPreset): void => {
+    if (isBoundary && (sessionRef.current.state.state !== "connected" || !sessionRef.current.boundaryScreenQuality)) {
+      push("info", t(sessionRef.current.state.state === "connected"
+        ? "session.boundaryQualityUnsupported" : "session.boundaryQualityWaiting"));
+      return;
+    }
     setQualityState(q);
     sessionRef.current.setQuality(q);
-  }, []);
+  }, [isBoundary, push, t]);
 
   /** Step the zoom, for the menu, which has no slider to drag. */
   const zoomBy = useCallback((factor: number): void => {
@@ -1910,7 +2180,7 @@ function SessionView({
         void clipboardSend();
         break;
       case "menu:files":
-        if (sshAvailable === true) setFilesOpen(true);
+        if (filesAvailable === true) setFilesOpen(true);
         break;
       case "menu:screenshot":
         void screenshot();
@@ -1961,7 +2231,7 @@ function SessionView({
       alwaysRefresh,
       zoomLocked,
       edgePan,
-      filesAvailable: sshAvailable === true,
+      filesAvailable: filesAvailable === true,
       layoutKnown,
       displays: orderedDisplays.map((o, i) => ({ id: o.id, label: displayLabel(o, i) })),
       displayId,
@@ -1981,7 +2251,7 @@ function SessionView({
       alwaysRefresh,
       zoomLocked,
       edgePan,
-      sshAvailable,
+      filesAvailable,
       layoutKnown,
       orderedDisplays,
       displayId,
@@ -2005,16 +2275,43 @@ function SessionView({
   // once more.
   useEffect(() => {
     if (!owns) return;
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
-    void safeListen<null>("menu://relabel", () => pushMenuRef.current()).then((fn) => {
-      unlisten = fn;
+    void safeListen<null>("menu://relabel", () => {
+      if (!cancelled) pushMenuRef.current();
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
     });
-    return () => unlisten?.();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
   }, [owns]);
 
   // ------------------------------------------------------------- render
 
   const st = session.state;
+  const lastMeasurements = useRef({
+    quality: session.connectionQuality,
+    stats: session.stats,
+    size: remoteSize,
+  });
+  useEffect(() => {
+    if (connected) {
+      lastMeasurements.current = { quality: session.connectionQuality, stats: session.stats, size: remoteSize };
+    }
+  }, [connected, session.connectionQuality, session.stats, remoteSize]);
+
+  const copyDiagnostics = (): void => {
+    const measurements = connected
+      ? { quality: session.connectionQuality, stats: session.stats, size: remoteSize }
+      : lastMeasurements.current;
+    void writeClipboard(sessionReport({
+      ...measurements, protocol: params.protocol, state: st, localOffline,
+    })).then((copied) => push(copied ? "success" : "warning",
+      t(copied ? "session.diagnosticsCopied" : "session.diagnosticsCopyFailed")));
+  };
 
   // Escape dismisses a terminal session window.
   //
@@ -2072,10 +2369,14 @@ function SessionView({
           protocol={params.protocol}
           state={st}
           stats={session.stats}
-          queueStats={rendererRef.current?.getQueueStats() ?? null}
+          connectionQuality={session.connectionQuality}
+          localOffline={localOffline}
+          connectionInfoOpen={connectionInfoOpen}
+          onConnectionInfo={() => setConnectionInfoOpen(true)}
           scalingMode={scalingMode}
           zoom={zoom}
           quality={quality}
+          boundaryScreenQuality={session.boundaryScreenQuality}
           bwLevels={bwLevels}
           passthrough={passthrough}
           captureStatus={capture}
@@ -2105,8 +2406,28 @@ function SessionView({
           onCapturePermission={() => setShowCaptureHelp(true)}
           onSendCombo={sendCombo}
           onClipboardSend={() => void clipboardSend()}
-          onFiles={() => setFilesOpen(true)}
-          filesAvailable={sshAvailable}
+          clipboardAvailable={!isBoundary || session.boundaryClipboard}
+          boundaryFiles={isBoundary}
+          onFiles={() => { if (!filesOpen) setQuickFilesOpen(true); }}
+          activeTransfers={files.active.length}
+          hostViewOnly={isBoundary && session.boundaryControl === false}
+          audio={{
+            available: session.state.state === "connected" && (isBoundary ? session.boundaryAudio : session.audioReady),
+            muted: audioMuted,
+            busy: audioBusy,
+            onToggle: () => {
+              if (audioBusy || !params.sessionId) return;
+              setAudioBusy(true);
+              void mustInvoke("set_session_audio_muted", { sessionId: params.sessionId, muted: !audioMuted })
+                .then(() => setAudioMuted(!audioMuted))
+                .catch((err) => {
+                  console.warn("set_session_audio_muted failed", describeError(err));
+                  push("danger", t("session.audioMuteFailed"));
+                })
+                .finally(() => setAudioBusy(false));
+            },
+          }}
+          filesAvailable={filesAvailable}
           onTerminal={openTerminal}
           terminalAvailable={sshAvailable}
           onFullscreen={() => void toggleFullscreen()}
@@ -2115,7 +2436,7 @@ function SessionView({
           onRefresh={session.refreshScreen}
           alwaysRefresh={alwaysRefresh}
           onAlwaysRefresh={toggleAlwaysRefresh}
-          onDisconnect={disconnectWithThumbnail}
+          onDisconnect={() => disconnectRef.current?.()}
         />
       ) : null}
 
@@ -2126,8 +2447,18 @@ function SessionView({
       {connectionInfoOpen ? (
         <Dialog title={t("session.connectionInfo")} onClose={() => setConnectionInfoOpen(false)} width={360}>
           <div className="p-4">
-            <SessionStatusDetails stats={session.stats} desktopName={session.desktopName} />
-            <div className="mt-4 flex justify-end">
+            <SessionStatusDetails
+              stats={session.stats}
+              queueStats={rendererRef.current?.getQueueStats() ?? null}
+              connectionQuality={session.connectionQuality}
+              localOffline={localOffline}
+              desktopName={sessionTitle}
+              pictureSize={connected ? remoteSize : null}
+            />
+            <div className="mt-4 flex flex-wrap justify-end gap-2">
+              <button type="button" className="btn-secondary" onClick={copyDiagnostics}>
+                {t("session.copyDiagnostics")}
+              </button>
               <button
                 type="button"
                 data-autofocus
@@ -2139,6 +2470,16 @@ function SessionView({
             </div>
           </div>
         </Dialog>
+      ) : null}
+
+      {connected && !localOffline && networkWeak ? (
+        <div className="absolute bottom-14 start-3 z-10 max-w-[calc(100%-1.5rem)] rounded-md border border-subtle bg-raised px-3 py-2 text-xs shadow-(--shadow-pop)">
+          <span className="text-warning" role="status">{t(screenDeliverySlow
+            ? "session.pictureDelayed" : "session.connectionUnstable")}</span>
+          <button type="button" className="ms-2 text-accent underline" onClick={() => setConnectionInfoOpen(true)}>
+            {t("session.networkDetails")}
+          </button>
+        </div>
       ) : null}
 
       {showConnecting ? <ConnectingOverlay state={st} name={session.desktopName} /> : null}
@@ -2153,8 +2494,10 @@ function SessionView({
           attempt={st.attempt}
           nextRetryMs={st.next_retry_ms}
           reason={st.reason}
+          symbol={st.symbol}
           onRetryNow={session.reconnectNow}
-          onDisconnect={session.disconnect}
+          onDisconnect={() => guardEndRef.current(session.disconnect)}
+          onCopyDiagnostics={copyDiagnostics}
         />
       ) : null}
 
@@ -2179,9 +2522,13 @@ function SessionView({
                 }
               : null
           }
-          onReconnect={session.retryConnect}
+          onReconnect={(options) => {
+            if (isBoundary && options?.reprompt) setRetryPassword("");
+            else session.retryConnect(options);
+          }}
           onNewInvitation={() => setReinviteOpen(true)}
           onClose={dismiss}
+          onCopyDiagnostics={copyDiagnostics}
         />
       ) : null}
 
@@ -2191,6 +2538,27 @@ function SessionView({
         it belonged to is over and stays over — nothing here redials the
         spent code; a new one opens its own window, like any connect.
       */}
+      {retryPassword !== null && st.state === "disconnected" && (
+        <Dialog title={t("support.unattendedPassword")} width={420}
+          onClose={() => setRetryPassword(null)} initialFocusSelector="#boundary-retry-password">
+          <form className="space-y-3" onSubmit={(event) => {
+            event.preventDefault();
+            if (!retryPassword) return;
+            session.retryConnect({ reprompt: true, boundaryPassword: retryPassword });
+            setRetryPassword(null);
+          }}>
+            <label htmlFor="boundary-retry-password" className="block text-sm">{t("support.unattendedPassword")}</label>
+            <input id="boundary-retry-password" className="field" type="password" autoComplete="off"
+              maxLength={1024} required value={retryPassword} onChange={(event) => setRetryPassword(event.target.value)} />
+            <p className="text-xs text-secondary">{t("support.sessionPasswordHint")}</p>
+            <div className="flex flex-wrap justify-end gap-2">
+              <button type="button" className="btn-secondary" onClick={() => setRetryPassword(null)}>{t("support.cancel")}</button>
+              <button type="submit" className="btn-primary" disabled={!retryPassword}>{t("overlay.reconnect")}</button>
+            </div>
+          </form>
+        </Dialog>
+      )}
+
       {reinviteOpen ? (
         <HostsProvider>
           <BoundaryConnect
@@ -2220,22 +2588,73 @@ function SessionView({
         />
       ) : null}
 
-      {filesOpen ? (
+      {endAction && (
+        <Dialog title={t("session.endTransferTitle")} width={440} danger onClose={() => setEndAction(null)}
+          initialFocusSelector="#keep-file-session">
+          <p className="text-sm text-secondary">{t("session.endTransferHint")}</p>
+          {endingTransfers.length > 0 && (
+            <ul tabIndex={0} className="mt-3 max-h-40 space-y-2 overflow-y-auto rounded-md border border-subtle p-2 text-xs"
+              aria-label={t("session.endTransferRecovery")}>
+              {endingTransfers.map((row) => {
+                const status = endingRecovery?.get(row.id);
+                return (
+                  <li key={row.id} className="break-words">
+                    <bdi className="block font-medium text-primary">{row.name || t("session.pendingTransfer")}</bdi>
+                    <span className={status === "queueUnavailable" || status === "checkpointUnavailable"
+                      ? "text-warning" : "text-secondary"}>
+                      {status && t(`files.recovery.${status}`)}
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+          <div className="mt-4 flex flex-wrap justify-end gap-2">
+            <button id="keep-file-session" type="button" className="btn-primary" onClick={() => setEndAction(null)}>
+              {t("session.keepTransferring")}
+            </button>
+            {endingTransfers.some((row) => endingRecovery?.get(row.id) !== "queueUnavailable") ? (
+              <button type="button" className="btn-secondary" onClick={() => {
+                setEndAction(null);
+                endAction(true);
+              }}>
+                {t("session.endKeepCheckpoints")}
+              </button>
+            ) : null}
+            <button type="button" className="btn-secondary text-danger" onClick={() => {
+              setEndAction(null);
+              endAction();
+            }}>
+              {t("session.endTransferConfirm")}
+            </button>
+          </div>
+        </Dialog>
+      )}
+
+      {quickFilesOpen && (!isBoundary || filesAvailable) && (
+        <QuickFilePanel files={files} host={sessionTitle} paused={endAction !== null} onClose={() => setQuickFilesOpen(false)}
+          onManage={() => { setQuickFilesOpen(false); setFilesOpen(true); }} />
+      )}
+
+      {!endAction && filesOpen && (!isBoundary || filesAvailable) ? (
         <FilePanel
           files={files}
-          hostName={session.desktopName}
+          hostName={sessionTitle}
+          allowFolderTransfers={!isBoundary}
           onClose={() => setFilesOpen(false)}
         />
       ) : null}
 
       {terminalWindow !== null ? (
-        <SshTerminal
-          sessionId={params.sessionId ?? ""}
-          windowLabel={terminalWindow}
-          config={sshTerminalConfig}
-          hostName={session.desktopName}
-          onClose={() => setTerminalWindow(null)}
-        />
+        <Suspense fallback={<TerminalLoading />}>
+          <SshTerminal
+            sessionId={params.sessionId ?? ""}
+            windowLabel={terminalWindow}
+            config={sshTerminalConfig}
+            hostName={session.desktopName}
+            onClose={() => setTerminalWindow(null)}
+          />
+        </Suspense>
       ) : null}
 
       {dropCount !== null ? (

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  OVERFLOW_BUTTON_PX,
   TOOLBAR_COLLAPSE_ORDER,
   TOOLBAR_GROUPS,
   TOOLBAR_MENU_GROUPS,
@@ -121,4 +122,11 @@ describe("which toolbar groups fold", () => {
       expect(TOOLBAR_COLLAPSE_ORDER.indexOf(id)).toBeLessThan(3);
     }
   });
+});
+
+it("reserves room for a persistent More button before folding controls", () => {
+  const widths = measuredWidths();
+  expect(collapseToolbarGroups(widths, fullBarWidth())).toEqual(new Set());
+  expect(collapseToolbarGroups(widths, fullBarWidth(), true).size).toBeGreaterThan(0);
+  expect(collapseToolbarGroups(widths, fullBarWidth() + OVERFLOW_BUTTON_PX, true).size).toBe(0);
 });

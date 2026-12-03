@@ -27,6 +27,7 @@
  * parser's.
  */
 
+import { normalizeDeviceNumber } from "./help";
 import { DEFAULT_PORT, type ProtocolKind } from "./types";
 import type { Translate } from "./i18n";
 
@@ -417,9 +418,7 @@ export function presetProtocol(target: { port: number }): ProtocolKind {
 }
 
 export function compactDeviceNumber(input: string): string {
-  const trimmed = input.trim();
-  const compact = trimmed.replace(/[\s.-]/g, "");
-  return /^[\d\s.-]+$/.test(trimmed) && /^\d{9}$/.test(compact) ? compact : input;
+  return normalizeDeviceNumber(input) ?? input;
 }
 
 /**

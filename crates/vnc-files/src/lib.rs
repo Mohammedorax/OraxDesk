@@ -53,15 +53,13 @@ pub mod queue;
 pub mod session;
 pub mod transfer;
 
-pub use config::{
-    canonical_host, host_port, resolver_host, FileTransferConfig, SshAuth, SshConfig,
-    DEFAULT_SSH_PORT,
-};
+pub use config::{FileTransferConfig, DEFAULT_SSH_PORT};
 pub use error::{Error, Result};
 pub use queue::{TransferQueue, MAX_CONCURRENT_TRANSFERS};
 pub use session::{FileWindow, RemoteEntry, SftpSession};
 pub use ssh_transport::{
-    probe_ssh, HostKeyDecision, HostKeyPin, HostKeyStore, HostKeyVerifier, SshTunnel, TunnelStream,
+    probe_ssh, HostKeyDecision, HostKeyPin, HostKeyStore, HostKeyVerifier, SshAuth, SshConfig,
+    SshTunnel, TunnelStream,
 };
 pub use transfer::{
     eta_secs, ConflictOutcome, ConflictPolicy, Direction, TransferEvent, TransferPlan,

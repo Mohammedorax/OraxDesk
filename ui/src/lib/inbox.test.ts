@@ -25,12 +25,17 @@ describe("normalizeInboxNumber", () => {
     expect(normalizeInboxNumber("250739098")).toBe("250739098");
   });
 
-  it("ignores the spaces and dashes a number is read out with", () => {
+  it("ignores the spaces, dashes, dots and bidi marks a number is read out with", () => {
     // A number arrives over the phone with a space in it, and a person who
-    // writes it down may write a dash. Neither is a different number.
+    // writes it down may write a dot or a dash. The help flow already accepts
+    // those and Arabic digits; the inbox must agree or the same number is
+    // valid in one dialog and refused in the other.
     expect(normalizeInboxNumber("250 739 098")).toBe("250739098");
     expect(normalizeInboxNumber("250-739-098")).toBe("250739098");
+    expect(normalizeInboxNumber("250.739.098")).toBe("250739098");
+    expect(normalizeInboxNumber("\u200e250739098\u200f")).toBe("250739098");
     expect(normalizeInboxNumber("  250739098  ")).toBe("250739098");
+    expect(normalizeInboxNumber("٢٥٠٧٣٩٠٩٨")).toBe("250739098");
   });
 
   it("refuses anything that is not nine digits", () => {

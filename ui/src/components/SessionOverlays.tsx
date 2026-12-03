@@ -11,9 +11,11 @@
  */
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { authMethodLabel } from "../hooks/useSession";
-import { diagnose, INVITATION_SPENT, isAuthFailure, opensSecuritySettings } from "../lib/diagnose";
+import { diagnoseConnection, INVITATION_SPENT, isAuthFailure, opensSecuritySettings } from "../lib/diagnose";
+import { useLocalOffline } from "../hooks/useLocalOffline";
 import { useT, type Translate } from "../lib/i18n";
 import type { SessionState } from "../lib/types";
+import { usePaneVisible } from "./Pane";
 
 // -------------------------------------------------------- connecting overlay
 
@@ -49,6 +51,10 @@ function stageLabel(t: Translate, st: SessionState): string {
     case "connecting":
       return t("overlay.stageConnecting");
     case "authenticating":
+      if (st.method === "Waiting for the person to approve sharing") return t("overlay.boundaryWaitingApproval");
+      if (st.method === "Finding the computer") return t("overlay.boundaryFinding");
+      if (st.method === "Checking authorization on the remote computer") return t("overlay.boundaryChecking");
+      if (st.method === "Connecting to the person needing help") return t("overlay.stageConnecting");
       // The wire value is a stable identifier, so the copy is the UI's own.
       // An unrecognised one comes back verbatim rather than as a blank.
       return `${t("overlay.stageAuthenticating")} (${authMethodLabel(st.method)})`;
@@ -61,6 +67,7 @@ function stageLabel(t: Translate, st: SessionState): string {
 
 export function ConnectingOverlay({ state, name }: { state: SessionState; name: string }): ReactNode {
   const t = useT();
+  const localOffline = useLocalOffline();
   const idx = STAGES.indexOf(state.state as (typeof STAGES)[number]);
   /**
    * How long the connection has been trying.
@@ -74,22 +81,27 @@ export function ConnectingOverlay({ state, name }: { state: SessionState; name: 
     setSlow(false);
     const timer = window.setTimeout(() => setSlow(true), SLOW_CONNECT_MS);
     return () => window.clearTimeout(timer);
-  }, [state.state]);
+  }, [state.state, state.state === "authenticating" ? state.method : null]);
+  const hint = localOffline ? "diagnose.localOffline"
+    : state.state === "authenticating" && state.method === "Waiting for the person to approve sharing"
+      ? "overlay.askHostToApprove"
+      : slow ? (state.state === "resolving" ? "overlay.slowResolving" : "overlay.stillTrying")
+      : null;
   return (
-    <div className="absolute inset-0 flex items-center justify-center bg-canvas" role="status" aria-live="polite">
-      <div className="w-80 rounded-lg border border-subtle bg-surface p-5 shadow-(--shadow-pop)">
+    <div className="absolute inset-0 flex items-center justify-center bg-canvas" role="status" aria-live="polite" aria-atomic="true">
+      <div className="w-80 max-w-[calc(100%-1rem)] rounded-lg border border-subtle bg-surface p-5 shadow-(--shadow-pop)">
         <p className="mb-3 text-sm font-medium text-primary">
           {t("library.connectingTo", { address: name })}
         </p>
         <ol className="space-y-1.5">
           {STAGES.map((s, i) => (
-            <li key={s} className="flex items-center gap-2 text-xs">
+            <li key={s} aria-current={i === idx ? "step" : undefined} className="flex items-center gap-2 text-xs">
               <span
                 className={
                   i < idx
                     ? "h-1.5 w-1.5 rounded-full bg-success"
                     : i === idx
-                      ? "h-1.5 w-1.5 animate-pulse rounded-full bg-accent"
+                      ? "h-1.5 w-1.5 motion-safe:animate-pulse rounded-full bg-accent"
                       : "h-1.5 w-1.5 rounded-full bg-inset"
                 }
               />
@@ -99,9 +111,9 @@ export function ConnectingOverlay({ state, name }: { state: SessionState; name: 
             </li>
           ))}
         </ol>
-        {slow ? (
+        {hint ? (
           <p className="mt-3 border-t border-subtle pt-3 text-xs text-secondary">
-            {t("overlay.stillTrying")}
+            {t(hint)}
           </p>
         ) : null}
       </div>
@@ -116,18 +128,28 @@ export function ReconnectOverlay({
   attempt,
   nextRetryMs,
   reason,
+  symbol,
   onRetryNow,
   onDisconnect,
+  onCopyDiagnostics,
 }: {
   name: string;
   attempt: number;
   nextRetryMs: number;
   reason: string;
+  symbol?: string;
   onRetryNow: () => void;
   onDisconnect: () => void;
+  onCopyDiagnostics?: () => void;
 }): ReactNode {
   const t = useT();
+  const localOffline = useLocalOffline();
+  const owns = usePaneVisible();
+  const retryButton = useRef<HTMLButtonElement>(null);
   const [remaining, setRemaining] = useState(nextRetryMs);
+  useEffect(() => {
+    if (owns) retryButton.current?.focus();
+  }, [owns]);
   useEffect(() => {
     setRemaining(nextRetryMs);
     const started = performance.now();
@@ -140,28 +162,39 @@ export function ReconnectOverlay({
   }, [nextRetryMs, attempt]);
 
   const secs = Math.ceil(remaining / 1000);
+  const diagnosis = diagnoseConnection(reason, symbol, localOffline);
 
   // Translucent scrim OVER the last known frame, never a blank screen.
   return (
-    <div
-      className="fade-in absolute inset-0 z-20 flex items-center justify-center bg-scrim"
-      role="alert"
-      aria-live="assertive"
-    >
-      <div className="w-96 max-w-[calc(100vw-32px)] rounded-lg border border-subtle bg-raised p-5 shadow-(--shadow-pop)">
+    <div className="fade-in absolute inset-0 z-20 flex items-center justify-center bg-scrim px-4">
+      <div
+        role="dialog"
+        aria-label={t("overlay.reconnectingTo", { name, attempt })}
+        className="w-96 min-w-0 max-h-full overflow-y-auto rounded-lg border border-subtle bg-raised p-5 shadow-(--shadow-pop)"
+      >
         <div className="mb-1 overflow-hidden rounded-pill bg-inset">
           <div className="indeterminate-bar h-0.5 w-1/3 bg-accent" />
         </div>
-        <p className="mt-3 text-sm font-medium text-primary">
-          {t("overlay.reconnectingTo", { name, attempt })}
-          {secs > 0 ? t("overlay.retryingIn", { secs }) : t("overlay.retryingNow")}
+        <p className="mt-3 break-words text-sm font-medium text-primary">
+          <span role="status">{t("overlay.reconnectingTo", { name, attempt })}</span>
+          <span aria-hidden="true">
+            {secs > 0 ? t("overlay.retryingIn", { secs }) : t("overlay.retryingNow")}
+          </span>
         </p>
-        {reason ? <p className="mt-1 text-xs text-secondary">{reason}</p> : null}
-        <div className="mt-4 flex justify-end gap-2.5">
+        {reason || symbol || localOffline ? (
+          <p className="mt-1 break-words text-xs text-secondary" role="status">
+            {t(diagnosis.key === "diagnose.endedWith" ? "overlay.connectionInterrupted" : diagnosis.key, diagnosis.args)}
+          </p>
+        ) : null}
+        {diagnosis.key === "diagnose.endedWith" ? <TechnicalDetails reason={reason} /> : null}
+        <div className="mt-4 flex flex-wrap justify-end gap-2.5">
+          {onCopyDiagnostics ? <button type="button" className="btn-secondary" onClick={onCopyDiagnostics}>
+            {t("session.copyDiagnostics")}
+          </button> : null}
           <button type="button" className="btn-secondary" onClick={onDisconnect}>
             {t("overlay.disconnect")}
           </button>
-          <button type="button" className="btn-primary" onClick={onRetryNow}>
+          <button ref={retryButton} type="button" className="btn-primary" onClick={onRetryNow}>
             {t("overlay.retryNow")}
           </button>
         </div>
@@ -187,6 +220,7 @@ export function DisconnectedOverlay({
   onReconnect,
   onNewInvitation,
   onClose,
+  onCopyDiagnostics,
 }: {
   name: string;
   reason: string;
@@ -205,23 +239,29 @@ export function DisconnectedOverlay({
    */
   onNewInvitation?: (() => void) | null;
   onClose: () => void;
+  onCopyDiagnostics?: () => void;
 }): ReactNode {
   const t = useT();
+  const localOffline = useLocalOffline();
   const panelRef = useRef<HTMLDivElement>(null);
+  const owns = usePaneVisible();
   // Move focus off the canvas: it keeps Enter/Space on the default action and
   // takes the keystrokes out of the remote input hook's reach.
   useEffect(() => {
+    if (!owns) return;
     const el = panelRef.current;
     (el?.querySelector<HTMLElement>("[data-autofocus]") ??
       el?.querySelector<HTMLElement>("button"))?.focus();
-  }, []);
+  }, [owns]);
 
   const text = typeof reason === "string" ? reason : "";
   const authFailure = isAuthFailure(text, symbol);
+  const diagnosis = diagnoseConnection(reason, symbol, localOffline);
   const securityFix = opensSecuritySettings(text, symbol);
   // A spent invitation is never offered a reconnect: the code was single use
   // and is gone, so the only action that can lead anywhere is a NEW one.
   const spentInvitation = symbol === INVITATION_SPENT;
+  const invitationCause = spentInvitation ? diagnoseConnection(reason, undefined, localOffline) : null;
   // A rejected password is ALWAYS retryable from the user's side, whatever the
   // core said: `can_retry: false` means "do not reconnect automatically", not
   // "there is nothing this person can do". Offering only a Close button after
@@ -254,11 +294,15 @@ export function DisconnectedOverlay({
           {t("overlay.disconnectedFrom", { name })}
         </p>
         <p className="mt-2 text-sm break-words text-secondary" role="alert">
-          {(() => {
-            const diagnosis = diagnose(reason, symbol);
-            return t(diagnosis.key, diagnosis.args);
-          })()}
+          {t(diagnosis.key === "diagnose.endedWith" ? "diagnose.ended" : diagnosis.key, diagnosis.args)}
         </p>
+        {diagnosis.key === "diagnose.endedWith" ? <TechnicalDetails reason={reason} /> : null}
+        {invitationCause?.key === "diagnose.endedWith" ? <TechnicalDetails reason={reason} />
+          : invitationCause && invitationCause.key !== "diagnose.ended" ? (
+            <p className="mt-1.5 break-words text-xs text-secondary">
+              {t(invitationCause.key, invitationCause.args)}
+            </p>
+          ) : null}
         {authFailure ? (
           <p className="mt-1.5 text-xs text-tertiary">
             {t("overlay.reconnectAsksPassword")}
@@ -286,6 +330,9 @@ export function DisconnectedOverlay({
           )
         ) : null}
         <div className="mt-4 flex flex-wrap justify-end gap-2.5">
+          {onCopyDiagnostics ? <button type="button" className="btn-secondary" onClick={onCopyDiagnostics}>
+            {t("session.copyDiagnostics")}
+          </button> : null}
           <button type="button" className="btn-secondary" onClick={onClose}>
             {t("about.close")}
           </button>
@@ -318,5 +365,15 @@ export function DisconnectedOverlay({
         <p className="mt-2 text-end text-2xs text-tertiary">{t("overlay.pressEsc")}</p>
       </div>
     </div>
+  );
+}
+
+function TechnicalDetails({ reason }: { reason: string }): ReactNode {
+  const t = useT();
+  return (
+    <details className="mt-2 text-xs text-secondary">
+      <summary className="cursor-pointer">{t("overlay.technicalDetails")}</summary>
+      <p dir="auto" className="mt-1 break-words">{reason}</p>
+    </details>
   );
 }

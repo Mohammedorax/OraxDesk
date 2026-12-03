@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-session-presentation"
+description = "Enables the set_session_presentation command without any pre-configured scope."
+commands.allow = ["set_session_presentation"]
+
+[[permission]]
+identifier = "deny-set-session-presentation"
+description = "Denies the set_session_presentation command without any pre-configured scope."
+commands.deny = ["set_session_presentation"]

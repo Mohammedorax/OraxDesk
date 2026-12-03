@@ -23,6 +23,15 @@
 //! interleaved RLE and planar decoders predict from the previously decoded
 //! scanline and a decoder writing its rows in reverse would predict from the
 //! wrong neighbour and produce a picture that looks almost right.
+//!
+//! # What is deliberately not pooled
+//!
+//! The decoded pixel `Vec` is allocated once per rectangle and moved straight
+//! into `bytes::Bytes` in [`RectPayload::Rgba`], with no copy. The rectangle
+//! vector that carries it belongs to the event. Pooling either would need a
+//! return path from the shell and would change the public event contract
+//! (`docs/PERFORMANCE.md`); the scratch buffers and the clipped-image work are
+//! reused here instead.
 
 use rdp_codecs::{planar, rle, uncompressed, DstView, OutFormat, Palette, PixelFormat, RowOrder};
 use rdp_pdu::update::{
@@ -140,17 +149,24 @@ impl Graphics {
     ///
     /// [`RdpError::Protocol`] when a codec refuses the bitstream, which names
     /// the codec and the geometry and never the bytes.
-    pub fn bitmap_update(&mut self, update: &BitmapUpdate<'_>) -> Result<(Vec<DecodedRect>, Rect)> {
-        let mut rects = Vec::with_capacity(update.rectangles.len());
+    /// Decoded rectangles are appended to `out`, which the caller already owns
+    /// for the whole PDU: a bitmap update used to allocate its own vector and
+    /// have the run loop immediately drain it into another one.
+    pub fn bitmap_update(
+        &mut self,
+        update: &BitmapUpdate<'_>,
+        out: &mut Vec<DecodedRect>,
+    ) -> Result<Rect> {
+        out.reserve(update.rectangles.len());
         let mut damage = Rect::new(0, 0, 0, 0);
         for data in &update.rectangles {
             let Some(decoded) = self.bitmap_rect(data)? else {
                 continue;
             };
             damage = damage.union(&decoded.rect);
-            rects.push(decoded);
+            out.push(decoded);
         }
-        Ok((rects, damage))
+        Ok(damage)
     }
 
     /// One `TS_BITMAP_DATA`, or `None` when it does not belong on this
@@ -207,11 +223,10 @@ impl Graphics {
         // top left, which is what every other client does and what makes the
         // common Windows case, a width rounded up to a multiple of four, come
         // out right.
-        let payload = if (data.width, data.height) == (dest_w, dest_h) {
-            pixels
-        } else {
-            crop_top_left(&pixels, data.width, dest_w, dest_h)
-        };
+        if (data.width, data.height) != (dest_w, dest_h) {
+            crop_top_left(&mut pixels, data.width, dest_w, dest_h);
+        }
+        let payload = pixels;
         Ok(Some(DecodedRect {
             rect,
             payload: RectPayload::Rgba(payload.into()),
@@ -356,24 +371,36 @@ pub fn union(rects: &[DecodedRect]) -> Rect {
         .fold(Rect::new(0, 0, 0, 0), |acc, r| acc.union(&r.rect))
 }
 
-/// Copy the top left `dest_w` by `dest_h` pixels out of a packed RGBA image
-/// `src_w` pixels wide.
-fn crop_top_left(pixels: &[u8], src_w: u16, dest_w: u16, dest_h: u16) -> Vec<u8> {
+/// Keep the top left `dest_w` by `dest_h` pixels of a packed RGBA image
+/// `src_w` pixels wide, in place.
+///
+/// Rows are moved from their wide-image offsets down to their tight-image
+/// offsets with `copy_within`. Source offsets only ever exceed the target of
+/// an earlier row, so no row is overwritten before it is read. The buffer's
+/// capacity is kept: a padded bitmap (Windows rounds width up to a multiple
+/// of four) used to cost a second full-size allocation per rectangle.
+fn crop_top_left(pixels: &mut Vec<u8>, src_w: u16, dest_w: u16, dest_h: u16) {
     let src_stride = usize::from(src_w) * DST_BPP;
     let dst_stride = usize::from(dest_w) * DST_BPP;
-    let mut out = Vec::with_capacity(dst_stride * usize::from(dest_h));
-    for y in 0..usize::from(dest_h) {
+    let rows = usize::from(dest_h);
+    if dst_stride == src_stride {
+        pixels.truncate(dst_stride * rows);
+        return;
+    }
+    for y in 0..rows {
         let at = y * src_stride;
-        match pixels.get(at..at + dst_stride) {
-            Some(row) => out.extend_from_slice(row),
-            // Cannot happen: the destination was proved no larger than the
-            // encoded bitmap before the decode ran. A short row here is a
-            // black band rather than a panic, because this runs on remote
-            // input.
-            None => out.resize(dst_stride * (y + 1), 0),
+        let end = at + dst_stride;
+        if pixels.len() < end {
+            // Cannot happen after a successful decode: the destination was
+            // proved no larger than the encoded bitmap. A short row is still
+            // a black band rather than a panic, because this is remote input.
+            pixels.resize(end, 0);
+        }
+        if y > 0 {
+            pixels.copy_within(at..end, y * dst_stride);
         }
     }
-    out
+    pixels.truncate(dst_stride * rows);
 }
 
 /// One codec refusal, named and without a byte of the bitstream in it
@@ -602,7 +629,8 @@ mod tests {
                 WIRE,
             )],
         };
-        let (rects, damage) = g.bitmap_update(&update).expect("decodes");
+        let mut rects = Vec::new();
+        let damage = g.bitmap_update(&update, &mut rects).expect("decodes");
         assert_eq!(rects.len(), 1);
         assert_eq!(rects[0].rect, Rect::new(4, 8, 2, 2));
         assert_eq!(damage, Rect::new(4, 8, 2, 2));
@@ -618,6 +646,49 @@ mod tests {
             &[0x00, 0x00, 0xff, 0xff],
             "the bottom row is blue"
         );
+    }
+
+    /// Windows rounds a bitmap width up to a multiple of four. The clip is
+    /// from the top left, and must not cost a second full-size buffer.
+    #[test]
+    fn a_padded_bitmap_is_cropped_in_place() {
+        static WIRE: &[u8] = &[
+            // bottom row, four pixels; the destination keeps two
+            0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, // top row
+            4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7,
+        ];
+        let mut g = Graphics::new((64, 64));
+        let update = BitmapUpdate {
+            rectangles: vec![bitmap(
+                RectInclusive {
+                    left: 4,
+                    top: 8,
+                    right: 5,
+                    bottom: 9,
+                },
+                4,
+                2,
+                32,
+                WIRE,
+            )],
+        };
+        let mut rects = Vec::new();
+        g.bitmap_update(&update, &mut rects).expect("decodes");
+        let pixels = rgba(&rects[0]).expect("rgba");
+        assert_eq!(pixels.len(), 2 * 2 * 4);
+        // BGRX on the wire becomes RGBA, with the fourth byte forced opaque.
+        assert_eq!(&pixels[0..8], &[4, 4, 4, 0xff, 5, 5, 5, 0xff], "top row");
+        assert_eq!(
+            &pixels[8..16],
+            &[0, 0, 0, 0xff, 1, 1, 1, 0xff],
+            "bottom row"
+        );
+
+        let mut scratch = vec![0u8; 4 * 2 * 4];
+        let capacity = scratch.capacity();
+        crop_top_left(&mut scratch, 4, 2, 2);
+        assert_eq!(scratch.len(), 2 * 2 * 4);
+        assert_eq!(scratch.capacity(), capacity, "the decoded buffer is reused");
     }
 
     /// A rectangle the desktop does not have is dropped rather than decoded.
@@ -641,7 +712,10 @@ mod tests {
                 WIRE,
             )],
         };
-        let (rects, damage) = g.bitmap_update(&update).expect("no decode runs");
+        let mut rects = Vec::new();
+        let damage = g
+            .bitmap_update(&update, &mut rects)
+            .expect("no decode runs");
         assert!(rects.is_empty());
         assert!(damage.is_empty());
     }
@@ -666,11 +740,14 @@ mod tests {
             WIRE,
         );
         data.flags = rdp_pdu::update::bitmap_flags::COMPRESSION;
-        let (rects, _) = g
-            .bitmap_update(&BitmapUpdate {
+        let mut rects = Vec::new();
+        g.bitmap_update(
+            &BitmapUpdate {
                 rectangles: vec![data],
-            })
-            .expect("decodes");
+            },
+            &mut rects,
+        )
+        .expect("decodes");
         let pixels = rgba(&rects[0]).expect("rgba");
         assert_eq!(pixels.len(), 4 * 3 * 4);
         // The default palette is a grayscale ramp, so index 0x11 is grey 0x11.
@@ -699,10 +776,14 @@ mod tests {
             WIRE,
         );
         data.flags = rdp_pdu::update::bitmap_flags::COMPRESSION;
+        let mut rects = Vec::new();
         let err = g
-            .bitmap_update(&BitmapUpdate {
-                rectangles: vec![data],
-            })
+            .bitmap_update(
+                &BitmapUpdate {
+                    rectangles: vec![data],
+                },
+                &mut rects,
+            )
             .expect_err("no codec at 4 bpp");
         assert!(err.to_string().contains("4 bits per pixel"), "{err}");
     }

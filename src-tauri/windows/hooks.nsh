@@ -24,3 +24,7 @@
   nsExec::Exec 'taskkill /F /IM dvv.exe'
   Pop $0
 !macroend
+
+!macro NSIS_HOOK_POSTINSTALL
+  Call CreateOrUpdateDesktopShortcut
+!macroend

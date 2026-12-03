@@ -129,25 +129,39 @@ async fn run_probe_raw(ssh: &SshHandle, script: &str) -> Option<Vec<u8>> {
         return None;
     }
 
-    let mut out = Vec::new();
-    while let Some(msg) = channel.wait().await {
-        match msg {
-            // stderr matters here: a Windows shell rejecting POSIX syntax
-            // says so on stderr, and that is the signal to try the other
-            // dialect rather than to conclude nothing is installed.
-            ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
-                out.extend_from_slice(&data)
+    // A server that keeps the channel open and streams messages this match
+    // ignores (`_ => {}`) never grows `out`, so the size cap below is not a
+    // deadline. Bound the whole read: a probe that cannot answer in ten
+    // seconds is a broken host, and a hang here strands the connect with no
+    // way for a Disconnect to unwind it.
+    let read = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut out = Vec::new();
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                // stderr matters here: a Windows shell rejecting POSIX syntax
+                // says so on stderr, and that is the signal to try the other
+                // dialect rather than to conclude nothing is installed.
+                ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
+                    out.extend_from_slice(&data)
+                }
+                ChannelMsg::Eof | ChannelMsg::Close | ChannelMsg::ExitStatus { .. } => break,
+                _ => {}
             }
-            ChannelMsg::Eof | ChannelMsg::Close | ChannelMsg::ExitStatus { .. } => break,
-            _ => {}
+            // The probe prints a few short lines. Anything longer is a login
+            // banner or a chatty rc file, and there is no reason to keep reading.
+            if out.len() > 8192 {
+                break;
+            }
         }
-        // The probe prints a few short lines. Anything longer is a login
-        // banner or a chatty rc file, and there is no reason to keep reading.
-        if out.len() > 8192 {
-            break;
+        Some(out)
+    });
+    match read.await {
+        Ok(out) => out,
+        Err(_) => {
+            tracing::debug!("multiplexer probe timed out; falling back to a plain shell");
+            None
         }
     }
-    Some(out)
 }
 
 /// Ask a Windows host which WSL distributions it has.

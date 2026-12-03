@@ -612,17 +612,20 @@ export function drivenCount(state: AgentState): number {
  */
 export function holderLabel(holder: LeaseHolder | null, t: Translate): string {
   if (!holder) return t("wall.holderNone");
+  // `parseHolder` uses this sentinel when the peer sent no name; translate it
+  // here where the caller's translator is available.
+  const name = holder.name === "Unnamed driver" ? t("wall.unnamedDriver") : holder.name;
   switch (holder.kind) {
     case "agent":
-      return t("wall.holderAgent", { name: holder.name });
+      return t("wall.holderAgent", { name });
     case "service":
-      return t("wall.holderService", { name: holder.name });
+      return t("wall.holderService", { name });
     case "human":
       return holder.name;
     default:
       // Said as plainly as it is known: something is driving, and we are not
       // going to guess what.
-      return t("wall.holderDriver", { name: holder.name });
+      return t("wall.holderDriver", { name });
   }
 }
 

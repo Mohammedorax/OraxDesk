@@ -448,6 +448,8 @@ impl std::fmt::Debug for StoredCredentials {
             .field("vencrypt_user", &redact(&self.vencrypt_user))
             .field("vencrypt_pass", &redact(&self.vencrypt_pass))
             .field("ssh_passphrase", &redact(&self.ssh_passphrase))
+            .field("ssh_user", &redact(&self.ssh_user))
+            .field("ssh_password", &redact(&self.ssh_password))
             .field("rdp_user", &redact(&self.rdp_user))
             .field("rdp_domain", &redact(&self.rdp_domain))
             .field("rdp_password", &redact(&self.rdp_password))
@@ -528,8 +530,10 @@ mod tests {
     /// so adding a field without touching `Debug` fails here instead of in
     /// production.
     ///
-    /// The struct literal has no `..Default::default()` on purpose: an eighth
-    /// field breaks this test at compile time, which is the point.
+    /// The struct literal has no `..Default::default()` on purpose: a new
+    /// field breaks this test at compile time, which is the point. Every
+    /// field is populated with a secret here: a `None` field is skipped by
+    /// `skip_serializing_if` and would slip past both halves of the check.
     #[test]
     fn debug_covers_every_credential_field_and_leaks_none() {
         let creds = StoredCredentials {
@@ -540,11 +544,11 @@ mod tests {
             rdp_user: Some("leak-5".into()),
             rdp_domain: Some("leak-6".into()),
             rdp_password: Some("leak-7".into()),
-            ssh_user: None,
-            ssh_password: None,
+            ssh_user: Some("leak-8".into()),
+            ssh_password: Some("leak-9".into()),
         };
         let rendered = format!("{creds:?}");
-        for i in 1..=7 {
+        for i in 1..=9 {
             assert!(
                 !rendered.contains(&format!("leak-{i}")),
                 "Debug leaked: {rendered}"
@@ -554,7 +558,7 @@ mod tests {
 
         let json = serde_json::to_value(&creds).unwrap();
         let keys: Vec<String> = json.as_object().unwrap().keys().cloned().collect();
-        assert_eq!(keys.len(), 7, "every field must serialize: {keys:?}");
+        assert_eq!(keys.len(), 9, "every field must serialize: {keys:?}");
         for key in keys {
             let snake = camel_to_snake(&key);
             assert!(

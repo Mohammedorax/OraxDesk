@@ -19,9 +19,11 @@ import {
   type Pane,
   type PaneEntry,
   type PaneState,
+  isActiveTransfer,
   type Transfer,
 } from "../hooks/useFiles";
 import { usePaneVisible } from "./Pane";
+import { Dialog } from "./primitives";
 import { pickLocalDirectory, pickLocalFiles } from "../lib/tauri";
 import { useLang, useT, type Translate } from "../lib/i18n";
 import { classNames, fingerprintMnemonic } from "../lib/util";
@@ -43,6 +45,7 @@ export interface FilePanelProps {
   /** Display name of the remote computer, for headings and the drop overlay. */
   hostName: string;
   onClose: () => void;
+  allowFolderTransfers?: boolean;
 }
 
 // --------------------------------------------------------------- formatting
@@ -97,7 +100,7 @@ function formatWhen(ts: number | null, lang: string): string {
 
 // ------------------------------------------------------------------- panel
 
-export function FilePanel({ files, hostName, onClose }: FilePanelProps): ReactNode {
+export function FilePanel({ files, hostName, onClose, allowFolderTransfers = true }: FilePanelProps): ReactNode {
   const t = useT();
   const [focused, setFocused] = useState<Pane>("local");
   const [renaming, setRenaming] = useState<{ pane: Pane; path: string; name: string } | null>(null);
@@ -131,19 +134,27 @@ export function FilePanel({ files, hostName, onClose }: FilePanelProps): ReactNo
 
   const activePane = focused === "local" ? files.local : files.remote;
   const canTransfer = conn.state === "connected";
+  const hasSelectedLocalFolder = !allowFolderTransfers && files.local.entries.some(
+    (entry) => entry.isDir && files.local.selected.includes(entry.path),
+  );
+  const hasSelectedRemoteFolder = !allowFolderTransfers && files.remote.entries.some(
+    (entry) => entry.isDir && files.remote.selected.includes(entry.path),
+  );
+  const canDownload = canTransfer && !hasSelectedRemoteFolder && files.remote.selected.length > 0;
 
   const doUpload = useCallback(async (): Promise<void> => {
+    if (!canTransfer || hasSelectedLocalFolder) return;
     const chosen =
       files.local.selected.length > 0 ? files.local.selected : await pickLocalFiles();
     await files.upload(chosen);
-  }, [files]);
+  }, [canTransfer, hasSelectedLocalFolder, files]);
 
   const doDownload = useCallback(async (): Promise<void> => {
-    if (files.remote.selected.length === 0) return;
+    if (!canDownload) return;
     const dir = files.local.path || (await pickLocalDirectory());
     if (!dir) return;
     await files.download(files.remote.selected, dir);
-  }, [files]);
+  }, [canDownload, files]);
 
   return (
     <div
@@ -227,7 +238,7 @@ export function FilePanel({ files, hostName, onClose }: FilePanelProps): ReactNo
             <button
               type="button"
               className="btn-primary w-full px-2 py-1.5 text-xs"
-              disabled={!canTransfer || busy}
+              disabled={!canTransfer || busy || hasSelectedLocalFolder}
               title={
                 canTransfer
                   ? t("files.uploadTitle")
@@ -240,13 +251,16 @@ export function FilePanel({ files, hostName, onClose }: FilePanelProps): ReactNo
             <button
               type="button"
               className="btn-secondary w-full px-2 py-1.5 text-xs"
-              disabled={!canTransfer || files.remote.selected.length === 0}
+              disabled={!canDownload}
               title={t("files.downloadTitle")}
               onClick={() => void doDownload()}
             >
               {t("files.download")}
             </button>
           </div>
+          {hasSelectedLocalFolder || hasSelectedRemoteFolder ? (
+            <p role="status" className="px-3 pb-2 text-xs text-secondary">{t("files.folderTransferUnavailable")}</p>
+          ) : null}
 
           <FilePane
             pane="remote"
@@ -661,10 +675,11 @@ function SortButton({
 
 // ------------------------------------------------------------------ queue
 
-function TransferQueue({ files }: { files: FilesApi }): ReactNode {
+export function TransferQueue({ files }: { files: FilesApi }): ReactNode {
   const t = useT();
+  const [resolveConflict, setResolveConflict] = useState<Transfer | null>(null);
   const running = files.active;
-  const finished = files.transfers.filter((t) => t.state !== "running");
+  const finished = files.transfers.filter((t) => !isActiveTransfer(t));
 
   return (
     <div className="max-h-56 shrink-0 overflow-y-auto border-t border-subtle bg-inset/30">
@@ -692,20 +707,92 @@ function TransferQueue({ files }: { files: FilesApi }): ReactNode {
       ) : (
         <ul className="space-y-0.5 px-3 pb-2">
           {files.transfers.map((t) => (
-            <TransferRow key={t.id} transfer={t} onCancel={() => files.cancel(t.id)} />
+            <TransferRow
+              key={t.id}
+              transfer={t}
+              onCancel={() => files.cancel(t.id)}
+              onRetry={() => files.retry(t.id)}
+              onSaveAs={() => setResolveConflict(t)}
+              onSkip={() => files.skipConflict(t.id)}
+              canSaveAs={files.conn.state === "connected"}
+            />
           ))}
         </ul>
       )}
+      {resolveConflict ? (
+        <TransferNamePrompt
+          key={resolveConflict.id}
+          original={resolveConflict.name}
+          direction={resolveConflict.direction}
+          onClose={() => setResolveConflict(null)}
+          onSave={(name) => files.retryAs(resolveConflict.id, name)}
+        />
+      ) : null}
     </div>
+  );
+}
+
+function TransferNamePrompt({ original, direction, onClose, onSave }: {
+  original: string;
+  direction: Transfer["direction"];
+  onClose: () => void;
+  onSave: (name: string) => Promise<boolean>;
+}): ReactNode {
+  const t = useT();
+  const title = t(direction === "upload" ? "files.uploadAs" : "files.saveDownloadAs");
+  const [name, setName] = useState(() => {
+    const dot = original.lastIndexOf(".");
+    return dot > 0 ? `${original.slice(0, dot)} (1)${original.slice(dot)}` : `${original} (1)`;
+  });
+  const [pending, setPending] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const trimmed = name.trim();
+  const valid = trimmed.length > 0 && trimmed !== original && !/^\.+$/.test(trimmed) && !/[/\\]/.test(trimmed);
+  const close = () => { if (!pending) onClose(); };
+  return (
+    <Dialog title={title} onClose={close} width={380}>
+      <form className="space-y-3 p-4" onSubmit={async (event) => {
+        event.preventDefault();
+        if (!valid || pending) return;
+        setPending(true);
+        setFailed(false);
+        if (await onSave(trimmed)) onClose();
+        else setFailed(true);
+        setPending(false);
+      }}>
+        <input data-autofocus className="field w-full" dir="auto" value={name} readOnly={pending}
+          aria-label={title} onChange={(event) => {
+            setName(event.target.value);
+            setFailed(false);
+          }} />
+        {!valid || failed ? (
+          <p role="status" className="text-xs text-warning">
+            {t(failed ? "files.transferAsFailed" : "files.chooseDifferentName")}
+          </p>
+        ) : null}
+        <div className="flex flex-wrap justify-end gap-2">
+          <button type="button" className="btn-secondary" disabled={pending} onClick={close}>{t("host.cancel")}</button>
+          <button type="submit" className="btn-primary" disabled={!valid || pending}>{t("files.keepBoth")}</button>
+        </div>
+      </form>
+    </Dialog>
   );
 }
 
 function TransferRow({
   transfer,
   onCancel,
+  onRetry,
+  onSaveAs,
+  onSkip,
+  canSaveAs,
 }: {
   transfer: Transfer;
   onCancel: () => void;
+  onRetry: () => void;
+  onSaveAs: () => void;
+  onSkip: () => void;
+  canSaveAs: boolean;
 }): ReactNode {
   const t = useT();
   const pct =
@@ -721,16 +808,19 @@ function TransferRow({
           : "bg-accent";
 
   return (
-    <li className="grid grid-cols-[1.25rem_1fr_7rem_5rem_4rem_1.5rem] items-center gap-2 text-2xs">
+    <li className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-sm px-1 py-1 text-2xs">
       <span className="text-tertiary" aria-hidden="true">
         {transfer.direction === "upload" ? "↑" : "↓"}
       </span>
-      <span className="min-w-0">
-        <span className="block truncate text-secondary">{transfer.name}</span>
-        <span className="mt-0.5 block h-1 overflow-hidden rounded-pill bg-inset">
+      <span className="min-w-0 flex-1 basis-24">
+        <span dir="auto" className="block break-words text-secondary">{transfer.name}</span>
+        <span className="mt-0.5 block h-1 overflow-hidden rounded-pill bg-inset"
+          role={running && transfer.total > 0 ? "progressbar" : undefined}
+          aria-label={running ? transfer.name : undefined}
+          aria-valuenow={running && transfer.total > 0 ? pct : undefined}>
           <span
             className={classNames("block h-full", tone)}
-            style={{ width: `${transfer.state === "running" ? pct : 100}%` }}
+            style={{ width: `${isActiveTransfer(transfer) ? pct : 100}%` }}
           />
         </span>
       </span>
@@ -741,7 +831,7 @@ function TransferRow({
       <span className="tabular-nums text-tertiary">
         {running ? formatEta(transfer.transferred, transfer.total, transfer.bytesPerSec) : ""}
       </span>
-      {running ? (
+      {isActiveTransfer(transfer) ? (
         <button
           type="button"
           aria-label={t("files.cancelTransfer", { name: transfer.name })}
@@ -751,8 +841,48 @@ function TransferRow({
         >
           <IconX size={12} />
         </button>
+      ) : !transfer.destinationConflict && (transfer.state === "failed" || transfer.state === "interrupted") ? (
+        <button
+          type="button"
+          aria-label={t("files.retryTransfer", { name: transfer.name })}
+          title={t("files.retryTransfer", { name: transfer.name })}
+          className="justify-self-end rounded-sm p-0.5 text-tertiary hover:text-accent"
+          onClick={onRetry}
+        >
+          <IconRefresh size={12} />
+        </button>
       ) : (
         <span />
+      )}
+      {transfer.state === "failed" && transfer.error && (
+        <span className="basis-full break-words ps-5 text-danger">{transfer.error}</span>
+      )}
+      {transfer.destinationConflict && (
+        <div className="basis-full space-y-1 ps-5">
+          <p className="text-warning">{t(transfer.direction === "upload" ? "files.uploadConflict" : "files.downloadConflict")}</p>
+          <div className="flex flex-wrap gap-2">
+            <button type="button" className="btn-secondary px-2 py-1" onClick={onSaveAs} disabled={!canSaveAs}>
+              {t(transfer.direction === "upload" ? "files.uploadAs" : "files.saveDownloadAs")}
+            </button>
+            <button type="button" className="btn-secondary px-2 py-1" onClick={onSkip}>
+              {t(transfer.direction === "upload" ? "files.skipUpload" : "files.skipDownload")}
+            </button>
+          </div>
+        </div>
+      )}
+      {transfer.state === "interrupted" && (
+        <div className="basis-full break-words ps-5">
+          <p className="text-warning">{t("files.interruptedExplanation")}</p>
+          {transfer.error ? (
+            <details className="text-secondary">
+              <summary className="cursor-pointer">{t("session.networkDetails")}</summary>
+              <p dir="auto">{transfer.error}</p>
+            </details>
+          ) : null}
+        </div>
+      )}
+      {transfer.restarted && (
+        <span className="basis-full break-words ps-5 text-tertiary">{t("files.restartedTransfer")}</span>
       )}
     </li>
   );
@@ -760,12 +890,18 @@ function TransferRow({
 
 function stateLabel(t: Translate, transfer: Transfer): string {
   switch (transfer.state) {
+    case "queued":
+      return t("files.queued");
     case "completed":
       return t("files.done", { size: formatBytes(transfer.total) });
     case "cancelled":
       return t("files.cancelled");
     case "failed":
-      return transfer.error ?? t("wall.failed");
+      // The raw reason ("i/o error: …") stays available in the row's title,
+      // but the line a person reads is the one they can act on.
+      return t("files.transferFailed");
+    case "interrupted":
+      return t("files.interruptedTransfer");
     default:
       return "";
   }

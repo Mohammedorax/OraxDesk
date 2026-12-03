@@ -5,7 +5,16 @@
  */
 import { invoke, isTauri as tauriDetect } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { InboxEntry, ProtocolKind } from "./types";
+import { tNow } from "./i18n";
+import type { HistoryEntry, HostProfile, InboxEntry, ProtocolKind } from "./types";
+
+/**
+ * The webview's copy of the shell's `IPC_CONTRACT_VERSION`
+ * (src-tauri/src/commands/about.rs). Bumped with the same commit whenever the
+ * command contract changes shape; a mismatch is warned about at startup
+ * rather than surfacing later as raw "invalid args" rejections.
+ */
+export const IPC_CONTRACT_VERSION = 4;
 
 export function inTauri(): boolean {
   try {
@@ -100,7 +109,7 @@ export async function mustInvoke<T>(
       call,
       new Promise<T>((_resolve, reject) => {
         timer = setTimeout(
-          () => reject(new Error(`The command "${cmd}" did not answer in time`)),
+          () => reject(new Error(tNow()("error.commandTimeout", { command: cmd }))),
           timeoutMs,
         );
       }),
@@ -114,7 +123,7 @@ export async function mustInvoke<T>(
 function normalizeRejection(err: unknown): Error {
   if (err instanceof Error) return err;
   const text = String(err);
-  return new Error(text === "" ? "The command failed" : text);
+  return new Error(text === "" ? tNow()("common.commandFailed") : text);
 }
 
 /** listen() that no-ops outside Tauri. */
@@ -234,6 +243,8 @@ export interface SessionWindowOutcome {
 }
 
 export interface OpenSessionOptions {
+  title?: string;
+  boundaryPassword?: string;
   /** Saved host, the shell resolves the endpoint and name from the store. */
   profileId?: string;
   /** Ad-hoc connect (Nearby, quick connect). */
@@ -291,6 +302,8 @@ export function openSessionWindow(
       forceNew: options.forceNew ?? false,
       asTab: options.asTab ?? false,
       background: options.background ?? false,
+      title: options.title ?? null,
+      boundaryPassword: options.boundaryPassword ?? null,
     },
   );
 }
@@ -445,6 +458,42 @@ export function openAboutLink(target: "project" | "contact"): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
+// Connection history
+// ---------------------------------------------------------------------------
+
+/** Newest first. The shell owns the limit and the host id. */
+export function listHostHistory(hostId: string, limit = 10): Promise<HistoryEntry[]> {
+  return mustInvoke<HistoryEntry[]>("list_history", { hostId, limit });
+}
+
+// ---------------------------------------------------------------------------
+// Microsoft .rdp import (the native picker owns the path)
+// ---------------------------------------------------------------------------
+
+/** `vnc_store::RdpImport`: a reviewable profile plus non-secret diagnostics. */
+export interface RdpImport {
+  profile: HostProfile;
+  username: string | null;
+  mapped: string[];
+  ignored: string[];
+  unparseable: number;
+  warnings: string[];
+  desktopSize: [number, number] | null;
+}
+
+/** One row of a multi-file import; a bad file does not lose the good ones. */
+export interface RdpFileImport {
+  path: string;
+  import: RdpImport | null;
+  error: string | null;
+}
+
+/** Open OUR native picker. The webview never supplies a path to the shell. */
+export function importRdpFiles(): Promise<RdpFileImport[]> {
+  return mustInvoke<RdpFileImport[]>("import_rdp_files");
+}
+
+// ---------------------------------------------------------------------------
 // File transfer, SFTP sidecar (PRD/08)
 // ---------------------------------------------------------------------------
 
@@ -483,7 +532,7 @@ export interface LocalEntry {
  * accept it (PRD/08 §4).
  */
 export type FilesConnectOutcome =
-  | { status: "connected"; host: string; port: number; username: string; home: string }
+  | { status: "connected"; host: string; port: number; username: string; home: string; peer?: string }
   | { status: "host-key-prompt"; host: string; port: number; keyType: string; fingerprint: string }
   | { status: "host-key-changed"; host: string; port: number; expected: string; actual: string };
 
@@ -528,6 +577,10 @@ export type FilesEventPayload =
   | { sessionId: string; type: "progress"; id: string; transferred: number; total: number; bytesPerSec: number }
   | { sessionId: string; type: "completed"; id: string }
   | { sessionId: string; type: "failed"; id: string; error: string }
+  | { sessionId: string; type: "destination-conflict"; id: string; name: string; direction: "upload" | "download" }
+  | { sessionId: string; type: "interrupted"; id: string; error: string }
+  | { sessionId: string; type: "restarted"; id: string }
+  | { sessionId: string; type: "checkpoint"; id: string; available: boolean }
   | { sessionId: string; type: "cancelled"; id: string };
 
 /** Is SSH reachable? Drives the enabled state of the toolbar Files button. */
@@ -547,8 +600,8 @@ export function filesConnect(
   });
 }
 
-export function filesDisconnect(sessionId: string): Promise<null> {
-  return safeInvoke<null>("files_disconnect", { sessionId }, null);
+export function filesDisconnect(sessionId: string, keepCheckpoints = false): Promise<null> {
+  return safeInvoke<null>("files_disconnect", { sessionId, keepCheckpoints }, null);
 }
 
 const FILES_DISCONNECTED: FilesStatus = {
@@ -590,16 +643,20 @@ export function filesUpload(
   sessionId: string,
   localPaths: string[],
   remoteDir: string,
+  resumeTransferId?: string,
+  destinationName?: string,
 ): Promise<string[]> {
-  return mustInvoke<string[]>("files_upload", { sessionId, localPaths, remoteDir });
+  return mustInvoke<string[]>("files_upload", { sessionId, localPaths, remoteDir, resumeTransferId, destinationName });
 }
 
 export function filesDownload(
   sessionId: string,
   remotePaths: string[],
   localDir: string,
+  resumeTransferId?: string,
+  destinationName?: string,
 ): Promise<string[]> {
-  return mustInvoke<string[]>("files_download", { sessionId, remotePaths, localDir });
+  return mustInvoke<string[]>("files_download", { sessionId, remotePaths, localDir, resumeTransferId, destinationName });
 }
 
 export function filesCancel(sessionId: string, transferId: string): Promise<boolean> {
@@ -873,7 +930,7 @@ export async function pickPrivateKeyFile(defaultPath?: string): Promise<string |
   const picked = await nativeOpen({
     multiple: false,
     directory: false,
-    title: "Choose a private key",
+    title: tNow()("files.choosePrivateKey"),
     defaultPath: defaultPath || undefined,
   });
   return picked[0] ?? null;
