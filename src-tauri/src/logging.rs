@@ -11,7 +11,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 use parking_lot::Mutex;
 use tracing_subscriber::layer::SubscriberExt;
@@ -24,11 +24,40 @@ const MAX_BYTES: u64 = 5 * 1024 * 1024;
 const FILE: &str = "oraxdesk.log";
 const PREVIOUS: &str = "oraxdesk.log.1";
 
+/// The per-user app data directory, derived without an `AppHandle`.
+///
+/// Tauri creates the config-declared windows BEFORE it calls `setup`, so the
+/// original `init` call inside setup could not record a WebView2 failure on
+/// the main window. This hint uses the same identifier Tauri uses, and is only
+/// a best effort: if the platform cannot name a directory, logging falls back
+/// to the console as before.
+pub fn early_data_dir_hint() -> Option<PathBuf> {
+    let base = if cfg!(windows) {
+        std::env::var_os("APPDATA").map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|p| p.join("Library/Application Support"))
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share")))
+    };
+    base.map(|p| p.join("com.deskvncviewer.desktop"))
+}
+
+/// Installs the sinks exactly once. The first caller wins, which is `run()`
+/// before any window exists; the call in `setup` is a harmless no-op.
+pub fn init_once(data_dir: Option<&Path>) {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| init(data_dir));
+}
+
 /// Installs the console sink, plus the file sink when one can be opened.
 ///
 /// `data_dir` is the per-user app data directory the store lives in; `None`
 /// means the platform would not name one, which costs only the file sink.
-pub fn init(data_dir: Option<&Path>) {
+fn init(data_dir: Option<&Path>) {
     // The same filter the console has always used, so `RUST_LOG` behaviour is
     // unchanged: one variable, both sinks.
     let filter = EnvFilter::try_from_default_env()

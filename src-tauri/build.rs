@@ -53,6 +53,24 @@ fn stamp(key: &str, value: Option<String>) {
     );
 }
 
+/// Stamp one provenance field, preferring an explicit environment override.
+///
+/// A release may be built from a source tarball or a directory with no `.git`
+/// (a distribution sandbox, a reproducible-build worker). In that case `git`
+/// cannot answer and the binary would claim "unknown" provenance — which is
+/// exactly the build a support report needs to identify. The pipeline passes
+/// the commit it actually checked out via `SOURCE_*`, and the build records
+/// those values instead. An unset variable still falls back to git, so local
+/// development is unchanged.
+fn stamp_provenance(key: &str, env_name: &str, git_args: &[&str]) {
+    println!("cargo:rerun-if-env-changed={env_name}");
+    let from_env = std::env::var(env_name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    stamp(key, from_env.or_else(|| git(git_args)));
+}
+
 /// The marker that opens the command list in this file.
 ///
 /// Assembled from parts, so that the source of the function that looks for it
@@ -286,30 +304,44 @@ fn stamp_git_provenance() {
         println!("cargo:rerun-if-changed={git_dir}/index");
     }
 
-    stamp("DESKVNC_GIT_HASH", git(&["rev-parse", "HEAD"]));
-    stamp(
+    stamp_provenance(
+        "DESKVNC_GIT_HASH",
+        "SOURCE_GIT_HASH",
+        &["rev-parse", "HEAD"],
+    );
+    stamp_provenance(
         "DESKVNC_GIT_HASH_SHORT",
-        git(&["rev-parse", "--short=9", "HEAD"]),
+        "SOURCE_GIT_HASH_SHORT",
+        &["rev-parse", "--short=9", "HEAD"],
     );
     // The single most useful fingerprint: nearest tag, commits since it,
     // short hash, and a -dirty suffix when the tree had local edits.
-    stamp(
+    stamp_provenance(
         "DESKVNC_GIT_DESCRIBE",
+        "SOURCE_GIT_DESCRIBE",
         // `--abbrev=9` matches the `--short=9` hash above. Left at git's default
         // (7 on this repo), an untagged commit's describe carried a 7 char hash
         // that the about test could not find inside the 9 char one, so the
         // check only ever passed on a tagged release commit.
-        git(&["describe", "--tags", "--always", "--dirty", "--abbrev=9"]),
+        &["describe", "--tags", "--always", "--dirty", "--abbrev=9"],
     );
-    stamp(
+    stamp_provenance(
         "DESKVNC_GIT_BRANCH",
-        git(&["rev-parse", "--abbrev-ref", "HEAD"]),
+        "SOURCE_GIT_BRANCH",
+        &["rev-parse", "--abbrev-ref", "HEAD"],
     );
-    stamp(
+    stamp_provenance(
         "DESKVNC_GIT_COMMIT_DATE",
-        git(&["log", "-1", "--format=%cd", "--date=format:%Y-%m-%d"]),
+        "SOURCE_GIT_COMMIT_DATE",
+        &["log", "-1", "--format=%cd", "--date=format:%Y-%m-%d"],
     );
-    stamp("DESKVNC_GIT_DIRTY", git_dirty());
+    println!("cargo:rerun-if-env-changed=SOURCE_GIT_DIRTY");
+    let dirty = std::env::var("SOURCE_GIT_DIRTY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(git_dirty);
+    stamp("DESKVNC_GIT_DIRTY", dirty);
     stamp(
         "DESKVNC_RUSTC_VERSION",
         std::env::var("RUSTC")
@@ -375,6 +407,7 @@ fn main() {
             // the native menu mirrors the session toolbar, so the webview has
             // to push it the state that toolbar would have shown
             "sync_session_menu",
+            "set_session_menu_visible",
             "set_ui_language",
             // `.rdp` file import. The webview sends a PATH and the shell
             // reads the file, so these are the only two new command names
@@ -400,6 +433,7 @@ fn main() {
             "connect_session",
             "connect_boundary",
             "boundary_permission",
+            "set_session_audio_muted",
             "boundary_provider_start",
             "boundary_provider_status",
             "boundary_provider_cancel",
@@ -438,6 +472,7 @@ fn main() {
             "request_resize",
             "refresh_session",
             "set_view_only",
+            "set_session_presentation",
             "set_always_refresh",
             "set_prefer_scancodes",
             "send_clipboard",
@@ -448,6 +483,10 @@ fn main() {
             "reconnect_now",
             "release_all_keys",
             "capture_thumbnail",
+            // Live tile previews: the session window publishes raw JPEG on its
+            // own binary invoke; the Library subscribes to a binary channel.
+            "publish_live_preview",
+            "subscribe_live_previews",
             "trust_certificate",
             "forget_certificate",
             // interactive auth prompt (PRD/10 §3.4), JS → Rust only; the

@@ -146,7 +146,7 @@ function CopyLine({
         aria-label={mine?.ok ? t("agent.copied") : t("agent.copyLine")}
         title={t("agent.copy")}
         className={classNames(
-          "flex shrink-0 items-center gap-1 rounded-r-md border-l border-subtle px-2.5 text-2xs font-medium",
+          "flex shrink-0 items-center gap-1 rounded-e-md border-s border-subtle px-2.5 text-2xs font-medium",
           mine === null
             ? "text-secondary hover:bg-inset hover:text-primary"
             : mine.ok

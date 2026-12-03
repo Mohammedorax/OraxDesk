@@ -6,10 +6,17 @@
 //! most of the monitor list is computed there rather than read off the wire),
 //! so it pushes a snapshot through here.
 
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, State, WebviewWindow};
 
 use crate::menu::Lang;
 use crate::state::AppState;
+
+#[tauri::command]
+pub async fn set_session_menu_visible(window: WebviewWindow, visible: bool) -> Result<(), String> {
+    let fullscreen = window.is_fullscreen().map_err(|error| error.to_string())?;
+    crate::windows::set_menu_visible(&window, visible && !fullscreen);
+    Ok(())
+}
 
 /// Apply a state snapshot to the native menu.
 ///

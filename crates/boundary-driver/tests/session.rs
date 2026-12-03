@@ -1,8 +1,8 @@
 use boundary_driver::BoundaryDriver;
 use boundary_session::{Approval, Desktop, Event, Frame, HostOptions, Input};
 use remote_core::{
-    ClientCommand, ConnectOptions, ProtocolDriver, ProtocolEvent, RectPayload, SessionEvent,
-    SessionState,
+    ClientCommand, ConnectOptions, ProtocolDriver, ProtocolEvent, QualityPreset, RectPayload,
+    SessionEvent, SessionState,
 };
 use std::{
     sync::{
@@ -18,7 +18,7 @@ impl Desktop for Fake {
         Ok(Frame {
             width: 2,
             height: 2,
-            rgba: vec![128; 16],
+            rgba: [220, 128, 40, 255].repeat(4),
         })
     }
     fn input(&mut self, _: Input) -> anyhow::Result<()> {
@@ -42,13 +42,25 @@ async fn deskvnc_driver_receives_boundary_frames_and_obeys_host_consent() {
         let mut permission = false;
         loop {
             match rx.recv().await.unwrap() {
-                SessionEvent::Protocol(ProtocolEvent::Boundary { control, tools }) => { assert!(!control && !tools); permission = true; }
+                SessionEvent::Protocol(ProtocolEvent::Boundary { control, tools, screen_quality, .. }) => {
+                    assert!(!control && !tools && screen_quality);
+                    permission = true;
+                }
                 SessionEvent::FramebufferUpdate { rects, .. } => {
                     assert!(permission);
-                    // JPEG, which OraxDesk takes, is lossy, so the grey comes back near 128.
-                    assert!(matches!(&rects[0].payload, RectPayload::Rgba(pixels) if pixels.len() == 16 && pixels.iter().all(|p| p.abs_diff(128) <= 4 || *p == 255)));
+                    assert!(matches!(&rects[0].payload, RectPayload::Rgba(pixels) if pixels.len() == 16 && pixels[0] > pixels[2] + 50));
                     break;
                 }
+                SessionEvent::StateChanged(SessionState::Disconnected { reason, .. }) => panic!("{reason}"),
+                _ => {},
+            }
+        }
+        handle.send(ClientCommand::SetQuality(QualityPreset::BlackAndWhite)).await.unwrap();
+        loop {
+            match rx.recv().await.unwrap() {
+                SessionEvent::FramebufferUpdate { rects, .. }
+                    if matches!(&rects[0].payload, RectPayload::Rgba(pixels)
+                        if pixels.chunks_exact(4).all(|p| p[0] == p[1] && p[1] == p[2])) => break,
                 SessionEvent::StateChanged(SessionState::Disconnected { reason, .. }) => panic!("{reason}"),
                 _ => {},
             }

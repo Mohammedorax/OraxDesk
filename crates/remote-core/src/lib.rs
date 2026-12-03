@@ -41,6 +41,7 @@ pub mod intent;
 pub mod keys;
 pub mod options;
 pub mod pins;
+pub mod pump;
 pub mod reconnect;
 pub mod state;
 pub mod stats;

@@ -1,5 +1,5 @@
 /** Small shared utilities: color hashing, formatting, fuzzy matching, mnemonics. */
-import type { Lang, Translate } from "./i18n";
+import { tNow, type Lang, type Translate } from "./i18n";
 
 /**
  * A failure, as a sentence to show a person.
@@ -13,7 +13,7 @@ import type { Lang, Translate } from "./i18n";
 export function describeError(err: unknown): string {
   if (typeof err === "string") return err;
   if (err instanceof Error) return err.message;
-  if (err === null || err === undefined) return "Something went wrong";
+  if (err === null || err === undefined) return tNow()("common.somethingWrong");
   try {
     return JSON.stringify(err);
   } catch {

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   cleanDisplayName,
+  hostCredentialPayload,
   portOnProtocolChange,
   portWasTouched,
   vncCredentialPayload,
@@ -8,6 +9,33 @@ import {
 } from "./hostDraft";
 import { blankHostProfile, type HostProfile } from "./types";
 import { draftFromHost } from "../components/HostDialog";
+
+describe("hostCredentialPayload", () => {
+  const blank = draftFromHost(null);
+
+  it("does not write credentials when every supplied field is empty", () => {
+    expect(hostCredentialPayload(blank)).toBeNull();
+  });
+
+  it("sends the selected protocol fields and tunnel passphrase together", () => {
+    expect(
+      hostCredentialPayload({
+        ...blank,
+        protocol: "rdp",
+        rdpUser: " alice ",
+        rdpDomain: " office ",
+        password: " password ",
+        sshPassphrase: "key",
+        vncUser: "ignored",
+      }),
+    ).toEqual({
+      rdpUser: "alice",
+      rdpDomain: "office",
+      rdpPassword: " password ",
+      sshPassphrase: "key",
+    });
+  });
+});
 
 describe("cleanDisplayName", () => {
   it("keeps an ordinary name, Arabic and punctuation included", () => {

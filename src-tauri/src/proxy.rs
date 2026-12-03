@@ -59,7 +59,7 @@ impl ProxySettings {
             return Ok(None);
         }
 
-        let host = host.unwrap_or_default().trim().to_string();
+        let host = host.unwrap_or_default().trim();
         if host.is_empty() {
             return Err(
                 "the SOCKS5 proxy is switched on but has no address. Set one in Preferences, or switch the proxy off"
@@ -67,32 +67,55 @@ impl ProxySettings {
             );
         }
         if host.contains("://") {
-            return Err(format!(
-                "`{host}` is a URL, not a proxy address: enter the host name or IP on its own, and the port separately"
-            ));
+            return Err(
+                "enter the proxy host name or IP instead of a URL, and the port separately"
+                    .to_string(),
+            );
         }
         if host.chars().any(char::is_whitespace) {
-            return Err(format!(
-                "`{host}` has whitespace in it, which a host name cannot carry"
-            ));
+            return Err("a proxy host name cannot contain whitespace".to_string());
+        }
+        let host = host
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+            .filter(|value| value.contains(':'))
+            .unwrap_or(host);
+        if host.is_empty() || host.contains(['/', '\\', '?', '#', '@', '[', ']']) {
+            return Err("enter the proxy host name or IP address on its own".to_string());
+        }
+        if host.contains(':') {
+            let ip = match host.split_once('%') {
+                Some((ip, zone)) if !zone.is_empty() && !zone.contains('%') => ip,
+                _ => host,
+            };
+            if ip.parse::<std::net::Ipv6Addr>().is_err() {
+                return Err("enter a valid IPv6 proxy address without its port".to_string());
+            }
         }
 
         let port_text = port.unwrap_or_default().trim();
-        let port: u16 = port_text.parse().map_err(|_| {
-            format!("`{port_text}` is not a TCP port for the SOCKS5 proxy (1-65535)")
-        })?;
+        let port: u16 = port_text
+            .parse()
+            .map_err(|_| "the SOCKS5 proxy needs a TCP port from 1-65535".to_string())?;
         if port == 0 {
             return Err("port 0 is not a usable SOCKS5 proxy port (1-65535)".to_string());
         }
 
-        Ok(Some(Self { host, port }))
+        Ok(Some(Self {
+            host: host.to_string(),
+            port,
+        }))
     }
 
     /// `host:port`, for a log line. Never carries a credential, because the
     /// connector does not support one.
     #[must_use]
     pub fn describe(&self) -> String {
-        format!("{}:{}", self.host, self.port)
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
     }
 }
 
@@ -191,5 +214,22 @@ mod tests {
         assert_eq!(proxy.host, "proxy.local");
         assert_eq!(proxy.port, 1080);
         assert_eq!(proxy.describe(), "proxy.local:1080");
+    }
+
+    #[test]
+    fn strips_ipv6_brackets_and_omits_rejected_credentials_from_errors() {
+        let proxy = ProxySettings::parse(Some("true"), Some("[::1]"), Some("1080"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(proxy.host, "::1");
+        assert_eq!(proxy.describe(), "[::1]:1080");
+
+        let error = ProxySettings::parse(
+            Some("true"),
+            Some("socks5://secret@localhost"),
+            Some("1080"),
+        )
+        .unwrap_err();
+        assert!(!error.contains("secret"));
     }
 }

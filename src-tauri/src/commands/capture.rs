@@ -65,7 +65,12 @@ impl CaptureState {
     /// backend, and capture is strictly opt-in (PRD/06 §3, no Accessibility
     /// prompt at first launch).
     pub fn new(app: &AppHandle) -> Self {
-        let (tx, rx) = crossbeam_channel::unbounded::<CapturedKey>();
+        // Bounded: the forwarder parks on a stalled session's command queue
+        // by design (key order matters), and while it is parked the OS hook
+        // must not accumulate an unbounded backlog. 1024 keystrokes is far
+        // past anything a person types; every backend sends with `try_send`
+        // and drops rather than blocking the hook.
+        let (tx, rx) = crossbeam_channel::bounded::<CapturedKey>(1024);
         let backend = match vnc_input_capture::create(tx) {
             Ok(backend) => backend,
             Err(e) => {
@@ -112,13 +117,17 @@ fn spawn_forwarder(app: AppHandle, rx: crossbeam_channel::Receiver<CapturedKey>)
                 let Some(capture) = app.try_state::<Arc<CaptureState>>() else {
                     continue;
                 };
-                let Some(session_id) = capture.owner() else {
+                // The desired entry carries both the session and the window
+                // that owns it; checking the binding here keeps the same rule
+                // as the webview commands that send through this channel.
+                let Some(desire) = capture.desired() else {
                     continue;
                 };
                 let Some(state) = app.try_state::<AppState>() else {
                     continue;
                 };
-                let Ok(sender) = state.command_sender(&session_id) else {
+                let Ok(sender) = state.command_sender(&desire.session_id, &desire.window_label)
+                else {
                     continue;
                 };
                 // `blocking_send`, not `try_send`, and this is the same
@@ -212,6 +221,21 @@ pub async fn capture_start(
     session_id: String,
 ) -> Result<CaptureStatus, String> {
     validate_session_id(&session_id)?;
+    // The global keyboard grab may only be claimed for a session this window
+    // actually owns. Without this, a different webview could grab the single
+    // hook for another window's session and silently route every intercepted
+    // keystroke to the wrong machine.
+    {
+        let app_state = app.state::<AppState>();
+        let owned = app_state
+            .sessions
+            .lock()
+            .get(&session_id)
+            .is_some_and(|entry| entry.window_label == window.label());
+        if !owned {
+            return Err("that session belongs to a different window".into());
+        }
+    }
     let capture = state.inner().clone();
     let id = session_id.clone();
     // Whichever webview asked is the one whose focus arms the grab, a session

@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use russh::keys::key::PrivateKeyWithHashAlg;
-use russh::keys::{HashAlg, PrivateKey, PublicKey};
+use russh::keys::{HashAlg, PrivateKey, PublicKeyOrCertificate};
 
 use crate::config::{resolver_host, SshAuth, SshConfig};
 use crate::error::{Error, Result};
@@ -120,17 +120,20 @@ pub struct ClientHandler {
     decision: Arc<Mutex<Option<HostKeyDecision>>>,
 }
 
-// russh 0.62 declares `Handler` with return-position `impl Future` rather than
-// `#[async_trait]`, so a plain `async fn` in the impl is what matches now.
 impl russh::client::Handler for ClientHandler {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &PublicKey,
+        server_key: &PublicKeyOrCertificate,
     ) -> std::result::Result<bool, Self::Error> {
-        let fingerprint = server_public_key.fingerprint(HashAlg::Sha256).to_string();
-        let key_type = server_public_key.algorithm().as_str().to_string();
+        // The pin store verifies bare host keys. A host certificate needs
+        // a separate CA trust policy and is not eligible for this check.
+        let PublicKeyOrCertificate::PublicKey { key, .. } = server_key else {
+            return Ok(false);
+        };
+        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+        let key_type = key.algorithm().as_str().to_string();
         let decision = self
             .verifier
             .verify(&self.host, self.port, &key_type, &fingerprint);

@@ -16,7 +16,7 @@
 //! becomes a profile, and an imported profile's password is still only stored
 //! after a server has accepted it.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use vnc_store::{RdpImport, MAX_RDP_FILE_BYTES};
 
@@ -65,7 +65,8 @@ fn import_one(path: &Path) -> Result<RdpImport, String> {
     vnc_store::parse_rdp_file(&bytes, file_name).map_err(|e| e.to_string())
 }
 
-/// Read a `.rdp` file and return the draft profile it describes.
+/// Read one `.rdp` file — chosen in OUR dialog — and return the draft profile
+/// it describes. `None` when the person cancels.
 ///
 /// Errors only for a file that must not become a profile at all: one that is
 /// unreadable, one over the size cap, and one that launches a RemoteApp,
@@ -73,30 +74,83 @@ fn import_one(path: &Path) -> Result<RdpImport, String> {
 /// else that could not be carried across comes back as a warning on an
 /// otherwise usable draft, because a file the user chose to import should not
 /// be refused over one setting this app does not have.
+///
+/// The path comes from the native picker and nothing else. A webview-named
+/// path would turn a compromised webview into an arbitrary-file reader (the
+/// Files root model's own rule, `commands/files.rs`), so the webview never
+/// names a path here at all.
 #[tauri::command]
-pub async fn import_rdp_file(path: String) -> Result<RdpImport, String> {
-    // Filesystem IO is synchronous.
-    tokio::task::spawn_blocking(move || import_one(Path::new(&path)))
+pub async fn import_rdp_file(app: tauri::AppHandle) -> Result<Option<RdpImport>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.dialog()
+        .file()
+        .set_title("Choose a Remote Desktop file")
+        .add_filter("Remote Desktop", &["rdp"])
+        .pick_file(move |chosen| {
+            let _ = tx.send(chosen);
+        });
+    let chosen = tokio::task::spawn_blocking(move || rx.recv())
+        .await
+        .map_err(|e| e.to_string())?;
+    let path = match chosen {
+        Ok(Some(file)) => file
+            .into_path()
+            .map_err(|e| format!("that choice is not a path on this machine: {e}"))?,
+        Ok(None) | Err(_) => return Ok(None),
+    };
+    tokio::task::spawn_blocking(move || import_one(&path))
         .await
         .map_err(|e| e.to_string())?
+        .map(Some)
 }
 
-/// The same for a multi-selection, one row per path, in the order given.
+/// The same for a multi-selection in OUR dialog, one row per path, in the
+/// order given. A batch never fails as a whole: one refused file among ten
+/// must not lose the other nine.
 #[tauri::command]
-pub async fn import_rdp_files(paths: Vec<String>) -> Result<Vec<RdpFileImport>, String> {
+pub async fn import_rdp_files(app: tauri::AppHandle) -> Result<Vec<RdpFileImport>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.dialog()
+        .file()
+        .set_title("Choose Remote Desktop files")
+        .add_filter("Remote Desktop", &["rdp"])
+        .pick_files(move |chosen| {
+            let _ = tx.send(chosen);
+        });
+    let chosen = tokio::task::spawn_blocking(move || rx.recv())
+        .await
+        .map_err(|e| e.to_string())?;
+    let chosen = match chosen {
+        Ok(Some(chosen)) => chosen,
+        Ok(None) | Err(_) => return Ok(Vec::new()),
+    };
     tokio::task::spawn_blocking(move || {
-        paths
+        chosen
             .into_iter()
-            .map(|path| {
-                let buf = PathBuf::from(&path);
-                match import_one(&buf) {
-                    Ok(import) => RdpFileImport {
-                        path,
-                        import: Some(import),
-                        error: None,
-                    },
+            .map(|file| {
+                let path = file
+                    .into_path()
+                    .map_err(|e| format!("that choice is not a path on this machine: {e}"));
+                match path {
+                    Ok(path) => {
+                        let shown = path.to_string_lossy().to_string();
+                        match import_one(&path) {
+                            Ok(import) => RdpFileImport {
+                                path: shown,
+                                import: Some(import),
+                                error: None,
+                            },
+                            Err(error) => RdpFileImport {
+                                path: shown,
+                                import: None,
+                                error: Some(error),
+                            },
+                        }
+                    }
                     Err(error) => RdpFileImport {
-                        path,
+                        path: String::new(),
                         import: None,
                         error: Some(error),
                     },
@@ -112,6 +166,7 @@ pub async fn import_rdp_files(paths: Vec<String>) -> Result<Vec<RdpFileImport>, 
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::path::PathBuf;
 
     fn write(dir: &Path, name: &str, body: &[u8]) -> PathBuf {
         let path = dir.join(name);

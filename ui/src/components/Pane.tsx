@@ -22,6 +22,19 @@
 import { createContext, useContext, type ReactNode } from "react";
 
 const PaneVisibleContext = createContext(true);
+const PanePaintedContext = createContext(true);
+
+/**
+ * Is this surface actually painted (not a hidden tab)?
+ *
+ * Distinct from {@link usePaneVisible} on purpose: a split shows several panes
+ * at once, and the ones without focus still have to keep drawing. Only a tab
+ * that is `visibility: hidden` is unpainted — that is where per-frame texture
+ * upload and draw work can be skipped.
+ */
+export function usePanePainted(): boolean {
+  return useContext(PanePaintedContext);
+}
 
 /**
  * May the surface this component sits on claim the window?
@@ -67,17 +80,19 @@ export function Pane({
 }): ReactNode {
   return (
     <PaneVisibleContext.Provider value={visible}>
-      <div
-        id={id}
-        role="tabpanel"
-        aria-label={label}
-        className="absolute inset-0"
-        style={{ visibility: visible ? "visible" : "hidden" }}
-        aria-hidden={visible ? undefined : true}
-        inert={visible ? undefined : true}
-      >
-        {children}
-      </div>
+      <PanePaintedContext.Provider value={visible}>
+        <div
+          id={id}
+          role="tabpanel"
+          aria-label={label}
+          className="absolute inset-0"
+          style={{ visibility: visible ? "visible" : "hidden" }}
+          aria-hidden={visible ? undefined : true}
+          inert={visible ? undefined : true}
+        >
+          {children}
+        </div>
+      </PanePaintedContext.Provider>
     </PaneVisibleContext.Provider>
   );
 }

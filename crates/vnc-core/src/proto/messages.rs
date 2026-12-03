@@ -267,12 +267,34 @@ pub fn qemu_extended_key_event(keysym: u32, keycode: u32, down: bool) -> [u8; 12
 // ---------------------------------------------------------------------------
 
 /// Read exactly `len` bytes, mapping EOF to `ConnectionClosed`.
+///
+/// Capped and chunked, like `encodings::read_exact_into`: a hostile length
+/// must not force a huge up-front allocation before any byte has arrived.
+/// Every current caller bounds `len` first, but the safety of a helper that
+/// sits one refactor away from a wire `u32` cannot depend on that.
 pub async fn read_exact_vec<R>(reader: &mut R, len: usize) -> Result<Vec<u8>>
 where
     R: AsyncRead + Unpin,
 {
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf).await.map_err(map_eof)?;
+    const CHUNK: usize = 64 * 1024;
+    if len > crate::encodings::MAX_WIRE_LEN {
+        return Err(VncError::Decode {
+            encoding: "message",
+            message: format!("payload length {len} exceeds cap"),
+        });
+    }
+    let mut buf = Vec::with_capacity(len.min(CHUNK));
+    let mut remaining = len;
+    while remaining > 0 {
+        let take = remaining.min(CHUNK);
+        let start = buf.len();
+        buf.resize(start + take, 0);
+        reader
+            .read_exact(&mut buf[start..])
+            .await
+            .map_err(map_eof)?;
+        remaining -= take;
+    }
     Ok(buf)
 }
 

@@ -247,7 +247,21 @@ pub async fn ssh_list_wsl_distros(
         }
     };
 
-    let distros = ssh_core::pty::list_wsl_distros(&handle).await;
+    // The probe already has a 10 s internal deadline, but this command must
+    // also be bounded: a keychain/dialog stall before the probe cannot hang
+    // the settings form forever.
+    let distros = match tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        ssh_core::pty::list_wsl_distros(&handle),
+    )
+    .await
+    {
+        Ok(distros) => distros,
+        Err(_) => {
+            tracing::warn!("listing WSL distributions timed out");
+            Vec::new()
+        }
+    };
     drop(handle);
     Ok(distros)
 }

@@ -1,0 +1,45 @@
+[package]
+name = "rdp-auth-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+# Its own workspace, for the same reason `rdp-codecs/fuzz` is: `libfuzzer-sys`
+# and `arbitrary` must never appear in a workspace member's dependency table
+# (AGENT_BRIEF D11, PRDRDP/00 R40). The root Cargo.toml already lists this
+# directory under `exclude`, so a plain `cargo build` never sees either crate.
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = "1"
+
+[dependencies.rdp-auth]
+path = ".."
+
+# `cargo fuzz build` is a CI step, so these must keep compiling. Optimised,
+# because an unoptimised parser makes the fuzzer's executions per second an
+# order of magnitude worse; debug assertions on, because a parse that panics
+# on hostile bytes is exactly what these targets exist to find.
+[profile.release]
+debug = 1
+debug-assertions = true
+overflow-checks = true
+
+[[bin]]
+name = "fuzz_ntlm"
+path = "fuzz_targets/fuzz_ntlm.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ts_request"
+path = "fuzz_targets/fuzz_ts_request.rs"
+test = false
+doc = false
+bench = false

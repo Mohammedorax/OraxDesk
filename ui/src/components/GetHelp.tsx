@@ -1,3 +1,4 @@
+import { BoundaryPermissions } from "./BoundaryPermissions";
 import { useEffect, useState, type ReactNode } from "react";
 import { BoundaryProviderSetup } from "./BoundaryProviderSetup";
 import { DeviceNumber } from "./DeviceNumber";
@@ -43,13 +44,13 @@ export function GetHelp({ variant = "toolbar" }: { variant?: "toolbar" | "hero" 
         type="button"
         className={
           hero
-            ? "btn-primary px-6 py-3 text-base"
+            ? "btn-secondary px-6 py-3 text-base"
             : `rounded-md border px-3 py-1.5 text-sm hover:bg-inset ${busy ? "border-danger text-danger" : "border-subtle text-primary"}`
         }
         onClick={show}
         title={t("gethelp.intro")}
       >
-        {view?.connected || helping ? t("gethelp.sharing") : t("gethelp.button")}
+        {view?.connected || helping ? t("gethelp.sharing") : t("gethelp.receiveHelp")}
       </button>
       {/*
         The shared Dialog primitive, not a native <dialog>. A native one is in
@@ -61,9 +62,9 @@ export function GetHelp({ variant = "toolbar" }: { variant?: "toolbar" | "hero" 
         the pane being the visible one, which is what stops that.
       */}
       {open ? (
-        <Dialog title={t("gethelp.title")} onClose={close} width={720}>
+        <Dialog title={t("gethelp.receiveHelp")} onClose={close} width={720}>
           {view ? (
-            <Body view={view} />
+            <GetHelpBody view={view} />
           ) : (
             // The window used to open EMPTY: the support state arrives from
             // the shell a moment later, and until it did there was nothing
@@ -78,7 +79,8 @@ export function GetHelp({ variant = "toolbar" }: { variant?: "toolbar" | "hero" 
   );
 }
 
-function Body({ view }: { view: SupportView }): ReactNode {
+/** The shared help body, embedded in the unified help screen. */
+export function GetHelpBody({ view }: { view: SupportView }): ReactNode {
   const { t } = useI18n();
   const [error, setError] = useState("");
   const run = (action: () => Promise<unknown>) => {
@@ -331,14 +333,17 @@ function Sharing({ view, run }: { view: SupportView; run: Run }): ReactNode {
       ) : null}
       {view.toolsOffered ? (
         <>
-          <label className="flex items-center gap-2 text-sm">
+          {view.separateGrants ? (
+            <BoundaryPermissions grants={view.grants} audioAvailable={view.audioAvailable}
+              onChange={(grants) => run(() => support.setTools(grants.tools, grants))} />
+          ) : <label className="flex items-center gap-2 text-sm">
             <input
               type="checkbox"
               checked={view.tools}
               onChange={(event) => run(() => support.setTools(event.target.checked))}
             />
             {t("gethelp.allowTools")}
-          </label>
+          </label>}
           {view.activity.length > 0 ? (
             <div>
               <p className="text-xs text-secondary">{t("gethelp.toolsDid")}</p>
@@ -490,7 +495,12 @@ function UnattendedSettings({ view, run }: { view: SupportView; run: Run }): Rea
         <p className="text-xs text-secondary">{t("gethelp.noPairedYet")}</p>
       ) : (
         <ul className="flex flex-col gap-1">
-          {u.helpers.map((helper) => (
+          {u.helpers.map((helper) => {
+            const grants = {
+              tools: helper.commands ?? helper.tools, files: helper.files ?? helper.tools,
+              clipboard: helper.clipboard ?? false, audio: helper.audio ?? false,
+            };
+            return (
             <li key={helper.id} className="flex flex-wrap items-center gap-3">
               <span className="font-medium">{helper.name}</span>
               <span className="mono text-xs text-secondary">{shortId(helper.id)}</span>
@@ -498,26 +508,18 @@ function UnattendedSettings({ view, run }: { view: SupportView; run: Run }): Rea
                 <input
                   type="checkbox"
                   checked={helper.control}
-                  onChange={(event) => run(() => support.setHelper(helper.id, event.target.checked, helper.tools))}
+                  onChange={(event) => run(() => support.setHelper(helper.id, event.target.checked, grants))}
                 />
                 {t("gethelp.mayControl")}
               </label>
-              <label
-                className="flex items-center gap-1 text-xs"
-                title={t("gethelp.toolsNote")}
-              >
-                <input
-                  type="checkbox"
-                  checked={helper.tools}
-                  onChange={(event) => run(() => support.setHelper(helper.id, helper.control, event.target.checked))}
-                />
-                {t("gethelp.mayRunTools")}
-              </label>
+              <BoundaryPermissions grants={grants} audioAvailable={view.audioAvailable}
+                onChange={(next) => run(() => support.setHelper(helper.id, helper.control, next))} />
               <button type="button" className="btn-secondary ms-auto px-2.5 py-1 text-xs" onClick={() => run(() => support.removeHelper(helper.id))}>
                 {t("gethelp.remove")}
               </button>
             </li>
-          ))}
+            );
+          })}
         </ul>
       )}
       <p className="mt-2 text-xs text-secondary">{t("gethelp.unattendedPassword")}</p>

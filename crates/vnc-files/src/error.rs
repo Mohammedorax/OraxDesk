@@ -5,7 +5,7 @@
 //! `{host}:{port}`, so an IPv6 host reads as `[::1]:22` and the user can see
 //! where the address stops and the port starts.
 
-use crate::config::host_port;
+use ssh_transport::host_port;
 
 /// Everything that can go wrong in the SFTP sidecar.
 #[derive(Debug, thiserror::Error)]

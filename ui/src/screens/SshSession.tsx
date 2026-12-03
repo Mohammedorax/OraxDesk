@@ -31,10 +31,12 @@ import { CertPrompt } from "../components/CertPrompt";
 import { CredentialPrompt } from "../components/CredentialPrompt";
 import { SshHostKeyPrompt } from "../components/SshHostKeyPrompt";
 import { ToastShelf } from "../components/primitives";
+import { useLocalOffline } from "../hooks/useLocalOffline";
 import { useToasts } from "../state/ToastContext";
 import { useT } from "../lib/i18n";
 import { classNames } from "../lib/util";
-import { inTauri, safeInvoke } from "../lib/tauri";
+import { inTauri, safeInvoke, writeClipboard } from "../lib/tauri";
+import { sessionReport } from "../lib/sessionReport";
 import type { SessionState } from "../lib/types";
 
 /**
@@ -135,7 +137,7 @@ export function SshSession({
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
-  const { push } = useToasts();
+  const { push, dismiss: dismissToast } = useToasts();
 
   const bridge = useMemo<SessionBridge>(
     () => ({
@@ -161,6 +163,19 @@ export function SshSession({
   );
 
   const session = useSession(params, bridge);
+  const localOffline = useLocalOffline();
+  const offlineDuringSession = localOffline && session.state.state === "connected";
+  const warnedOffline = useRef(false);
+  useEffect(() => {
+    if (!offlineDuringSession) {
+      warnedOffline.current = false;
+      return;
+    }
+    if (!owns || warnedOffline.current) return;
+    warnedOffline.current = true;
+    const toastId = push("warning", t("diagnose.localOffline"));
+    return () => dismissToast(toastId);
+  }, [dismissToast, offlineDuringSession, owns, push, t]);
   const sessionRef = useRef(session);
   sessionRef.current = session;
 
@@ -390,6 +405,12 @@ export function SshSession({
   // ------------------------------------------------------------- render
 
   const st = session.state;
+  const copyDiagnostics = (): void => {
+    void writeClipboard(sessionReport({
+      protocol: "ssh", state: st, quality: null, stats: null, size: null, localOffline,
+    })).then((copied) => push(copied ? "success" : "warning",
+      t(copied ? "session.diagnosticsCopied" : "session.diagnosticsCopyFailed")));
+  };
   const showConnecting =
     st.state === "resolving" || st.state === "connecting" ||
     st.state === "authenticating" || st.state === "negotiating" || st.state === "idle";
@@ -430,8 +451,10 @@ export function SshSession({
             attempt={st.attempt}
             nextRetryMs={st.next_retry_ms}
             reason={st.reason}
+            symbol={st.symbol}
             onRetryNow={session.reconnectNow}
             onDisconnect={session.disconnect}
+            onCopyDiagnostics={copyDiagnostics}
           />
         ) : null}
 
@@ -440,10 +463,12 @@ export function SshSession({
             name={params.name}
             reason={st.reason}
             canRetry={st.can_retry}
+            symbol={st.symbol}
             profileId={params.profileId}
             onEditSecurity={null}
             onReconnect={session.retryConnect}
             onClose={dismiss}
+            onCopyDiagnostics={copyDiagnostics}
           />
         ) : null}
       </div>

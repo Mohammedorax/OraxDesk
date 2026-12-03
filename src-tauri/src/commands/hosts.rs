@@ -3,7 +3,7 @@
 //! All storage calls are synchronous SQLite (`vnc_store::Store`), so every
 //! command hops to `spawn_blocking` via [`super::blocking`].
 
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 use vnc_store::{Group, HistoryEntry, HostProfile, Tag};
 
 use crate::state::AppState;
@@ -25,13 +25,23 @@ pub async fn get_host(
 
 #[tauri::command]
 pub async fn save_host(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     profile: HostProfile,
 ) -> Result<HostProfile, String> {
     let store = state.store.clone();
     validate_profile(&profile)?;
     let returned = profile.clone();
+    let id = profile.id.clone();
     super::blocking(move || store.save_host(&profile)).await?;
+    // A rename or address change made in one window leaves every other
+    // window's cached profile stale until a manual refresh.
+    if let Err(e) = app.emit(
+        "hosts://changed",
+        serde_json::json!({ "hostId": id, "saved": true }),
+    ) {
+        tracing::warn!("could not announce the host save: {e}");
+    }
     Ok(returned)
 }
 
@@ -80,11 +90,16 @@ fn validate_profile(profile: &HostProfile) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn delete_host(state: State<'_, AppState>, host_id: String) -> Result<(), String> {
+pub async fn delete_host(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    host_id: String,
+) -> Result<(), String> {
     let store = state.store.clone();
     let credentials = state.credentials.clone();
+    let deleted_id = host_id.clone();
     super::blocking(move || {
-        store.delete_host(&host_id).map_err(|error| error.to_string())?;
+        store.delete_host(&deleted_id).map_err(|error| error.to_string())?;
         // The stored credential goes with the host.
         //
         // `Store::delete_host` only removes the OS keychain entry, and only
@@ -98,19 +113,41 @@ pub async fn delete_host(state: State<'_, AppState>, host_id: String) -> Result<
         // A locked vault is not a failure worth refusing the delete over:
         // the host is gone either way, and the entry is unreachable until
         // the vault is unlocked, at which point it can be removed.
-        if let Err(error) = credentials.delete(&host_id) {
-            tracing::warn!(host_id = %host_id, error = %error, "could not remove the stored credential");
+        if let Err(error) = credentials.delete(&deleted_id) {
+            if matches!(error, vnc_store::Error::Locked) {
+                super::credentials::defer_credential_delete(&store, &deleted_id);
+            } else {
+                tracing::warn!(host_id = %deleted_id, error = %error, "could not remove the stored credential");
+            }
         }
         Ok::<(), String>(())
     })
-    .await
+    .await?;
+    // A session window on this host must hear about it: the window keeps
+    // running off the address it captured at connect time, and the next
+    // reconnect would silently re-prompt for a password the person believes
+    // is saved.
+    if let Err(e) = app.emit(
+        "hosts://changed",
+        serde_json::json!({ "hostId": host_id, "deleted": true }),
+    ) {
+        tracing::warn!("could not announce the host deletion: {e}");
+    }
+    Ok(())
 }
 
 /// Bump `last_connected`/`connect_count` after a successful connect.
 #[tauri::command]
-pub async fn touch_connected(state: State<'_, AppState>, host_id: String) -> Result<(), String> {
+pub async fn touch_connected(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    host_id: String,
+) -> Result<(), String> {
     let store = state.store.clone();
-    super::blocking(move || store.touch_connected(&host_id)).await
+    let result = super::blocking(move || store.touch_connected(&host_id)).await;
+    // The tray's recent-hosts list follows the connections, not the clock.
+    crate::tray::refresh(&app);
+    result
 }
 
 #[tauri::command]
@@ -120,10 +157,17 @@ pub async fn list_groups(state: State<'_, AppState>) -> Result<Vec<Group>, Strin
 }
 
 #[tauri::command]
-pub async fn save_group(state: State<'_, AppState>, group: Group) -> Result<Group, String> {
+pub async fn save_group(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    group: Group,
+) -> Result<Group, String> {
     let store = state.store.clone();
     let returned = group.clone();
     super::blocking(move || store.save_group(&group)).await?;
+    if let Err(e) = app.emit("hosts://changed", serde_json::json!({ "saved": true })) {
+        tracing::warn!("could not announce the group save: {e}");
+    }
     Ok(returned)
 }
 
@@ -140,10 +184,17 @@ pub async fn list_tags(state: State<'_, AppState>) -> Result<Vec<Tag>, String> {
 }
 
 #[tauri::command]
-pub async fn save_tag(state: State<'_, AppState>, tag: Tag) -> Result<Tag, String> {
+pub async fn save_tag(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    tag: Tag,
+) -> Result<Tag, String> {
     let store = state.store.clone();
     let returned = tag.clone();
     super::blocking(move || store.save_tag(&tag)).await?;
+    if let Err(e) = app.emit("hosts://changed", serde_json::json!({ "saved": true })) {
+        tracing::warn!("could not announce the tag save: {e}");
+    }
     Ok(returned)
 }
 
@@ -223,7 +274,13 @@ pub async fn get_thumbnail(
     host_id: String,
 ) -> Result<tauri::ipc::Response, String> {
     let store = state.store.clone();
-    let bytes: Option<Vec<u8>> = super::blocking(move || store.load_thumbnail(&host_id)).await?;
+    let lookup_id = host_id.clone();
+    let bytes: Option<Vec<u8>> = super::blocking(move || store.load_thumbnail(&lookup_id)).await?;
+    if bytes.is_none() {
+        // An unreadable thumbnail file is indistinguishable from "no
+        // thumbnail yet", so a corrupted cache looks like a blank tile forever.
+        tracing::warn!(host = %host_id, "no thumbnail could be loaded for this host");
+    }
     Ok(tauri::ipc::Response::new(bytes.unwrap_or_default()))
 }
 

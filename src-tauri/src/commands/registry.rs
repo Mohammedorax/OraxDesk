@@ -219,6 +219,11 @@ async fn origin(state: &AppState, named: &str) -> Result<String, String> {
 /// reason the other commands can refuse an origin the app did not choose.
 #[tauri::command]
 pub async fn registry_set_origin(state: State<'_, AppState>, url: String) -> Result<(), String> {
+    // A deployment that pins the registry through the environment must not
+    // have a compromised webview redirect the signed calls to its own host.
+    if configured_url().is_some() {
+        return Err("the registry origin is fixed by this deployment".into());
+    }
     let url = url.trim().to_string();
     if url.is_empty() {
         let store = state.store.clone();
@@ -441,10 +446,17 @@ pub async fn registry_lookup_number(
     url: String,
     number: String,
 ) -> Result<orax_registry::DeviceRecord, String> {
-    client(&origin(&state, &url).await?)?
+    let record = client(&origin(&state, &url).await?)?
         .lookup_by_number(&number)
         .await
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    // A revoked device still has its number in the registry, but nobody may
+    // connect to it by that number any more. The inbox path already checked
+    // this; the direct lookup (QuickConnect, deep links, the shell) did not.
+    if record.revoked_at.is_some() {
+        return Err(format!("device {number} has been revoked"));
+    }
+    Ok(record)
 }
 
 /// Host side: withdraw a code before it is used.

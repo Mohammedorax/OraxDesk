@@ -11,7 +11,9 @@
 use std::future::Future;
 use std::task::{Context, Poll};
 
-use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput};
+use criterion::{
+    black_box, criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput,
+};
 use flate2::{Compress, Compression, FlushCompress};
 
 use vnc_core::encodings::{decode_rect, DecoderState};
@@ -991,12 +993,62 @@ fn bench_before_after(c: &mut Criterion) {
     g.finish();
 }
 
+// ---------------------------------------------------------------------------
+// JPEG pre-decode: the shipping path
+//
+// `decode_jpeg_to_rgba_limited` runs on EVERY JPEG rect before the webview
+// sees it (`src-tauri/src/framing.rs`): WebView2's `createImageBitmap` was
+// measured at 89–116 ms per frame against 2–3 ms for this decoder, so the
+// software path won and became the hot path. It had no benchmark at all,
+// which is why this group exists. Fixtures are encoded ONCE outside the
+// timed loop with the same `image` encoder the boundary host uses.
+// ---------------------------------------------------------------------------
+
+fn encode_jpeg(bgrx: &[u8], w: usize, h: usize) -> Vec<u8> {
+    use image::ImageEncoder;
+    let rgb: Vec<u8> = bgrx
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|p| [p[2], p[1], p[0]])
+        .collect();
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80)
+        .write_image(&rgb, w as u32, h as u32, image::ExtendedColorType::Rgb8)
+        .expect("the synthetic desktop is a valid image");
+    out
+}
+
+fn bench_jpeg(c: &mut Criterion) {
+    use vnc_core::decode_jpeg_to_rgba_limited;
+
+    let mut group = c.benchmark_group("jpeg");
+    // A 64x64 tile is what Tight actually sends per rect; the full screen is
+    // the worst case a single rect can carry.
+    let cases: [(usize, usize, &str); 3] = [
+        (64, 64, "tile_64"),
+        (1920, 1080, "screen_1080p"),
+        (3840, 2160, "screen_4k"),
+    ];
+    for (w, h, label) in cases {
+        let bytes = encode_jpeg(&synth_desktop(w, h), w, h);
+        group.throughput(Throughput::Elements((w * h) as u64));
+        group.bench_with_input(BenchmarkId::new("decode", label), &bytes, |b, bytes| {
+            b.iter(|| {
+                decode_jpeg_to_rgba_limited(black_box(bytes), w * h).expect("fixture decodes")
+            })
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_decoders,
     bench_framebuffer,
     bench_thumbnail,
     bench_damage_union,
+    bench_jpeg,
     bench_before_after
 );
 criterion_main!(benches);

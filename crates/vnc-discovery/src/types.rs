@@ -338,7 +338,10 @@ impl Default for ScanOptions {
             ports: (5900..=5906).collect(),
             concurrency: 200,
             connect_timeout: Duration::from_millis(500),
-            max_rate_per_sec: 500,
+            // 500/s was a visible burst on slow uplinks and saturated Wi-Fi,
+            // and the Library starts a scan on mount. The limiter still
+            // spaces probes; this only lowers the ceiling.
+            max_rate_per_sec: 200,
             allow_large: false,
             include_local: false,
             resolve_names: true,

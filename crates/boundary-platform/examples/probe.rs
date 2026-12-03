@@ -1,5 +1,5 @@
 //! Check capture size and pointer mapping on this machine.
-//! cargo run -p boundary-platform --example probe
+//! cargo run -p boundary-platform --example platform_probe
 use boundary_session::Input;
 fn main() -> anyhow::Result<()> {
     for d in boundary_platform::displays()? {

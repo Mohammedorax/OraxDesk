@@ -7,6 +7,16 @@ pub enum Error {
     #[error("database error: {0}")]
     Db(#[from] rusqlite::Error),
 
+    #[error("database schema migration {version} failed: {source}")]
+    Migration {
+        version: usize,
+        #[source]
+        source: rusqlite::Error,
+    },
+
+    #[error("the library is read-only after a failed database migration")]
+    ReadOnlyLibrary,
+
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -14,7 +24,7 @@ pub enum Error {
     Json(#[from] serde_json::Error),
 
     #[error("keychain error: {0}")]
-    Keyring(#[from] keyring::Error),
+    Keyring(#[from] keychain_store::keyring::Error),
 
     #[error("credential store is locked; unlock it with the master password first")]
     Locked,

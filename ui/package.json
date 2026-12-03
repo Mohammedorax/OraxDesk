@@ -1,14 +1,21 @@
 {
   "name": "deskvncviewer-ui",
   "private": true,
-  "version": "0.31.9",
+  "version": "0.31.11",
   "type": "module",
+  "packageManager": "npm@11.5.2",
+  "engines": {
+    "node": ">=24.15.0"
+  },
   "scripts": {
     "dev": "vite",
     "build": "vite build",
     "typecheck": "tsc --noEmit",
     "preview": "vite preview",
-    "test": "vitest run"
+    "pretest": "node scripts/check-node.mjs",
+    "test": "vitest run",
+    "pretest:e2e": "npm run build",
+    "test:e2e": "playwright test"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.4.0",
@@ -22,14 +29,16 @@
     "react-dom": "^19.2.8"
   },
   "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
+    "@playwright/test": "1.65.1",
     "@tailwindcss/vite": "^4.1.0",
     "@types/react": "^19.2.17",
     "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^6.0.5",
-    "jsdom": "^30.0.1",
+    "jsdom": "^31.0.0",
     "tailwindcss": "^4.1.0",
     "typescript": "^7.0.2",
     "vite": "^8.2.0",
-    "vitest": "^4.1.10"
+    "vitest": "^5.1.0"
   }
 }

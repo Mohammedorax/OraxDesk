@@ -1,5 +1,5 @@
 use crate::{
-    Desktop, Frame, Input, Invitation, tools,
+    Audio, ConnectionFailure, Desktop, Frame, Grants, Input, Invitation, ScreenQuality, tools,
     wire::{self, Message},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -29,16 +29,21 @@ pub enum Event {
         name: String,
         peer: String,
         tools: bool,
+        separate_grants: bool,
         answer: oneshot::Sender<Approval>,
     },
     Connected {
         peer: String,
         control: bool,
+        screen_quality: bool,
     },
     Control(bool),
     /// On the helper's side: the person changed whether commands and files
     /// are allowed.
     Tools(bool),
+    Clipboard(String),
+    /// On the host, the current clipboard was too large to share.
+    ClipboardTooLong(bool),
     /// On the host's side: one line for each command or file request the
     /// helper ran, so the person can see what was done.
     Activity(String),
@@ -61,6 +66,8 @@ pub enum Route {
 pub struct Connectivity {
     pub route: Option<Route>,
     pub rtt: Option<Duration>,
+    /// A screen is currently taking longer than expected to transfer.
+    pub screen_slow: bool,
     pub warning: Option<String>,
 }
 #[derive(Clone)]
@@ -134,15 +141,22 @@ struct Permission {
     allowed: bool,
     generation: u64,
 }
+enum DesktopCommand {
+    Input(Input),
+    Clipboard(String),
+}
+
 pub struct Session {
     pub events: mpsc::Receiver<Event>,
     pub frames: watch::Receiver<Option<Arc<Frame>>>,
     pub connectivity: watch::Receiver<Connectivity>,
-    input: mpsc::Sender<Input>,
+    pub audio: mpsc::Receiver<Audio>,
+    input: mpsc::Sender<DesktopCommand>,
+    screen_quality: watch::Sender<Option<ScreenQuality>>,
     control: watch::Sender<Permission>,
     /// On the host's side, whether the person allows commands and files. On
     /// the helper's side, what the host last said about it.
-    tools: watch::Sender<bool>,
+    tools: watch::Sender<Grants>,
     client: watch::Receiver<Option<tools::Client>>,
     pairing: mpsc::Sender<(String, String)>,
     cancel: CancellationToken,
@@ -155,11 +169,17 @@ impl Session {
     /// requests. It takes effect for the next request that arrives, and the
     /// helper is told.
     pub fn set_tools(&self, allowed: bool) {
-        self.tools.send_replace(allowed);
+        self.set_grants(Grants::legacy(allowed));
+    }
+    pub fn set_grants(&self, grants: Grants) {
+        self.tools.send_replace(grants);
+    }
+    pub fn grants(&self) -> Grants {
+        *self.tools.borrow()
     }
     /// On the host's side, whether commands and files are allowed now.
     pub fn tools_allowed(&self) -> bool {
-        *self.tools.borrow()
+        self.grants().tools
     }
     /// On the helper's side: how to send commands and file requests, once the
     /// host has let this helper in and said it serves them. `None` before
@@ -186,14 +206,32 @@ impl Session {
             p.generation += 1;
         });
     }
+    pub fn send_clipboard(&self, text: String) {
+        if self.grants().clipboard {
+            let _ = self.input.try_send(DesktopCommand::Clipboard(text));
+        }
+    }
+
+    pub fn set_screen_quality(&self, quality: ScreenQuality) {
+        self.screen_quality.send_if_modified(|current| {
+            if *current == Some(quality) {
+                return false;
+            }
+            *current = Some(quality);
+            true
+        });
+    }
+
     pub fn input(&self, input: Input) -> Result<()> {
         input.validate()?;
-        match self.input.try_send(input) {
+        match self.input.try_send(DesktopCommand::Input(input)) {
             Ok(()) => Ok(()),
             // A move is superseded by the next one, so while the link is
             // slow a full queue drops it. Ending the session for it froze
             // the picture for the person moving the mouse.
-            Err(mpsc::error::TrySendError::Full(Input::Move { .. })) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(DesktopCommand::Input(Input::Move { .. }))) => {
+                Ok(())
+            }
             Err(_) => {
                 // Never silently lose a key release when the queue fills.
                 self.stop();
@@ -208,13 +246,16 @@ impl Drop for Session {
     }
 }
 pub(crate) struct Worker {
+    pub(crate) resumable_uploads: Option<Arc<tools::ResumableUploads>>,
     connectivity: watch::Sender<Connectivity>,
     events: mpsc::Sender<Event>,
     frames: watch::Sender<Option<Arc<Frame>>>,
-    input: mpsc::Receiver<Input>,
+    input: mpsc::Receiver<DesktopCommand>,
+    screen_quality: watch::Receiver<Option<ScreenQuality>>,
+    audio: mpsc::Sender<Audio>,
     control: watch::Receiver<Permission>,
     control_tx: watch::Sender<Permission>,
-    pub(crate) tools_tx: watch::Sender<bool>,
+    pub(crate) tools_tx: watch::Sender<Grants>,
     client: watch::Sender<Option<tools::Client>>,
     pairing: mpsc::Receiver<(String, String)>,
     cancel: CancellationToken,
@@ -223,14 +264,16 @@ pub(crate) fn channels() -> (Session, Worker) {
     let (connectivity_tx, connectivity) = watch::channel(Connectivity::default());
     let (events_tx, events) = mpsc::channel(32);
     let (frames_tx, frames) = watch::channel(None);
+    let (audio_tx, audio) = mpsc::channel(24);
     let (input, input_rx) = mpsc::channel(128);
+    let (screen_quality, requested_quality) = watch::channel(None);
     let (pairing, pairing_rx) = mpsc::channel(4);
     let (control, control_rx) = watch::channel(Permission {
         allowed: false,
         generation: 0,
     });
     // Off until somebody says otherwise, on both sides.
-    let (tools_tx, _) = watch::channel(false);
+    let (tools_tx, _) = watch::channel(Grants::default());
     let (client_tx, client) = watch::channel(None);
     let cancel = CancellationToken::new();
     (
@@ -238,7 +281,9 @@ pub(crate) fn channels() -> (Session, Worker) {
             connectivity,
             events,
             frames,
+            audio,
             input,
+            screen_quality,
             control: control.clone(),
             tools: tools_tx.clone(),
             client,
@@ -246,10 +291,13 @@ pub(crate) fn channels() -> (Session, Worker) {
             cancel: cancel.clone(),
         },
         Worker {
+            resumable_uploads: None,
             connectivity: connectivity_tx,
             events: events_tx,
             frames: frames_tx,
+            audio: audio_tx,
             input: input_rx,
+            screen_quality: requested_quality,
             control: control_rx,
             control_tx: control.clone(),
             tools_tx,
@@ -486,14 +534,25 @@ fn route_snapshot(connection: &Connection) -> (Route, Option<Duration>) {
         None => (Route::Unknown, None),
     }
 }
-async fn monitor_route(connection: &Connection, updates: &watch::Sender<Connectivity>) {
+async fn monitor_route(
+    connection: &Connection,
+    updates: &watch::Sender<Connectivity>,
+    screen_started: &watch::Receiver<Option<Instant>>,
+) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _ = connection.closed() => return,
             _ = tick.tick() => {
                 let (route, rtt) = route_snapshot(connection);
-                updates.send_modify(|info| { info.route = Some(route); info.rtt = rtt; });
+                let screen_slow = screen_started.borrow()
+                    .is_some_and(|started| started.elapsed() >= Duration::from_secs(1));
+                updates.send_modify(|info| {
+                    info.route = Some(route);
+                    info.rtt = rtt;
+                    info.screen_slow = screen_slow;
+                });
             }
         }
     }
@@ -558,10 +617,11 @@ where
             let connection = incoming.await?;
             let guard = Close(connection.clone());
             let (send, mut recv) = connection.accept_bi().await?;
-            let (name, tools, jpeg) = wire::validate_hello(wire::read(&mut recv).await?, &invite)?;
-            Ok::<_, anyhow::Error>((guard, send, recv, name, tools, jpeg))
+            let (name, tools, jpeg, separate_grants) =
+                wire::validate_hello(wire::read(&mut recv).await?, &invite)?;
+            Ok::<_, anyhow::Error>((guard, send, recv, name, tools, jpeg, separate_grants))
         };
-        let Ok(Ok((guard, mut send, recv, name, tools, jpeg))) =
+        let Ok(Ok((guard, mut send, recv, name, tools, jpeg, separate_grants))) =
             tokio::time::timeout(Duration::from_secs(5), handshake).await
         else {
             continue;
@@ -570,15 +630,19 @@ where
         let peer = connection.remote_id().to_string();
         let (answer, decision) = oneshot::channel();
         // Whatever an earlier helper was allowed is not this one's.
-        worker.tools_tx.send_replace(false);
+        worker.tools_tx.send_replace(Grants::default());
         worker
             .emit(Event::Approval {
                 name,
                 peer: peer.clone(),
                 tools,
+                separate_grants,
                 answer,
             })
             .await?;
+        if separate_grants && wire::write(&mut send, &Message::Pending).await.is_err() {
+            continue;
+        }
         let decision = tokio::select! {
             _ = connection.closed() => continue,
             decision = tokio::time::timeout_at(deadline.min(tokio::time::Instant::now() + Duration::from_secs(60)), decision) => decision,
@@ -593,7 +657,16 @@ where
         };
         // The invitation is consumed by this session, even if the peer later disconnects.
         let result = serve(
-            worker, connection, send, recv, peer, allowed, tools, jpeg, desktop,
+            worker,
+            connection,
+            send,
+            recv,
+            peer,
+            allowed,
+            tools,
+            jpeg,
+            separate_grants,
+            desktop,
         )
         .await;
         drop(guard);
@@ -619,6 +692,7 @@ pub(crate) async fn serve<F>(
     allowed: bool,
     tools: bool,
     jpeg: bool,
+    separate_grants: bool,
     desktop: F,
 ) -> Result<()>
 where
@@ -627,8 +701,9 @@ where
     let mut tools_rx = worker.tools_tx.subscribe();
     if !tools {
         // A helper that cannot send them is never allowed them, whatever was set.
-        worker.tools_tx.send_replace(false);
+        worker.tools_tx.send_replace(Grants::default());
     }
+    let separate_grants = tools && separate_grants;
     let tools_now = *tools_rx.borrow_and_update();
     worker.control_tx.send_modify(|p| {
         p.allowed = allowed;
@@ -638,15 +713,49 @@ where
     let input_permission = worker.control.clone();
     let (input_tx, input_rx) = mpsc::channel(128);
     let (screen_tx, screen_rx) = watch::channel(None::<Arc<Vec<u8>>>);
+    let (screen_started, screen_transfer) = watch::channel(None);
+    let (quality_tx, quality_rx) = watch::channel(None);
+    let connectivity = worker.connectivity.subscribe();
+    let (clipboard_tx, mut clipboard_rx) = watch::channel(None);
+    let (audio_tx, mut audio_rx) = mpsc::channel::<Audio>(24);
+    let grants = worker.tools_tx.subscribe();
+    let desktop_grants = worker.tools_tx.clone();
+    let media_events = worker.events.clone();
     let cancel = worker.cancel.clone();
     let capture = tokio::task::spawn_blocking(move || {
-        desktop_loop(desktop, input_rx, permission_rx, screen_tx, cancel, jpeg)
+        let media = DesktopMedia {
+            grants: desktop_grants,
+            clipboard_tx,
+            audio_tx,
+            events: media_events,
+            separate_grants,
+            clipboard_enabled: false,
+            audio_enabled: false,
+            clipboard: None,
+        };
+        desktop_loop(
+            desktop,
+            input_rx,
+            permission_rx,
+            screen_tx,
+            cancel,
+            media,
+            ScreenSettings {
+                jpeg,
+                quality: quality_rx,
+                connectivity,
+            },
+        )
     });
     wire::write(
         &mut send,
         &Message::Granted {
             control: allowed,
-            tools: tools.then_some(tools_now),
+            tools: tools.then_some(tools_now.legacy_allowed()),
+            grants: separate_grants.then_some(tools_now),
+            screen_quality: jpeg.then_some(true),
+            upload_resume: (separate_grants && worker.resumable_uploads.is_some()).then_some(true),
+            file_integrity: separate_grants.then_some(true),
         },
     )
     .await?;
@@ -654,6 +763,7 @@ where
         .emit(Event::Connected {
             peer,
             control: allowed,
+            screen_quality: jpeg,
         })
         .await?;
     // Ignore the initial false UI value; subsequent changes are local permission decisions.
@@ -666,15 +776,28 @@ where
                     .context("Helper stopped responding")??;
             match message {
                 Message::Ping => {}
+                Message::ScreenQuality(quality) if jpeg => {
+                    quality_tx.send_replace(Some(quality));
+                }
+                Message::Clipboard(text) if separate_grants => {
+                    if grants.borrow().clipboard {
+                        let _ = input_tx.try_send((0, DesktopCommand::Clipboard(text)));
+                    }
+                }
                 Message::Input(input) => {
                     input.validate()?;
                     let permission = *input_permission.borrow();
                     if permission.allowed || matches!(input, Input::Release) {
-                        match input_tx.try_send((permission.generation, input)) {
+                        match input_tx
+                            .try_send((permission.generation, DesktopCommand::Input(input)))
+                        {
                             Ok(()) => {}
                             // The next move supersedes this one; dropping it
                             // while the screen is busy beats ending the session.
-                            Err(mpsc::error::TrySendError::Full((_, Input::Move { .. }))) => {}
+                            Err(mpsc::error::TrySendError::Full((
+                                _,
+                                DesktopCommand::Input(Input::Move { .. }),
+                            ))) => {}
                             Err(_) => bail!("Input rate exceeded. Session stopped"),
                         }
                     }
@@ -686,6 +809,7 @@ where
         Ok::<(), anyhow::Error>(())
     };
     let write_control = async {
+        let mut clipboard_too_long = false;
         loop {
             tokio::select! {
                 changed = worker.control.changed() => {
@@ -696,10 +820,34 @@ where
                 Some((machine, name)) = worker.pairing.recv() => {
                     wire::write(&mut send, &Message::Paired { machine, name }).await?;
                 }
+                changed = clipboard_rx.changed(), if separate_grants => {
+                    changed?;
+                    let text = clipboard_rx.borrow_and_update().clone();
+                    if !grants.borrow().clipboard { continue; }
+                    let had_text = text.is_some();
+                    let message = text.and_then(wire::clipboard_message);
+                    let too_long = had_text && message.is_none();
+                    if too_long != clipboard_too_long {
+                        clipboard_too_long = too_long;
+                        let _ = worker.events.send(Event::ClipboardTooLong(too_long)).await;
+                    }
+                    if let Some(message) = message {
+                        wire::write(&mut send, &message).await?;
+                    }
+                }
                 changed = tools_rx.changed(), if tools => {
                     changed?;
                     let now = *tools_rx.borrow_and_update();
-                    wire::write(&mut send, &Message::Tools(now)).await?;
+                    if !now.clipboard && clipboard_too_long {
+                        clipboard_too_long = false;
+                        let _ = worker.events.send(Event::ClipboardTooLong(false)).await;
+                    }
+                    let change = if separate_grants {
+                        Message::Grants(now)
+                    } else {
+                        Message::Tools(now.legacy_allowed())
+                    };
+                    wire::write(&mut send, &change).await?;
                 }
             }
         }
@@ -711,33 +859,179 @@ where
         if !tools {
             return std::future::pending::<Result<()>>().await;
         }
-        tools::serve(connection, worker.tools_tx.subscribe(), move |line| {
-            let activity = activity.clone();
-            tokio::spawn(async move {
-                let _ = activity.send(Event::Activity(line)).await;
-            });
-        })
+        tools::serve(
+            connection,
+            worker.tools_tx.subscribe(),
+            separate_grants,
+            worker.resumable_uploads.clone(),
+            move |line| {
+                let activity = activity.clone();
+                tokio::spawn(async move {
+                    let _ = activity.send(Event::Activity(line)).await;
+                });
+            },
+        )
         .await
     };
+    let send_audio = async {
+        while let Some(packet) = audio_rx.recv().await {
+            if grants.borrow().audio
+                && let Some(bytes) = packet.encode()
+            {
+                let _ = connection.send_datagram(bytes.into());
+            }
+        }
+        std::future::pending::<()>().await;
+    };
     let result = tokio::select! {
-        _ = monitor_route(connection, &worker.connectivity) => Ok(()),
+        _ = send_audio => Ok(()),
+        _ = monitor_route(connection, &worker.connectivity, &screen_transfer) => Ok(()),
         result = read_input => result,
         result = write_control => result,
         result = serve_tools => result,
-        result = send_screens(connection, screen_rx) => result,
+        result = send_screens(connection, screen_rx, screen_started) => result,
         result = capture => result.context("Capture worker failed")?,
         _ = connection.closed() => Ok(()),
     };
     result
 }
 
+struct DesktopMedia {
+    grants: watch::Sender<Grants>,
+    clipboard_tx: watch::Sender<Option<String>>,
+    audio_tx: mpsc::Sender<Audio>,
+    events: mpsc::Sender<Event>,
+    separate_grants: bool,
+    clipboard_enabled: bool,
+    audio_enabled: bool,
+    clipboard: Option<String>,
+}
+
+impl DesktopMedia {
+    fn update_permissions(&mut self, desktop: &mut dyn Desktop) {
+        let grants = *self.grants.borrow();
+        let clipboard = self.separate_grants && grants.clipboard;
+        let audio = self.separate_grants && grants.audio;
+        if clipboard != self.clipboard_enabled {
+            self.clipboard_enabled = clipboard;
+            // Do not send clipboard contents copied before sharing began.
+            self.clipboard = if clipboard {
+                desktop.clipboard()
+            } else {
+                self.clipboard_tx.send_replace(None);
+                desktop.stop_clipboard();
+                None
+            };
+        }
+        if audio != self.audio_enabled {
+            self.audio_enabled = audio;
+            if audio {
+                if let Err(error) = desktop.start_audio(self.audio_tx.clone()) {
+                    self.grants.send_modify(|grants| grants.audio = false);
+                    let _ = self.events.try_send(Event::Activity(format!(
+                        "System audio unavailable: {error:#}"
+                    )));
+                }
+            } else {
+                desktop.stop_audio();
+            }
+        }
+    }
+
+    fn set_clipboard(&mut self, desktop: &mut dyn Desktop, text: String) {
+        if self.clipboard_enabled
+            && self.grants.borrow().clipboard
+            && self.clipboard.as_ref() != Some(&text)
+            && desktop.set_clipboard(text.clone())
+        {
+            self.clipboard = Some(text);
+            self.clipboard_tx.send_replace(None);
+        }
+    }
+
+    fn poll_clipboard(&mut self, desktop: &mut dyn Desktop) {
+        if self.clipboard_enabled
+            && self.grants.borrow().clipboard
+            && let Some(text) = desktop.clipboard()
+            && self.clipboard.as_ref() != Some(&text)
+        {
+            self.clipboard = Some(text.clone());
+            self.clipboard_tx.send_replace(Some(text));
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ScreenProfile {
+    interval_ms: u64,
+    jpeg_quality: u8,
+    bounds: Option<(u32, u32)>,
+    grayscale: bool,
+}
+
+struct ScreenSettings {
+    jpeg: bool,
+    quality: watch::Receiver<Option<ScreenQuality>>,
+    connectivity: watch::Receiver<Connectivity>,
+}
+
+impl ScreenProfile {
+    fn for_quality(requested: Option<ScreenQuality>, slow: bool) -> Self {
+        use ScreenQuality::*;
+        let (interval_ms, jpeg_quality, bounds, grayscale) = match (requested, slow) {
+            (Some(High), _) => (83, 84, None, false),
+            (Some(Low), _) | (Some(Auto), true) => (167, 48, Some((1280, 800)), false),
+            (Some(BlackAndWhite), _) => (167, 52, Some((1280, 800)), true),
+            (Some(Medium | Auto), _) | (None, _) => (125, crate::JPEG_QUALITY, None, false),
+        };
+        Self {
+            interval_ms,
+            jpeg_quality,
+            bounds,
+            grayscale,
+        }
+    }
+}
+
+#[derive(Default)]
+struct CaptureCadence {
+    unchanged: u8,
+}
+
+impl CaptureCadence {
+    fn observe(&mut self, changed: bool, interval_ms: u64) -> Duration {
+        if changed {
+            self.unchanged = 0;
+        } else {
+            self.unchanged = self.unchanged.saturating_add(1).min(8);
+        }
+        let multiplier = 1 + u64::from(self.unchanged / 2);
+        Duration::from_millis((interval_ms * multiplier).min(500))
+    }
+}
+
+#[test]
+fn static_picture_backs_off_but_resumes_on_change() {
+    let mut cadence = CaptureCadence::default();
+    for _ in 0..20 {
+        cadence.observe(false, 125);
+    }
+    assert_eq!(cadence.observe(false, 125), Duration::from_millis(500));
+    assert_eq!(cadence.observe(true, 125), Duration::from_millis(125));
+}
+
 fn desktop_loop<F>(
     factory: F,
-    mut input: mpsc::Receiver<(u64, Input)>,
+    mut input: mpsc::Receiver<(u64, DesktopCommand)>,
     permission: watch::Receiver<Permission>,
     screens: watch::Sender<Option<Arc<Vec<u8>>>>,
     cancel: CancellationToken,
-    jpeg: bool,
+    mut media: DesktopMedia,
+    ScreenSettings {
+        jpeg,
+        mut quality,
+        mut connectivity,
+    }: ScreenSettings,
 ) -> Result<()>
 where
     F: FnOnce() -> Result<Box<dyn Desktop>>,
@@ -750,7 +1044,13 @@ where
     }
     let mut desktop = Release(factory()?);
     let mut capture_at = Instant::now();
+    let mut cadence = CaptureCadence::default();
     let mut last_input = Instant::now();
+    let mut last_frame: Option<Frame> = None;
+    let mut high_latency = false;
+    let mut slow_screen_until = None;
+    let mut profile = ScreenProfile::for_quality(None, false);
+    let mut clipboard_at = Instant::now();
     let mut generation = permission.borrow().generation;
     while !cancel.is_cancelled() {
         let current = *permission.borrow();
@@ -759,6 +1059,7 @@ where
             last_input = Instant::now();
         }
         generation = current.generation;
+        media.update_permissions(&mut *desktop.0);
         for _ in 0..128 {
             let Ok((epoch, event)) = input.try_recv() else {
                 break;
@@ -766,30 +1067,86 @@ where
             if cancel.is_cancelled() {
                 break;
             }
-            if matches!(event, Input::Release) {
-                desktop.0.release();
-            } else {
-                let current = *permission.borrow();
-                if current.allowed && current.generation == epoch {
-                    desktop.0.input(event)?;
+            match event {
+                DesktopCommand::Clipboard(text) => media.set_clipboard(&mut *desktop.0, text),
+                DesktopCommand::Input(input) => {
+                    let current = *permission.borrow();
+                    if matches!(input, Input::Release) {
+                        desktop.0.release();
+                    } else if current.allowed && current.generation == epoch {
+                        desktop.0.input(input)?;
+                        // Wake the capture cadence on accepted input, including
+                        // a desktop backed off because it was static.
+                        if cadence.unchanged >= 2 {
+                            cadence = CaptureCadence::default();
+                            capture_at = Instant::now();
+                        }
+                    }
+                    last_input = Instant::now();
                 }
             }
-            last_input = Instant::now();
         }
         if cancel.is_cancelled() {
             break;
         }
+        if Instant::now() >= clipboard_at {
+            media.poll_clipboard(&mut *desktop.0);
+            clipboard_at = Instant::now() + Duration::from_millis(250);
+        }
+        let connectivity_changed = connectivity.has_changed().unwrap_or(false);
+        let slowdown_elapsed = slow_screen_until.is_some_and(|until| until <= Instant::now());
+        if quality.has_changed().unwrap_or(false) || connectivity_changed || slowdown_elapsed {
+            if slowdown_elapsed {
+                slow_screen_until = None;
+            }
+            if connectivity_changed {
+                let connection = connectivity.borrow_and_update();
+                if let Some(rtt) = connection.rtt {
+                    high_latency =
+                        rtt >= Duration::from_millis(if high_latency { 250 } else { 450 });
+                }
+                if connection.screen_slow {
+                    slow_screen_until = Some(Instant::now() + Duration::from_secs(5));
+                }
+            }
+            let slow_screen = slow_screen_until.is_some_and(|until| until > Instant::now());
+            let next = ScreenProfile::for_quality(
+                *quality.borrow_and_update(),
+                high_latency || slow_screen,
+            );
+            if next != profile {
+                profile = next;
+                last_frame = None;
+                cadence = CaptureCadence::default();
+                capture_at = Instant::now();
+            }
+        }
         if Instant::now() >= capture_at {
             let frame = desktop.0.capture()?;
-            let encoded = Arc::new(if jpeg {
-                frame.encode_jpeg()?
-            } else {
-                frame.encode()?
+            // Dedupe BEFORE the encoder. `send_screens` dedupes too, but
+            // only after the expensive part: a still desktop otherwise costs
+            // a full-screen JPEG or PNG encode eight times a second for the
+            // whole life of the session, on the machine being controlled.
+            // The compare is a memcmp and the move below keeps it copy-free.
+            let unchanged = last_frame.as_ref().is_some_and(|last: &Frame| {
+                last.width == frame.width && last.height == frame.height && last.rgba == frame.rgba
             });
-            if !cancel.is_cancelled() {
-                screens.send_replace(Some(encoded));
+            if !unchanged {
+                let encoded = Arc::new(if jpeg {
+                    frame.encode_jpeg_with(
+                        profile.jpeg_quality,
+                        profile.grayscale,
+                        profile.bounds,
+                    )?
+                } else {
+                    frame.encode()?
+                });
+                if !cancel.is_cancelled() {
+                    screens.send_replace(Some(encoded));
+                }
+                last_frame = Some(frame);
             }
-            capture_at = Instant::now() + Duration::from_millis(125);
+            capture_at = Instant::now() + cadence.observe(!unchanged, profile.interval_ms);
         }
         std::thread::sleep(Duration::from_millis(8));
     }
@@ -806,10 +1163,19 @@ const SCREEN_DEADLINE: Duration = Duration::from_secs(15);
 async fn send_screens(
     connection: &Connection,
     mut screens: watch::Receiver<Option<Arc<Vec<u8>>>>,
+    screen_started: watch::Sender<Option<Instant>>,
 ) -> Result<()> {
     let mut last: Option<Arc<Vec<u8>>> = None;
+    let mut retry = false;
     loop {
-        screens.changed().await?;
+        if retry {
+            // After a timeout, a static desktop may have no new capture.
+            // Retry the latest screen with a bounded pause in case the peer
+            // repeatedly stops the stream.
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        } else {
+            screens.changed().await?;
+        }
         let bytes = screens
             .borrow_and_update()
             .clone()
@@ -817,20 +1183,28 @@ async fn send_screens(
         // A still screen is captured eight times a second; sending the same
         // picture again only costs the link.
         if last.as_ref().is_some_and(|last| **last == *bytes) {
+            retry = false;
             continue;
         }
         let mut stream = connection.open_uni().await?;
+        screen_started.send_replace(Some(Instant::now()));
         let result = tokio::time::timeout(SCREEN_DEADLINE, async {
-            stream.write_all(&bytes).await?;
+            match stream.write_all(&bytes).await {
+                Err(iroh::endpoint::WriteError::Stopped(_)) => return Ok(false),
+                other => other?,
+            }
             stream.finish()?;
-            stream.stopped().await?;
-            Ok::<(), anyhow::Error>(())
+            Ok::<_, anyhow::Error>(stream.stopped().await?.is_none())
         })
         .await;
+        screen_started.send_replace(None);
+        retry = true;
         match result {
             Ok(result) => {
-                result?;
-                last = Some(bytes);
+                if result? {
+                    last = Some(bytes);
+                    retry = false;
+                }
             }
             Err(_) => {
                 let _ = stream.reset(1u8.into());
@@ -880,7 +1254,7 @@ async fn run_viewer(
         endpoint.connect(invitation.address, wire::ALPN),
     )
     .await
-    .context("Connection timed out")??;
+    .context(ConnectionFailure::TimedOut)??;
     let guard = Close(connection.clone());
     let (mut send, recv) = connection.open_bi().await?;
     wire::write(
@@ -891,6 +1265,7 @@ async fn run_viewer(
             name,
             tools,
             jpeg: true,
+            separate_grants: tools,
         },
     )
     .await?;
@@ -910,25 +1285,56 @@ pub(crate) async fn watch_session(
 ) -> Result<()> {
     worker
         .emit(Event::Status(
-            "Waiting for the person to approve sharing".into(),
+            "Checking authorization on the remote computer".into(),
         ))
         .await?;
-    let grant: Message = tokio::time::timeout(Duration::from_secs(65), wire::read(&mut recv))
-        .await
-        .context("Approval timed out")??;
-    let (control, tools) = match grant {
-        Message::Granted { control, tools } => (control, tools),
+    let grant: Message = tokio::time::timeout(Duration::from_secs(65), async {
+        match wire::read(&mut recv).await? {
+            Message::Pending => {
+                worker
+                    .emit(Event::Status(
+                        "Waiting for the person to approve sharing".into(),
+                    ))
+                    .await?;
+                wire::read(&mut recv).await
+            }
+            grant => Ok(grant),
+        }
+    })
+    .await
+    .context(ConnectionFailure::ApprovalTimedOut)??;
+    let (control, tools, grants, screen_quality, upload_resume, file_integrity) = match grant {
+        Message::Granted {
+            control,
+            tools,
+            grants,
+            screen_quality,
+            upload_resume,
+            file_integrity,
+        } => (
+            control,
+            tools,
+            grants,
+            screen_quality == Some(true),
+            upload_resume == Some(true),
+            file_integrity == Some(true),
+        ),
         Message::Refused(reason) => bail!("{reason}"),
-        _ => bail!("The person declined this connection"),
+        _ => return Err(ConnectionFailure::Declined.into()),
     };
     // Only a host that answered about tools serves them. One that did not is
     // older than they are, and a request sent to it would wait on a stream
     // nothing reads.
     if let Some(allowed) = tools {
-        worker.tools_tx.send_replace(allowed);
+        worker
+            .tools_tx
+            .send_replace(grants.unwrap_or_else(|| Grants::legacy(allowed)));
         worker.client.send_replace(Some(tools::Client::new(
             connection.clone(),
             worker.tools_tx.subscribe(),
+            grants.is_some(),
+            upload_resume,
+            file_integrity,
         )));
     }
     let _forget = ForgetClient(&worker.client);
@@ -936,6 +1342,7 @@ pub(crate) async fn watch_session(
         .emit(Event::Connected {
             peer: connection.remote_id().to_string(),
             control,
+            screen_quality,
         })
         .await?;
     let events = worker.events.clone();
@@ -947,8 +1354,17 @@ pub(crate) async fn watch_session(
                     events.send(Event::Control(value)).await?;
                 }
                 Message::Tools(value) if tools.is_some() => {
-                    tools_tx.send_replace(value);
+                    tools_tx.send_replace(Grants::legacy(value));
                     events.send(Event::Tools(value)).await?;
+                }
+                Message::Grants(value) if grants.is_some() => {
+                    tools_tx.send_replace(value);
+                    events.send(Event::Tools(value.tools)).await?;
+                }
+                Message::Clipboard(text) if grants.is_some() => {
+                    if tools_tx.borrow().clipboard {
+                        events.send(Event::Clipboard(text)).await?;
+                    }
                 }
                 Message::Paired { machine, name } => {
                     events.send(Event::Paired { machine, name }).await?;
@@ -963,51 +1379,145 @@ pub(crate) async fn watch_session(
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         loop {
             let message = tokio::select! {
-                event = worker.input.recv() => Message::Input(event.context("Window closed")?),
+                event = worker.input.recv() => match event.context("Window closed")? {
+                    DesktopCommand::Input(input) => Message::Input(input),
+                    DesktopCommand::Clipboard(text) => {
+                        if !tools_tx.borrow().clipboard { continue; }
+                        let Some(message) = wire::clipboard_message(text) else { continue; };
+                        message
+                    }
+                },
                 _ = tick.tick() => Message::Ping,
+                changed = worker.screen_quality.changed(), if screen_quality => {
+                    changed?;
+                    let quality = *worker.screen_quality.borrow_and_update();
+                    let Some(quality) = quality else { continue; };
+                    Message::ScreenQuality(quality)
+                }
             };
             tokio::time::timeout(Duration::from_secs(3), wire::write(&mut send, &message))
                 .await
-                .context("Input connection stalled")??;
+                .context(ConnectionFailure::InputStalled)??;
         }
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())
     };
+    let read_audio = async {
+        if grants.is_none() {
+            return std::future::pending::<Result<()>>().await;
+        }
+        loop {
+            let bytes = connection.read_datagram().await?;
+            if tools_tx.borrow().audio
+                && let Some(packet) = Audio::decode(&bytes)
+            {
+                let _ = worker.audio.try_send(packet);
+            }
+        }
+    };
+    let (screen_started, screen_transfer) = watch::channel(None);
     let read_frames = async {
         loop {
             let mut stream = connection.accept_uni().await?;
-            let bytes =
-                match tokio::time::timeout(SCREEN_DEADLINE, stream.read_to_end(wire::MAX_FRAME))
-                    .await
-                {
-                    Ok(Ok(bytes)) => bytes,
-                    Ok(Err(iroh::endpoint::ReadToEndError::Read(
-                        iroh::endpoint::ReadError::Reset(_),
-                    ))) => continue,
-                    Ok(Err(error)) => return Err(error.into()),
-                    Err(_) => {
-                        let _ = stream.stop(1u8.into());
-                        continue;
-                    }
-                };
+            screen_started.send_replace(Some(Instant::now()));
+            let received =
+                tokio::time::timeout(SCREEN_DEADLINE, stream.read_to_end(wire::MAX_FRAME)).await;
+            screen_started.send_replace(None);
+            let bytes = match received {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(iroh::endpoint::ReadToEndError::Read(
+                    iroh::endpoint::ReadError::Reset(_),
+                ))) => continue,
+                Ok(Err(error)) => return Err(error.into()),
+                Err(_) => {
+                    let _ = stream.stop(1u8.into());
+                    continue;
+                }
+            };
             let frame = tokio::task::spawn_blocking(move || Frame::decode(&bytes)).await??;
             worker.frames.send_replace(Some(Arc::new(frame)));
         }
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())
     };
-    tokio::select! {
-        _ = monitor_route(connection, &worker.connectivity) => Ok(()),
+    let result = tokio::select! {
+        _ = monitor_route(connection, &worker.connectivity, &screen_transfer) => Ok(()),
         result = read_control => result,
         result = write_input => result,
         result = read_frames => result,
+        result = read_audio => result,
         _ = connection.closed() => Ok(()),
+    };
+    // A route observer can complete as soon as QUIC closes. Preserve the
+    // transport error for the reconnect policy regardless of which future
+    // observed it first, while honoring an explicit end from the host.
+    match connection.close_reason() {
+        Some(iroh::endpoint::ConnectionError::ApplicationClosed(close))
+            if close.error_code == 0u8.into() && close.reason.as_ref() == b"Session ended" =>
+        {
+            Ok(())
+        }
+        Some(error) => Err(error.into()),
+        None => result,
     }
 }
 
 #[cfg(test)]
 mod relay_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stopped_frame_is_retried_without_a_new_capture() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let host = endpoint(&HostOptions {
+                relay: false,
+                bind_ip: Some("127.0.0.1".parse()?),
+                ..Default::default()
+            })
+            .await?;
+            let viewer = endpoint(&HostOptions {
+                relay: false,
+                ..Default::default()
+            })
+            .await?;
+            let _host_guard = EndpointGuard(host.clone());
+            let _viewer_guard = EndpointGuard(viewer.clone());
+            let (sender, receiver) = tokio::try_join!(
+                async {
+                    viewer
+                        .connect(host.addr(), wire::ALPN)
+                        .await
+                        .map_err(anyhow::Error::from)
+                },
+                async {
+                    host.accept()
+                        .await
+                        .context("Listener closed")?
+                        .await
+                        .map_err(anyhow::Error::from)
+                },
+            )?;
+            let (publish, screens) = watch::channel(None);
+            let (started, _) = watch::channel(None);
+            let frame = Arc::new(vec![42; 4 * 1024 * 1024]);
+            publish.send_replace(Some(frame.clone()));
+            tokio::select! {
+                result = send_screens(&sender, screens, started) => {
+                    bail!("Screen sender ended before retry: {result:?}");
+                }
+                result = async {
+                    let mut first = receiver.accept_uni().await?;
+                    first.stop(1u8.into())?;
+                    let mut second = receiver.accept_uni().await?;
+                    let received = second.read_to_end(wire::MAX_FRAME).await?;
+                    ensure!(received == *frame, "Retried frame contents changed");
+                    Ok::<(), anyhow::Error>(())
+                } => result,
+            }
+        })
+        .await
+        .context("Static screen retry timed out")?
+    }
 
     #[test]
     fn relay_urls_reject_other_protocols_and_embedded_secrets() {

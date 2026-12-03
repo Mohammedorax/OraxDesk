@@ -1,4 +1,7 @@
 use anyhow::{Context, Result, ensure};
+#[cfg(windows)]
+mod audio;
+
 use boundary_session::{Button, Desktop, Frame, Input, Key};
 use enigo::{Axis, Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
 use xcap::Monitor;
@@ -68,6 +71,9 @@ pub fn open(id: u32) -> Result<Box<dyn Desktop>> {
         enigo: None,
         buttons: Vec::new(),
         keys: Vec::new(),
+        clipboard: None,
+        #[cfg(windows)]
+        audio: None,
     }))
 }
 struct NativeDesktop {
@@ -75,8 +81,18 @@ struct NativeDesktop {
     enigo: Option<Enigo>,
     buttons: Vec<Button>,
     keys: Vec<Key>,
+    clipboard: Option<arboard::Clipboard>,
+    #[cfg(windows)]
+    audio: Option<cpal::Stream>,
 }
 impl NativeDesktop {
+    fn clipboard_device(&mut self) -> Option<&mut arboard::Clipboard> {
+        if self.clipboard.is_none() {
+            self.clipboard = arboard::Clipboard::new().ok();
+        }
+        self.clipboard.as_mut()
+    }
+
     fn injector(&mut self) -> Result<&mut Enigo> {
         ensure!(
             input_permission(),
@@ -92,6 +108,30 @@ impl NativeDesktop {
     }
 }
 impl Desktop for NativeDesktop {
+    fn clipboard(&mut self) -> Option<String> {
+        self.clipboard_device()?.get_text().ok()
+    }
+
+    fn set_clipboard(&mut self, text: String) -> bool {
+        self.clipboard_device()
+            .is_some_and(|clipboard| clipboard.set_text(text).is_ok())
+    }
+
+    fn stop_clipboard(&mut self) {
+        self.clipboard = None;
+    }
+
+    #[cfg(windows)]
+    fn start_audio(&mut self, tx: boundary_session::AudioSender) -> Result<()> {
+        self.audio = Some(audio::start(tx)?);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn stop_audio(&mut self) {
+        self.audio = None;
+    }
+
     fn capture(&mut self) -> Result<Frame> {
         on_input_desktop();
         let pixels = self
@@ -198,6 +238,7 @@ fn native_key(key: Key) -> enigo::Key {
         Key::Letter(c) => E::Unicode(c),
     }
 }
+
 #[cfg(target_os = "macos")]
 mod permissions {
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -285,4 +326,26 @@ pub fn open_time_settings() -> Result<()> {
             .spawn();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buttons_and_directions_map_without_aliasing() {
+        assert_eq!(native_button(Button::Left), enigo::Button::Left);
+        assert_eq!(native_button(Button::Middle), enigo::Button::Middle);
+        assert_eq!(native_button(Button::Right), enigo::Button::Right);
+        assert_eq!(direction(true), Direction::Press);
+        assert_eq!(direction(false), Direction::Release);
+    }
+
+    #[test]
+    fn keys_keep_special_keys_and_unicode_distinct() {
+        assert_eq!(native_key(Key::Enter), enigo::Key::Return);
+        assert_eq!(native_key(Key::Space), enigo::Key::Space);
+        assert_eq!(native_key(Key::Letter('ع')), enigo::Key::Unicode('ع'));
+        assert_eq!(native_key(Key::Letter('A')), enigo::Key::Unicode('A'));
+    }
 }

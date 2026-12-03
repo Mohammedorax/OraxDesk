@@ -122,3 +122,39 @@ export function vncCredentialPayload(
   }
   return Object.keys(payload).length > 0 ? payload : null;
 }
+
+/** Save the protocol credentials and tunnel passphrase in a single merge. */
+export function hostCredentialPayload(draft: {
+  protocol: ProtocolKind;
+  securityPref: string | null;
+  osHint: OsHint;
+  password: string;
+  sshPassphrase: string;
+  vncUser: string;
+  rdpUser: string;
+  rdpDomain: string;
+  sshUser: string;
+}): StoredCredentials | null {
+  const payload: StoredCredentials = {};
+  if (draft.protocol === "rdp") {
+    if (draft.rdpUser.trim()) payload.rdpUser = draft.rdpUser.trim();
+    if (draft.rdpDomain.trim()) payload.rdpDomain = draft.rdpDomain.trim();
+    if (draft.password) payload.rdpPassword = draft.password;
+  } else if (draft.protocol === "ssh") {
+    if (draft.sshUser.trim()) payload.sshUser = draft.sshUser.trim();
+    if (draft.password) payload.sshPassword = draft.password;
+  } else if (draft.protocol === "vnc") {
+    Object.assign(
+      payload,
+      vncCredentialPayload(
+        draft.vncUser,
+        draft.password,
+        vncTakesUsername(draft.securityPref, draft.osHint),
+      ),
+    );
+  } else if (draft.password) {
+    payload.vncPassword = draft.password;
+  }
+  if (draft.sshPassphrase) payload.sshPassphrase = draft.sshPassphrase;
+  return Object.keys(payload).length ? payload : null;
+}

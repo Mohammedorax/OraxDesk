@@ -1,7 +1,7 @@
 //! Session-window creation and monitor/fullscreen helpers (PRD/05 §5).
 
 use tauri::{
-    AppHandle, Manager, PhysicalPosition, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 
 /// Label of the library window, which is also the window that hosts session
@@ -109,7 +109,16 @@ pub fn open_session_window(
         .center()
         .focused(params.focus)
         .build()?;
+    apply_brand_icon(&window);
     Ok(window)
+}
+
+pub fn apply_brand_icon(window: &WebviewWindow) {
+    if let Some(icon) = window.app_handle().default_window_icon() {
+        if let Err(error) = window.set_icon(icon.clone()) {
+            tracing::debug!(%error, "could not apply the application window icon");
+        }
+    }
 }
 
 /// Bring an existing session window to the front.
@@ -160,6 +169,7 @@ pub fn set_fullscreen_on_monitor(
     if !fullscreen {
         window.set_fullscreen(false).map_err(|e| e.to_string())?;
         set_menu_visible(window, true);
+        let _ = window.emit("menu://visibility", ());
         return Ok(());
     }
 
@@ -201,9 +211,15 @@ pub fn set_fullscreen_on_monitor(
 ///
 /// The toolbar's fullscreen button and its shortcut both remain, which is
 /// what gets you back out with the menu gone.
-fn set_menu_visible(window: &WebviewWindow, visible: bool) {
+pub fn set_menu_visible(window: &WebviewWindow, visible: bool) {
     #[cfg(not(target_os = "macos"))]
     {
+        if window
+            .is_menu_visible()
+            .is_ok_and(|current| current == visible)
+        {
+            return;
+        }
         let r = if visible {
             window.show_menu()
         } else {

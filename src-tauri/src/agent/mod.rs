@@ -671,10 +671,35 @@ fn run_bounded(
         .spawn()?;
     let mut out = child.stdout.take();
     let mut err = child.stderr.take();
+    // Cap what is kept. The deadline above bounds TIME; without this a
+    // chatty (or hostile) child could still grow the heap without bound
+    // inside that window. The pipe is drained to EOF past the cap —
+    // stopping the read would fill the pipe buffer and block the child,
+    // which is the deadlock the reader threads exist to prevent. The same
+    // 2 MiB the subprocess helper in `boundary-provision` enforces.
+    const KEEP_CAP: usize = 2 * 1024 * 1024;
     let drain = |pipe: Option<&mut dyn Read>| -> String {
         let mut text = String::new();
+        let mut truncated = false;
         if let Some(pipe) = pipe {
-            let _ = pipe.read_to_string(&mut text);
+            let mut buf = [0u8; 8192];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if truncated {
+                            continue;
+                        }
+                        if text.len() + n <= KEEP_CAP {
+                            text.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        } else {
+                            truncated = true;
+                            text.push_str("\n[output truncated]");
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
         }
         text
     };
@@ -1516,6 +1541,10 @@ impl AgentPlane {
         self.mirrors.feed(session_id, rects, now());
     }
 
+    pub fn tracks_frames(&self, session_id: &str) -> bool {
+        self.mirrors.is_tracking(session_id)
+    }
+
     /// The remote desktop resized. Bumps the geometry generation a read is
     /// fenced against (`00 R10`) and resizes the mirror under it.
     ///
@@ -2171,6 +2200,7 @@ mod tests {
             },
             window_label: format!("session-{id}"),
             profile_id: None,
+            dedup_key: None,
             address: "10.0.0.5".into(),
             port: 5900,
             started_at: Instant::now(),
@@ -3185,6 +3215,7 @@ mod tests {
             },
             window_label: "session-s1".into(),
             profile_id: None,
+            dedup_key: None,
             address: "10.0.0.5".into(),
             port: 5900,
             started_at: Instant::now(),
@@ -3331,6 +3362,7 @@ mod tests {
             },
             window_label: "session-manual-proof".into(),
             profile_id: None,
+            dedup_key: None,
             address: "10.0.0.5".into(),
             port: 5900,
             started_at: Instant::now(),
@@ -3800,6 +3832,29 @@ mod tests {
             run_bounded(command, std::time::Duration::from_millis(200)).expect("the child spawns");
         assert!(finished.timed_out, "the deadline was not enforced");
         assert_eq!(finished.code, None);
+    }
+
+    /// A chatty child is drained to EOF without keeping an unbounded heap.
+    #[test]
+    fn a_child_that_exceeds_the_output_cap_is_truncated_not_blocked() {
+        let command = if cfg!(windows) {
+            let mut command = std::process::Command::new("powershell.exe");
+            command.args([
+                "-NoProfile",
+                "-Command",
+                "[Console]::Out.Write('x' * 3145728)",
+            ]);
+            command
+        } else {
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args(["-c", "head -c 3145728 /dev/zero | tr '\\0' x"]);
+            command
+        };
+        let finished =
+            run_bounded(command, std::time::Duration::from_secs(10)).expect("the child spawns");
+        assert!(!finished.timed_out);
+        assert!(finished.stdout.contains("[output truncated]"));
+        assert!(finished.stdout.len() <= 2 * 1024 * 1024 + 32);
     }
 
     /// Both pipes are read, and the exit code comes back.

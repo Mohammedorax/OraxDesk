@@ -342,6 +342,7 @@ pub async fn supervise<C: ConnectOnce>(
                         attempt: attempts_made,
                         next_retry_ms: delay.as_millis() as u64,
                         reason: err.user_message(),
+                        symbol: err.symbol().map(str::to_owned),
                     },
                 )
                 .await

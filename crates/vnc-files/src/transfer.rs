@@ -53,6 +53,23 @@ pub enum TransferEvent {
         id: String,
         error: String,
     },
+    Interrupted {
+        id: String,
+        error: String,
+    },
+    DestinationConflict {
+        id: String,
+        name: String,
+        direction: Direction,
+    },
+    Restarted {
+        id: String,
+    },
+    /// Whether a Boundary transfer has a checkpoint it can keep after closing.
+    Checkpoint {
+        id: String,
+        available: bool,
+    },
     Cancelled {
         id: String,
     },
@@ -66,6 +83,10 @@ impl TransferEvent {
             | TransferEvent::Progress { id, .. }
             | TransferEvent::Completed { id }
             | TransferEvent::Failed { id, .. }
+            | TransferEvent::Interrupted { id, .. }
+            | TransferEvent::DestinationConflict { id, .. }
+            | TransferEvent::Restarted { id }
+            | TransferEvent::Checkpoint { id, .. }
             | TransferEvent::Cancelled { id } => id,
         }
     }
@@ -76,6 +97,8 @@ impl TransferEvent {
             self,
             TransferEvent::Completed { .. }
                 | TransferEvent::Failed { .. }
+                | TransferEvent::Interrupted { .. }
+                | TransferEvent::DestinationConflict { .. }
                 | TransferEvent::Cancelled { .. }
         )
     }
@@ -497,6 +520,16 @@ mod tests {
         assert_eq!(progress["bytesPerSec"], 2048.0);
         assert!(progress.get("bytes_per_sec").is_none());
 
+        let checkpoint = TransferEvent::Checkpoint {
+            id: "t1".into(),
+            available: false,
+        };
+        assert!(!checkpoint.is_terminal());
+        assert_eq!(
+            serde_json::to_value(checkpoint).unwrap(),
+            serde_json::json!({ "type": "checkpoint", "id": "t1", "available": false })
+        );
+
         for (event, tag) in [
             (TransferEvent::Completed { id: "t1".into() }, "completed"),
             (
@@ -507,6 +540,14 @@ mod tests {
                 "failed",
             ),
             (TransferEvent::Cancelled { id: "t1".into() }, "cancelled"),
+            (
+                TransferEvent::DestinationConflict {
+                    id: "t1".into(),
+                    name: "report.pdf".into(),
+                    direction: Direction::Download,
+                },
+                "destination-conflict",
+            ),
         ] {
             assert!(event.is_terminal());
             assert_eq!(event.id(), "t1");

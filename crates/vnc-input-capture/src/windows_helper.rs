@@ -135,7 +135,13 @@ impl KeyboardCapture for HelperCapture {
                             if let (Some(scancode), Some(keysym), Some(down)) =
                                 (num(), num(), num())
                             {
-                                let _ = tx.send(CapturedKey {
+                                // try_send, never send: a bounded queue that
+                                // fills means the forwarder is stalled, and
+                                // blocking this reader would back the helper's
+                                // pipe up into the OS hook. The drop is the
+                                // same thing the macOS and in-process Windows
+                                // backends already do.
+                                let _ = tx.try_send(CapturedKey {
                                     scancode,
                                     keysym,
                                     down: down != 0,

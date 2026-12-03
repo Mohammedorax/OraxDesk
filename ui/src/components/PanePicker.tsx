@@ -22,7 +22,8 @@ import { hostProtocol, protocolName, type ProtocolKind } from "../lib/types";
 import { inTauri, openSessionWindow, safeInvoke } from "../lib/tauri";
 import { addressErrorText, parseConnectTarget, presetProtocol } from "../lib/address";
 import { useT } from "../lib/i18n";
-import { classNames, describeError } from "../lib/util";
+import { diagnoseStartFailure } from "../lib/diagnose";
+import { classNames } from "../lib/util";
 import { IconMonitor, IconSearch, IconTerminal, IconX } from "./icons";
 
 /**
@@ -101,12 +102,12 @@ export function PanePicker({
     if (raw === "") return null;
     if (matchingHosts.length === 1 && matchingSessions.length === 0) {
       const host = matchingHosts[0];
-      return `${host.friendlyName} — ${protocolName(hostProtocol(host))}, ${host.address}:${host.port}`;
+      return `${host.friendlyName} — ${protocolName(hostProtocol(host), t)}, ${host.address}:${host.port}`;
     }
     const parsed = parseConnectTarget(raw);
     if (!parsed.ok) return addressErrorText(parsed, t);
     const protocol = parsed.target.protocol ?? presetProtocol(parsed.target);
-    return `${parsed.target.address}:${parsed.target.port} — ${protocolName(protocol)}`;
+    return `${parsed.target.address}:${parsed.target.port} — ${protocolName(protocol, t)}`;
   }, [query, matchingHosts, matchingSessions.length]);
 
   /**
@@ -145,7 +146,8 @@ export function PanePicker({
         void safeInvoke("touch_connected", { hostId: profileId }, null);
       }
     } catch (err) {
-      push("danger", t("pane.connectFailed", { label, reason: describeError(err) }));
+      const { key, args } = diagnoseStartFailure(err);
+      push("danger", t("pane.connectFailed", { label, reason: t(key, args) }));
     } finally {
       busy.current = false;
     }
@@ -171,6 +173,7 @@ export function PanePicker({
       if (!outcome) return;
       if (outcome.reused) {
         if (sessions[outcome.sessionId]) adopt(tabId, paneId, outcome.sessionId);
+        else push("info", t("library.alreadyOpen")); // lives in a separate window
         return;
       }
       if (outcome.target === "tab" && outcome.params) {
@@ -188,7 +191,8 @@ export function PanePicker({
         );
       }
     } catch (err) {
-      push("danger", t("pane.connectFailedGeneric", { reason: describeError(err) }));
+      const { key, args } = diagnoseStartFailure(err);
+      push("danger", t("pane.connectFailedGeneric", { reason: t(key, args) }));
     } finally {
       busy.current = false;
     }

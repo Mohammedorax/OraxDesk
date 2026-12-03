@@ -1,3 +1,5 @@
+import type { MessageKey } from "./i18n";
+
 /**
  * Splitting a typed Windows logon name.
  *
@@ -56,6 +58,27 @@ export interface PromptAnswer {
   username: string | null;
   domain: string | null;
   save: boolean;
+}
+
+/**
+ * The `credential_backend` value the shell reports, and the i18n key that
+ * explains it. The backend is a Rust enum; showing its raw name ("Locked")
+ * in the Security tab is what made the unreachable vault look like a
+ * finished feature, so every surface maps it through here first.
+ */
+export type CredentialBackend = "OsKeychain" | "EncryptedFile" | "Locked";
+
+export function credentialBackendKey(backend: string): MessageKey {
+  switch (backend) {
+    case "OsKeychain":
+      return "prefs.backendOsKeychain";
+    case "Locked":
+      return "prefs.backendLocked";
+    case "EncryptedFile":
+      return "prefs.backendEncryptedFile";
+    default:
+      return "prefs.backendUnknown";
+  }
 }
 
 export interface PromptStart {

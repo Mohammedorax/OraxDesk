@@ -61,7 +61,7 @@ fn a_flat_simple_tile_round_trips_exactly() {
         assert_eq!(frame.frame_idx, Some(11));
         assert_eq!(
             frame.damage,
-            Some(Rect {
+            Some(RfxRect {
                 x: 0,
                 y: 0,
                 w: 64,
@@ -353,7 +353,7 @@ fn a_region_rectangle_clips_the_blit() {
         &[enc::tile_simple(0, 0, &white)],
         &QUANT,
         &[],
-        Some(&[Rect {
+        Some(&[RfxRect {
             x: 8,
             y: 8,
             w: 16,
@@ -369,7 +369,7 @@ fn a_region_rectangle_clips_the_blit() {
     };
     assert_eq!(
         frame.damage,
-        Some(Rect {
+        Some(RfxRect {
             x: 8,
             y: 8,
             w: 16,
@@ -399,7 +399,7 @@ fn a_tile_outside_the_region_still_reaches_the_store() {
         ],
         &QUANT,
         &[],
-        Some(&[Rect {
+        Some(&[RfxRect {
             x: 0,
             y: 0,
             w: 64,

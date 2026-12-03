@@ -2,8 +2,7 @@ import type { ReactNode } from "react";
 import { useI18n, type Lang } from "../lib/i18n";
 
 /**
- * The language choice, shown at the top of Preferences so it is one click away
- * from anywhere. Arabic is the default; switching to English mirrors the layout
+ * The language choice under Appearance. Arabic is the default; switching to English mirrors the layout
  * back to LTR immediately, and the choice is remembered.
  */
 export function LanguageSwitch(): ReactNode {
@@ -23,9 +22,9 @@ export function LanguageSwitch(): ReactNode {
     </button>
   );
   return (
-    <div className="flex items-center justify-between gap-3 rounded border border-subtle bg-inset/40 p-3">
+    <div data-pref-label={t("app.language")} className="flex flex-wrap items-center justify-between gap-3 border-t border-subtle pt-4">
       <span className="text-sm text-secondary">{t("app.language")}</span>
-      <div className="flex overflow-hidden rounded">
+      <div role="group" aria-label={t("app.language")} className="flex overflow-hidden rounded">
         {option("ar", t("app.arabic"))}
         {option("en", t("app.english"))}
       </div>

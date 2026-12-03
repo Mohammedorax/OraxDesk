@@ -308,6 +308,7 @@ pub fn apply(app: &AppHandle, enabled: bool) {
                         None,
                         None,
                         Some(true),
+                        None,
                     )
                     .await;
                     let _ = tell.send(done.map(|out| agent::server::Opened {
@@ -664,7 +665,7 @@ fn wire_agents_in_background() {
 /// The session is untouched. A revoked agent that had a build running should
 /// not take the build with it.
 #[tauri::command]
-pub fn agent_take_the_wheel(
+pub async fn agent_take_the_wheel(
     app: AppHandle,
     state: State<'_, AppState>,
     session_id: String,
@@ -683,6 +684,18 @@ pub fn agent_take_the_wheel(
     };
     match state.agent.revoke(&session_id) {
         Some(event) => {
+            // A revoked agent may never make another tool call, so the plane
+            // cannot be relied on to send the release it owes. Do it HERE, on
+            // the shell side, or a modifier or button the agent held stays
+            // down on the remote for the rest of the session.
+            let sender = state
+                .sessions
+                .lock()
+                .get(&session_id)
+                .map(|entry| entry.handle.commands.clone());
+            if let Some(sender) = sender {
+                let _ = sender.send(vnc_core::ClientCommand::ReleaseAllKeys).await;
+            }
             let _ = app.emit(agent::AGENT_EVENT, event);
             tracing::info!(session = %session_id, reason = %reason, "a person took the wheel from an agent");
             Ok(())

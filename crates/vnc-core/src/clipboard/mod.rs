@@ -247,14 +247,31 @@ pub fn encode_provide_text(text: &str) -> Vec<u8> {
     let mut data = lf_to_crlf(&crlf_to_lf(text)).into_bytes();
     data.push(0);
 
+    // The wire length is u32. A larger string cannot be represented and used
+    // to truncate to a bogus payload; refuse it rather than send a provide
+    // the server will misparse. The 4 GiB case is unreachable in practice, but
+    // the conversion must be checked because this takes webview-supplied text.
+    let Ok(len) = u32::try_from(data.len()) else {
+        tracing::warn!("clipboard text is too large to send to the server");
+        return frame_extended(ACTION_PROVIDE | FORMAT_TEXT, &[]);
+    };
+
     let mut raw = Vec::with_capacity(4 + data.len());
-    raw.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    raw.extend_from_slice(&len.to_be_bytes());
     raw.extend_from_slice(&data);
 
     let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
     // Writing to a Vec cannot fail.
-    let _ = enc.write_all(&raw);
-    let compressed = enc.finish().unwrap_or_default();
+    if enc.write_all(&raw).is_err() {
+        return frame_extended(ACTION_PROVIDE | FORMAT_TEXT, &[]);
+    }
+    let compressed = match enc.finish() {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not compress the clipboard provide");
+            return frame_extended(ACTION_PROVIDE | FORMAT_TEXT, &[]);
+        }
+    };
 
     frame_extended(ACTION_PROVIDE | FORMAT_TEXT, &compressed)
 }

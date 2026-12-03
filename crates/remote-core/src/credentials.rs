@@ -7,6 +7,13 @@
 
 use serde::{Deserialize, Serialize};
 
+/// How many times one connection may ask for credentials before giving up.
+///
+/// The first attempt counts, so this is one prompt plus two retries. Shared by
+/// VNC and RDP: they use the same dialog and the same person, and a different
+/// ceiling per protocol would be a bound nobody could predict.
+pub const MAX_CREDENTIAL_ATTEMPTS: u32 = 3;
+
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Credentials {
     pub username: Option<String>,
