@@ -8,6 +8,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 While the version stays below 1.0, minor releases may contain breaking changes
 to stored data and to the IPC contract between the Rust core and the frontend.
 
+## 0.31.15 — 2026-12-03
+
+- Aligned the library search and connection bar with the first sidebar item. The device number remains centered above the library.
+
 ## 0.31.14 — 2026-12-03
 
 - Separated the device-number card from the search and connection toolbar, with a clear divider in the Arabic and English libraries.

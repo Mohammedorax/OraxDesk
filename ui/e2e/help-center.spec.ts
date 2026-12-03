@@ -106,10 +106,10 @@ test("adds a saved device from within the Help Center", async ({ page }) => {
   await page.setViewportSize({ width: 1120, height: 720 });
   await installRegistryFixture(page);
 
-  const header = page.locator("#pane-library header").first();
-  const search = header.getByRole("combobox", { name: "Search hosts" });
+  const library = page.locator("#pane-library");
+  const search = library.getByRole("combobox", { name: "Search hosts" });
   await expect(search).toBeVisible();
-  await expect(header.getByRole("button", { name: "Add a device manually" })).toHaveCount(0);
+  await expect(library.getByRole("button", { name: "Add a device manually" })).toHaveCount(0);
 
   await page.getByRole("button", { name: "Help & requests", exact: true }).click();
   const help = page.getByRole("dialog", { name: "Help & requests center" });
@@ -133,10 +133,11 @@ test("adds a saved device from within the Help Center", async ({ page }) => {
 });
 
 for (const width of [360, 1120]) {
-  test(`centers the Arabic device number and keeps search reachable at ${width}px`, async ({ page }) => {
+  test(`centers the Arabic device number and aligns search with the first sidebar row at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 720 });
     await installRegistryFixture(page, undefined, undefined, "ar");
-    const header = page.locator("#pane-library header").first();
+    const library = page.locator("#pane-library");
+    const header = library.locator("header").first();
     const number = header.getByText("975 310 864", { exact: true });
     await expect(number).toBeVisible();
     await expect(number).toHaveAttribute("dir", "ltr");
@@ -154,20 +155,25 @@ for (const width of [360, 1120]) {
     expect(location.fontSize).toBeGreaterThan(22);
     expect(location.overflowing).toBe(false);
     expect((await page.getByRole("main").boundingBox())!.width).toBeGreaterThan(width / 2);
-    const search = header.getByRole("combobox", { name: "البحث في الأجهزة" });
+    const search = library.getByRole("combobox", { name: "البحث في الأجهزة" });
     await expect(search).toBeInViewport();
-    await expect(header.locator(":scope > div").nth(1)).toHaveCSS("border-top-width", "1px");
     const numberBox = (await number.boundingBox())!;
     const searchBox = (await search.boundingBox())!;
     expect(searchBox.y - (numberBox.y + numberBox.height)).toBeGreaterThanOrEqual(20);
-    await expect(header.getByRole("button", { name: "إضافة جهاز يدويًا" })).toHaveCount(0);
-    const toggle = header.getByRole("button", { name: "اتصال", description: "بدّل إلى الاتصال" });
+    const navigation = library.getByRole("navigation", { name: "أقسام المكتبة" });
+    const firstRow = navigation.getByRole("button", { name: "كل المضيفين", exact: true });
+    await expect(firstRow).toBeVisible();
+    const rowBox = (await firstRow.boundingBox())!;
+    expect(searchBox.x + searchBox.width).toBeLessThan(rowBox.x);
+    expect(Math.abs(searchBox.y + searchBox.height / 2 - (rowBox.y + rowBox.height / 2))).toBeLessThanOrEqual(1);
+    await expect(library.getByRole("button", { name: "إضافة جهاز يدويًا" })).toHaveCount(0);
+    const toggle = library.getByRole("button", { name: "اتصال", description: "بدّل إلى الاتصال" });
     await toggle.click();
-    const address = header.getByRole("combobox", { name: "العنوان الذي تريد الاتصال به" });
+    const address = library.getByRole("combobox", { name: "العنوان الذي تريد الاتصال به" });
     await expect(address).toBeFocused();
     await expect(address).toHaveAttribute("dir", "ltr");
     const inputBox = (await address.boundingBox())!;
-    const toggleBox = (await header.getByRole("button", { description: "بدّل إلى البحث" }).boundingBox())!;
+    const toggleBox = (await library.getByRole("button", { description: "بدّل إلى البحث" }).boundingBox())!;
     expect(toggleBox.x + toggleBox.width).toBeLessThanOrEqual(inputBox.x);
   });
 }

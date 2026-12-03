@@ -104,7 +104,7 @@ export function Sidebar({
     <>
     <div className="flex min-h-0 w-[clamp(8rem,40vw,14rem)] shrink-0 flex-col border-e border-subtle bg-surface/60">
     <nav
-      className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto px-2.5 py-3"
+      className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto px-2.5 py-3 [&>button:first-child]:min-h-11 [&>button:first-child]:shrink-0"
       aria-label={translate("common.librarySections")}
     >
       {(settings.showNearby || nearbyCount > 0) && (

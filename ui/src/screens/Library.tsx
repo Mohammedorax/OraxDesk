@@ -1715,57 +1715,6 @@ export function Library({
         <div className="bg-surface/80 px-3 py-3 sm:px-4">
           <DeviceIdentityChip prominent />
         </div>
-        <div className="border-t border-subtle bg-canvas px-3 py-2.5 sm:px-4">
-          <div className="mx-auto flex w-full max-w-4xl flex-wrap items-center gap-2">
-            <div className="flex min-w-0 flex-[1_1_20rem]">
-              <QuickConnect
-                hosts={hosts}
-                discovered={discovered}
-                recents={settings.quickConnectHistory}
-                inputRef={quickConnectRef}
-                focusRef={focusQuickMode}
-                onConnectHost={connectHost}
-                onConnectAddress={connectAdHocResolved}
-                onRemember={rememberQuickConnect}
-                onSearch={setSearch}
-                shortcut={quickConnectShortcutLabel(settings.quickConnectShortcut)}
-                embedded
-                showSupport={false}
-              />
-            </div>
-            <div className="ms-auto flex shrink-0 items-center gap-2">
-              <div className="flex overflow-hidden rounded-sm border border-subtle" role="group" aria-label={t("library.viewMode")}>
-                <button
-                  type="button"
-                  aria-label={t("library.gridView")}
-                  aria-pressed={settings.libraryView === "grid"}
-                  className={classNames("p-2", settings.libraryView === "grid" ? "bg-accent text-accent-fg" : "text-secondary hover:bg-inset")}
-                  onClick={() => update({ libraryView: "grid" })}
-                >
-                  <IconGrid size={16} />
-                </button>
-                <button
-                  type="button"
-                  aria-label={t("library.listView")}
-                  aria-pressed={settings.libraryView === "list"}
-                  className={classNames("p-2", settings.libraryView === "list" ? "bg-accent text-accent-fg" : "text-secondary hover:bg-inset")}
-                  onClick={() => update({ libraryView: "list" })}
-                >
-                  <IconList size={16} />
-                </button>
-              </div>
-              <button
-                type="button"
-                aria-label={t("library.importRdp")}
-                title={t("library.importRdp")}
-                className="rounded-sm border border-subtle p-2 text-secondary hover:bg-inset"
-                onClick={importRdp}
-              >
-                <IconFile size={16} />
-              </button>
-            </div>
-          </div>
-        </div>
       </header>
 
       {/* `relative` anchors the floating selection bar: it must NOT be part of
@@ -1804,179 +1753,232 @@ export function Library({
           }
         />
 
-        <main
-          ref={containerRef}
-          onPointerDown={onPointerDown}
-          // select-none on the whole pane, not just the tiles: a marquee that
-          // starts on a heading or on the empty-state copy would otherwise
-          // drag a text highlight along with the rectangle.
-          className="min-w-0 flex-1 select-none overflow-y-auto p-3 sm:p-4"
-          aria-label={t("library.hosts")}
-          aria-busy={loading || retryingLibrary}
-        >
-          {loading ? (
-            <div className={gridClass} style={gridCap(8, settings.compact)}>
-              {Array.from({ length: 8 }, (_, i) => (
-                <TileSkeleton key={i} />
-              ))}
-            </div>
-          ) : loadFailed && hosts.length === 0 ? (
-            /*
-              A failed read is not an empty library. Showing "How do you want
-              to start?" here told the person their machines were gone when
-              the app had simply not managed to ask the store, and offered
-              them a scan or a new host as if nothing had ever been saved.
-            */
-            <EmptyState
-              icon={<IconAlert size={56} />}
-              title={t("library.loadFailedTitle")}
-              body={t("library.loadFailedBody")}
-              primary={{
-                label: t(retryingLibrary ? "library.loadRetrying" : "library.loadFailedRetry"),
-                onClick: () => void retryLibrary(),
-                disabled: retryingLibrary,
-              }}
-            />
-          ) : emptyState ? (
-            <EmptyState
-              icon={<IconMonitor size={56} />}
-              title={t("library.emptyTitle")}
-              body={t("library.emptyBody")}
-              extra={
-                <div className="flex flex-col items-center gap-3">
-                  <div className="flex flex-wrap items-center justify-center gap-2 text-xs text-secondary">
-                    <button
-                      type="button"
-                      className="underline hover:text-primary"
-                      onClick={() => void startScan().catch((err: unknown) => push("danger", describeError(err)))}
-                    >
-                      {t("library.findOnNetwork")}
-                    </button>
-                    <span aria-hidden="true">·</span>
-                    <button
-                      type="button"
-                      className="underline hover:text-primary"
-                      onClick={() => setHelpView(draftFromHost(null))}
-                    >
-                      {t("library.addComputerManually")}
-                    </button>
-                  </div>
-                </div>
-              }
-            />
-          ) : (
-            <>
-              {loadFailed && hosts.length > 0 ? (
-                <div className="mb-4 flex flex-wrap items-center gap-3 rounded-md border border-subtle bg-raised p-3 text-sm text-secondary">
-                  <IconAlert size={18} aria-hidden="true" />
-                  <p role="status" className="min-w-0 grow">{t("library.staleList")}</p>
+        <div className="flex min-w-0 flex-1 flex-col">
+          <div className="relative z-10 shrink-0 border-b border-subtle bg-surface/60 px-3 py-3 sm:px-4">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex min-w-0 flex-[1_1_16rem]">
+                <QuickConnect
+                  hosts={hosts}
+                  discovered={discovered}
+                  recents={settings.quickConnectHistory}
+                  inputRef={quickConnectRef}
+                  focusRef={focusQuickMode}
+                  onConnectHost={connectHost}
+                  onConnectAddress={connectAdHocResolved}
+                  onRemember={rememberQuickConnect}
+                  onSearch={setSearch}
+                  shortcut={quickConnectShortcutLabel(settings.quickConnectShortcut)}
+                  embedded
+                  showSupport={false}
+                />
+              </div>
+              <div className="ms-auto flex h-11 shrink-0 items-stretch gap-2 self-start">
+                <div className="flex overflow-hidden rounded-sm border border-subtle" role="group" aria-label={t("library.viewMode")}>
                   <button
                     type="button"
-                    className="btn-secondary ms-auto"
-                    disabled={retryingLibrary}
-                    onClick={() => void retryLibrary()}
+                    aria-label={t("library.gridView")}
+                    aria-pressed={settings.libraryView === "grid"}
+                    className={classNames("p-2", settings.libraryView === "grid" ? "bg-accent text-accent-fg" : "text-secondary hover:bg-inset")}
+                    onClick={() => update({ libraryView: "grid" })}
                   >
-                    {t(retryingLibrary ? "library.loadRetrying" : "library.loadFailedRetry")}
+                    <IconGrid size={16} />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={t("library.listView")}
+                    aria-pressed={settings.libraryView === "list"}
+                    className={classNames("p-2", settings.libraryView === "list" ? "bg-accent text-accent-fg" : "text-secondary hover:bg-inset")}
+                    onClick={() => update({ libraryView: "list" })}
+                  >
+                    <IconList size={16} />
                   </button>
                 </div>
-              ) : null}
-              {selection.kind !== "nearby" ? (
-                visibleHosts.length === 0 && search.trim() ? (
-                  <EmptyState
-                    title={t("library.noMatch", { search: search.trim() })}
-                    primary={{
-                      label: t("library.addAsHost", { search: search.trim() }),
-                      onClick: () =>
-                        setHostDialog(draftFromHost(null, { address: search.trim(), friendlyName: search.trim() })),
-                    }}
-                  />
-                ) : visibleHosts.length === 0 && selection.kind === "group" ? (
-                  /*
-                    A group with no members used to render as a blank pane:
-                    the grid was simply empty, with nothing saying whether the
-                    group was empty, the read had failed or the tiles were
-                    still loading. The tag filter is excluded because with it
-                    on, "this group is empty" may be false: the hosts exist and
-                    are filtered out.
-                  */
-                  <EmptyState
-                    icon={<IconMonitor size={48} />}
-                    title={t("library.groupEmpty", {
-                      group: groups.find((g) => g.id === selection.id)?.name ?? "",
-                    })}
-                    body={t("library.groupEmptyBody")}
-                  />
-                ) : visibleHosts.length === 0 && (selection.kind === "favorites" || selection.kind === "recents") ? (
-                  <EmptyState
-                    title={t(selection.kind === "favorites" ? "library.noFavorites" : "library.noRecents")}
-                    primary={{ label: t("library.showAllDevices"), onClick: () => setSelection({ kind: "all" }) }}
-                  />
-                ) : settings.libraryView === "grid" ? (
-                  <VirtualHostGrid
-                    hosts={visibleHosts}
-                    scrollerRef={containerRef}
-                    compact={settings.compact}
-                    showProtocol={showProtocol}
-                    selectedIds={selectedIds}
-                    onConnect={connectHost}
-                    onEdit={editHost}
-                    onWake={wakeFromTile}
-                    onContextMenu={openCtxMenu}
-                  />
-                ) : (
-                  <HostListView
-                    hosts={visibleHosts}
-                    groups={groups}
-                    tags={tags}
-                    selectedIds={selectedIds}
-                    showProtocol={showProtocol}
-                    scrollerRef={containerRef}
-                    onConnect={connectHost}
-                    onContextMenu={(e, h) => {
-                      e.preventDefault();
-                      openCtxMenu(e, h);
-                    }}
-                  />
-                )
-              ) : null}
-
-              {showNearbyBand ? (
-                <section className="mt-6" aria-label={t("library.nearbyHeading")}>
-                  <h2 className="mb-3 text-2xs font-semibold uppercase tracking-wider text-tertiary">
-                    {t("library.nearbyHeading")}
-                  </h2>
-                  <div className={gridClass} style={gridCap(unsavedDiscovered.length, settings.compact)}>
-                    {unsavedDiscovered.map((d) => (
-                      <DiscoveredTile
-                        key={d.id}
-                        host={d}
-                        onAdd={() => saveDiscovered(d)}
-                        onEdit={() => addDiscovered(d)}
-                        onConnect={() => {
-                          // The same path a quick connect takes, so the
-                          // address is remembered in the recents list like
-                          // every other ad-hoc connection.
-                          connectAdHocResolved(d.protocol ?? "vnc", d.address, d.port);
-                          rememberQuickConnect(
-                            formatTarget(d.protocol ?? "vnc", d.address, d.port),
-                          );
-                        }}
-                      />
-                    ))}
+                <button
+                  type="button"
+                  aria-label={t("library.importRdp")}
+                  title={t("library.importRdp")}
+                  className="rounded-sm border border-subtle p-2 text-secondary hover:bg-inset"
+                  onClick={importRdp}
+                >
+                  <IconFile size={16} />
+                </button>
+              </div>
+            </div>
+          </div>
+          <main
+            ref={containerRef}
+            onPointerDown={onPointerDown}
+            // select-none on the whole pane, not just the tiles: a marquee that
+            // starts on a heading or on the empty-state copy would otherwise
+            // drag a text highlight along with the rectangle.
+            className="min-h-0 min-w-0 flex-1 select-none overflow-y-auto p-3 sm:p-4"
+            aria-label={t("library.hosts")}
+            aria-busy={loading || retryingLibrary}
+          >
+            {loading ? (
+              <div className={gridClass} style={gridCap(8, settings.compact)}>
+                {Array.from({ length: 8 }, (_, i) => (
+                  <TileSkeleton key={i} />
+                ))}
+              </div>
+            ) : loadFailed && hosts.length === 0 ? (
+              /*
+                A failed read is not an empty library. Showing "How do you want
+                to start?" here told the person their machines were gone when
+                the app had simply not managed to ask the store, and offered
+                them a scan or a new host as if nothing had ever been saved.
+              */
+              <EmptyState
+                icon={<IconAlert size={56} />}
+                title={t("library.loadFailedTitle")}
+                body={t("library.loadFailedBody")}
+                primary={{
+                  label: t(retryingLibrary ? "library.loadRetrying" : "library.loadFailedRetry"),
+                  onClick: () => void retryLibrary(),
+                  disabled: retryingLibrary,
+                }}
+              />
+            ) : emptyState ? (
+              <EmptyState
+                icon={<IconMonitor size={56} />}
+                title={t("library.emptyTitle")}
+                body={t("library.emptyBody")}
+                extra={
+                  <div className="flex flex-col items-center gap-3">
+                    <div className="flex flex-wrap items-center justify-center gap-2 text-xs text-secondary">
+                      <button
+                        type="button"
+                        className="underline hover:text-primary"
+                        onClick={() => void startScan().catch((err: unknown) => push("danger", describeError(err)))}
+                      >
+                        {t("library.findOnNetwork")}
+                      </button>
+                      <span aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        className="underline hover:text-primary"
+                        onClick={() => setHelpView(draftFromHost(null))}
+                      >
+                        {t("library.addComputerManually")}
+                      </button>
+                    </div>
                   </div>
-                </section>
-              ) : selection.kind === "nearby" && unsavedDiscovered.length === 0 ? (
-                <EmptyState
-                  icon={<IconZap size={48} />}
-                  title={t("library.nothingDiscovered")}
-                  body={t("library.nothingDiscoveredBody")}
-                  primary={{ label: t("library.scanThisNetwork"), onClick: () => void startScan().catch((err: unknown) => push("danger", describeError(err))) }}
-                  secondary={{ label: t("library.addManually"), onClick: () => setHelpView(draftFromHost(null)) }}
-                />
-              ) : null}
-            </>
-          )}
-        </main>
+                }
+              />
+            ) : (
+              <>
+                {loadFailed && hosts.length > 0 ? (
+                  <div className="mb-4 flex flex-wrap items-center gap-3 rounded-md border border-subtle bg-raised p-3 text-sm text-secondary">
+                    <IconAlert size={18} aria-hidden="true" />
+                    <p role="status" className="min-w-0 grow">{t("library.staleList")}</p>
+                    <button
+                      type="button"
+                      className="btn-secondary ms-auto"
+                      disabled={retryingLibrary}
+                      onClick={() => void retryLibrary()}
+                    >
+                      {t(retryingLibrary ? "library.loadRetrying" : "library.loadFailedRetry")}
+                    </button>
+                  </div>
+                ) : null}
+                {selection.kind !== "nearby" ? (
+                  visibleHosts.length === 0 && search.trim() ? (
+                    <EmptyState
+                      title={t("library.noMatch", { search: search.trim() })}
+                      primary={{
+                        label: t("library.addAsHost", { search: search.trim() }),
+                        onClick: () =>
+                          setHostDialog(draftFromHost(null, { address: search.trim(), friendlyName: search.trim() })),
+                      }}
+                    />
+                  ) : visibleHosts.length === 0 && selection.kind === "group" ? (
+                    /*
+                      A group with no members used to render as a blank pane:
+                      the grid was simply empty, with nothing saying whether the
+                      group was empty, the read had failed or the tiles were
+                      still loading. The tag filter is excluded because with it
+                      on, "this group is empty" may be false: the hosts exist and
+                      are filtered out.
+                    */
+                    <EmptyState
+                      icon={<IconMonitor size={48} />}
+                      title={t("library.groupEmpty", {
+                        group: groups.find((g) => g.id === selection.id)?.name ?? "",
+                      })}
+                      body={t("library.groupEmptyBody")}
+                    />
+                  ) : visibleHosts.length === 0 && (selection.kind === "favorites" || selection.kind === "recents") ? (
+                    <EmptyState
+                      title={t(selection.kind === "favorites" ? "library.noFavorites" : "library.noRecents")}
+                      primary={{ label: t("library.showAllDevices"), onClick: () => setSelection({ kind: "all" }) }}
+                    />
+                  ) : settings.libraryView === "grid" ? (
+                    <VirtualHostGrid
+                      hosts={visibleHosts}
+                      scrollerRef={containerRef}
+                      compact={settings.compact}
+                      showProtocol={showProtocol}
+                      selectedIds={selectedIds}
+                      onConnect={connectHost}
+                      onEdit={editHost}
+                      onWake={wakeFromTile}
+                      onContextMenu={openCtxMenu}
+                    />
+                  ) : (
+                    <HostListView
+                      hosts={visibleHosts}
+                      groups={groups}
+                      tags={tags}
+                      selectedIds={selectedIds}
+                      showProtocol={showProtocol}
+                      scrollerRef={containerRef}
+                      onConnect={connectHost}
+                      onContextMenu={(e, h) => {
+                        e.preventDefault();
+                        openCtxMenu(e, h);
+                      }}
+                    />
+                  )
+                ) : null}
+
+                {showNearbyBand ? (
+                  <section className="mt-6" aria-label={t("library.nearbyHeading")}>
+                    <h2 className="mb-3 text-2xs font-semibold uppercase tracking-wider text-tertiary">
+                      {t("library.nearbyHeading")}
+                    </h2>
+                    <div className={gridClass} style={gridCap(unsavedDiscovered.length, settings.compact)}>
+                      {unsavedDiscovered.map((d) => (
+                        <DiscoveredTile
+                          key={d.id}
+                          host={d}
+                          onAdd={() => saveDiscovered(d)}
+                          onEdit={() => addDiscovered(d)}
+                          onConnect={() => {
+                            // The same path a quick connect takes, so the
+                            // address is remembered in the recents list like
+                            // every other ad-hoc connection.
+                            connectAdHocResolved(d.protocol ?? "vnc", d.address, d.port);
+                            rememberQuickConnect(
+                              formatTarget(d.protocol ?? "vnc", d.address, d.port),
+                            );
+                          }}
+                        />
+                      ))}
+                    </div>
+                  </section>
+                ) : selection.kind === "nearby" && unsavedDiscovered.length === 0 ? (
+                  <EmptyState
+                    icon={<IconZap size={48} />}
+                    title={t("library.nothingDiscovered")}
+                    body={t("library.nothingDiscoveredBody")}
+                    primary={{ label: t("library.scanThisNetwork"), onClick: () => void startScan().catch((err: unknown) => push("danger", describeError(err))) }}
+                    secondary={{ label: t("library.addManually"), onClick: () => setHelpView(draftFromHost(null)) }}
+                  />
+                ) : null}
+              </>
+            )}
+          </main>
+        </div>
 
         {/* Two or more only: with a single host selected the bar is noise, and
             everything on it is already on that host's own tile or its

@@ -466,7 +466,10 @@ export function QuickConnect({
       {showSupport ? <BoundaryConnect /> : null}
       {showSupport ? <GetHelp /> : null}
       <div className={embedded ? "relative min-w-40 flex-1" : "relative min-w-[17rem] flex-1 md:max-w-xl"}>
-        <div className="flex min-w-0 items-center gap-2 rounded-md border border-subtle bg-inset px-2.5 focus-within:border-accent">
+        <div className={classNames(
+          "flex min-w-0 items-center gap-2 rounded-md border border-subtle bg-inset px-2.5 focus-within:border-accent",
+          embedded && "min-h-11",
+        )}>
           {searchMode ? (
             <IconSearch size={16} className="shrink-0 text-tertiary" aria-hidden="true" />
           ) : (
