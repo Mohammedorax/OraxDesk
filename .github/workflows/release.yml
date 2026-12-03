@@ -22,8 +22,8 @@ jobs:
           mkdir -p packages
           cd packages
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.deb' --pattern '*.rpm' --pattern '*.AppImage'
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" \
-            --jq '.assets[] | select(.name | test("(\\.deb|\\.rpm|\\.AppImage)$")) | (.digest | sub("^sha256:";"")) + "  " + .name' > checksums.txt
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=20" \
+            --jq '.[] | select(.tag_name == "0.31.13") | .assets[] | select(.name | test("(\\.deb|\\.rpm|\\.AppImage)$")) | (.digest | sub("^sha256:";"")) + "  " + .name' > checksums.txt
           test "$(wc -l < checksums.txt)" -eq 3
           sha256sum --check checksums.txt
       - name: Inspect DEB and AppImage and run their bundled sidecars
