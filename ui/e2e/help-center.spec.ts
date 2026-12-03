@@ -9,6 +9,7 @@ async function installRegistryFixture(page: Page, lookupError?: string, windowMo
   await page.addInitScript(({ deviceId, defaultOrigin, lookupError, windowMode }) => {
       localStorage.setItem("deskvnc.language", "en");
       localStorage.setItem("deskvnc.settings.v1", JSON.stringify({ onboarded: true, windowMode }));
+      localStorage.setItem("deskvnc.pref.autoHideToolbar", "0");
       const registryCalls: { command: string; args: Record<string, unknown> }[] = [];
       let configuredOrigin = defaultOrigin;
       let callbackId = 0;
@@ -16,9 +17,19 @@ async function installRegistryFixture(page: Page, lookupError?: string, windowMo
       const listeners = new Map<number, string>();
       let showOrigin!: () => void;
       const origin = new Promise<void>((resolve) => { showOrigin = resolve; });
+      function emitSessionEvent(payload: Record<string, unknown>) {
+        for (const [id, event] of listeners) {
+          if (event === "session://event") {
+            callbacks.get(id)?.({ event, id, payload: { ...payload, sessionId: "test-device-number" } });
+          }
+        }
+      }
       Object.assign(window, {
         registryCalls,
         showOrigin,
+        updateTransferGrants: ({ files, clipboard }: { files: boolean; clipboard: boolean }) => {
+          emitSessionEvent({ type: "boundary-control", control: true, files, clipboard, audio: false });
+        },
         isTauri: true,
         __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
         __TAURI_INTERNALS__: {
@@ -51,20 +62,15 @@ async function installRegistryFixture(page: Page, lookupError?: string, windowMo
                 };
               case "connect_session":
                 window.setTimeout(() => {
-                  for (const [id, event] of listeners) {
-                    if (event !== "session://event") continue;
-                    for (const payload of [
-                      { type: "desktop-name", name: "Boundary support" },
-                      { type: "state-changed", state: { state: "connected" } },
-                    ]) {
-                      callbacks.get(id)?.({ event, id, payload: { ...payload, sessionId: "test-device-number" } });
-                    }
-                  }
+                  emitSessionEvent({ type: "desktop-name", name: "Boundary support" });
+                  emitSessionEvent({ type: "state-changed", state: { state: "connected" } });
                 }, 0);
                 return { status: "started", sessionId: "test-device-number" };
               case "start_discovery": registryCalls.push({ command, args }); return null;
               case "inbox_list": return [];
               case "capture_status": return { state: "inactive" };
+              case "files_local_home": return "/test-local";
+              case "files_local_list": return [];
               case "plugin:event|listen":
                 listeners.set(Number(args.handler), String(args.event));
                 return Number(args.handler);
@@ -127,6 +133,38 @@ test("quick connect looks up a number without waiting for the registry preview",
   ]);
   expect(await readRegistrySetting()).toBeNull();
   await expect(page.getByRole("tab", { name: new RegExp(number) })).toHaveAttribute("aria-selected", "true");
+});
+
+test("clipboard and file permissions update independently in a connected session", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 820 });
+  await installRegistryFixture(page);
+  await page.getByRole("button", { name: "Help & requests", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Help & requests center" });
+  await dialog.getByRole("textbox", { name: "Device number or invitation code" }).fill(number);
+  await dialog.getByRole("button", { name: "Connect", exact: true }).click();
+  const session = page.getByRole("tab", { name: new RegExp(`${number}.*connected`, "i") });
+  await expect(session).toBeVisible();
+
+  const filesDenied = page.getByRole("button", { name: "The remote computer must allow file transfers" });
+  const clipboardDenied = page.getByRole("button", { name: "The remote computer must allow clipboard sharing" });
+  const sendFile = page.getByRole("button", { name: "Send a file", exact: true });
+  const sendClipboard = page.getByRole("button", { name: "Send clipboard to remote", exact: true });
+  const setGrants = (files: boolean, clipboard: boolean) => page.evaluate((grants) => {
+    (window as unknown as { updateTransferGrants: (value: typeof grants) => void }).updateTransferGrants(grants);
+  }, { files, clipboard });
+
+  await expect(filesDenied).toBeDisabled();
+  await expect(clipboardDenied).toBeDisabled();
+  await setGrants(false, true);
+  await expect(sendClipboard).toBeEnabled();
+  await expect(filesDenied).toBeDisabled();
+  await setGrants(true, false);
+  await expect(sendFile).toBeEnabled();
+  await expect(clipboardDenied).toBeDisabled();
+  await setGrants(false, false);
+  await expect(filesDenied).toBeDisabled();
+  await expect(clipboardDenied).toBeDisabled();
+  await expect(session).toHaveAttribute("aria-selected", "true");
 });
 
 test("respects the separate-window preference for a connection from the Help Center", async ({ page }) => {
