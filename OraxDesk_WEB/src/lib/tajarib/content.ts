@@ -207,7 +207,7 @@ const ar: Dict = {
     more: "خيارات التنزيل",
     img: WEBP.libLight,
     imgDark: WEBP.libDark,
-    alt: "مكتبة أوراكس ديسك مع رقم الجهاز في المنتصف وشريط البحث على مستوى أول عنصر في القائمة الجانبية",
+    alt: "مكتبة أوراكس ديسك مع اسم التطبيق على سطرين يمين رقم الجهاز، وشريط البحث بمحاذاة القائمة الجانبية",
   },
   highlights: {
     title: "أبرز المزايا",
@@ -373,7 +373,7 @@ const en: Dict = {
     more: "Download options",
     img: WEBP.libLight,
     imgDark: WEBP.libDark,
-    alt: "The OraxDesk library with the device number centered above the search bar and sidebar",
+    alt: "The OraxDesk library with the Arabic wordmark beside the centered device number and a search bar aligned with the sidebar",
   },
   highlights: {
     title: "Highlights",
