@@ -48,6 +48,7 @@
     "allow-get-thumbnail",
     "allow-get-app-setting",
     "allow-about-info",
+    "allow-check-latest-release",
     "allow-open-about-link",
     "allow-set-app-setting",
     "allow-sync-session-menu",

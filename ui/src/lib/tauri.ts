@@ -14,7 +14,7 @@ import type { HistoryEntry, HostProfile, InboxEntry, ProtocolKind } from "./type
  * command contract changes shape; a mismatch is warned about at startup
  * rather than surfacing later as raw "invalid args" rejections.
  */
-export const IPC_CONTRACT_VERSION = 4;
+export const IPC_CONTRACT_VERSION = 5;
 
 export function inTauri(): boolean {
   try {
@@ -430,7 +430,7 @@ export async function openExternal(url: string): Promise<void> {
 }
 
 /**
- * The two links the About dialog shows.
+ * The links the About dialog shows.
  *
  * Kept beside `openAboutLink` rather than in the screen so the browser-dev
  * fallback and the packaged path name the same place. The Rust side has the
@@ -441,7 +441,7 @@ export const CONTACT_URL = "https://github.com/psmux";
 export const PROJECT_URL = "https://github.com/Mohammedorax/OraxDesk";
 
 /**
- * Open one of the About dialog's two links in the OS browser.
+ * Open one of the About dialog's links in the OS browser.
  *
  * The opener plugin is scoped (in the capabilities) to the macOS settings
  * pane, so `openExternal` cannot open an https URL from inside the packaged
@@ -449,9 +449,11 @@ export const PROJECT_URL = "https://github.com/Mohammedorax/OraxDesk";
  * owns the two URLs and the caller names which one, so this adds no
  * "open anything" surface.
  */
-export function openAboutLink(target: "project" | "contact"): Promise<void> {
+export function openAboutLink(target: "project" | "contact" | "releases"): Promise<void> {
   if (!inTauri()) {
-    window.open(target === "project" ? PROJECT_URL : CONTACT_URL, "_blank", "noopener");
+    const url = target === "releases" ? `${PROJECT_URL}/releases/latest`
+      : target === "project" ? PROJECT_URL : CONTACT_URL;
+    window.open(url, "_blank", "noopener");
     return Promise.resolve();
   }
   return mustInvoke<null>("open_about_link", { target }).then(() => undefined);

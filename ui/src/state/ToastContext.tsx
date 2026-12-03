@@ -17,11 +17,12 @@ export interface Toast {
   message: string;
   actionLabel?: string;
   onAction?: () => void;
+  placement?: "side";
 }
 
 interface ToastContextValue {
   toasts: Toast[];
-  push: (kind: ToastKind, message: string, action?: { label: string; run: () => void }) => number;
+  push: (kind: ToastKind, message: string, action?: { label: string; run: () => void }, placement?: Toast["placement"]) => number;
   dismiss: (id: number) => void;
 }
 
@@ -49,12 +50,12 @@ export function ToastProvider({ children }: { children: ReactNode }): ReactNode 
   }, []);
 
   const push = useCallback(
-    (kind: ToastKind, message: string, action?: { label: string; run: () => void }) => {
+    (kind: ToastKind, message: string, action?: { label: string; run: () => void }, placement?: Toast["placement"]) => {
       const id = nextId.current++;
       setToasts((prev) => {
         const next = [
           ...prev,
-          { id, kind, message, actionLabel: action?.label, onAction: action?.run },
+          { id, kind, message, actionLabel: action?.label, onAction: action?.run, placement },
         ];
         return trimToastStack(next, MAX_STACK);
       });

@@ -50,7 +50,7 @@ export function ToastShelf(): ReactNode {
   const { toasts, dismiss } = useToasts();
   return (
     <div
-      className="pointer-events-none fixed bottom-4 left-1/2 z-50 flex w-full max-w-sm -translate-x-1/2 flex-col gap-2"
+      className="pointer-events-none fixed inset-x-4 bottom-4 z-50 flex flex-col gap-2"
       role="status"
       aria-live="polite"
     >
@@ -78,7 +78,7 @@ function ToastCard({ toast, onDismiss }: { toast: Toast; onDismiss: () => void }
       // stays polite: "copied" is not worth talking over the screen reader.
       role={toast.kind === "danger" ? "alert" : undefined}
       aria-live={toast.kind === "danger" ? "assertive" : undefined}
-      className="toast-in pointer-events-auto flex items-center gap-2.5 rounded-md border border-subtle bg-raised px-3.5 py-2.5 shadow-(--shadow-pop)"
+      className={`toast-in pointer-events-auto flex w-full max-w-sm items-center gap-2.5 rounded-md border border-subtle bg-raised px-3.5 py-2.5 shadow-(--shadow-pop) ${toast.placement === "side" ? "self-end" : "self-center"}`}
     >
       <span className={color}>
         {toast.kind === "success" ? (

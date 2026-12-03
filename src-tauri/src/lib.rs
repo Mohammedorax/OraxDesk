@@ -526,6 +526,7 @@ pub fn run() {
             commands::hosts::list_history,
             commands::hosts::get_thumbnail,
             commands::about::about_info,
+            commands::about::check_latest_release,
             commands::about::open_about_link,
             commands::hosts::get_app_setting,
             commands::hosts::set_app_setting,
