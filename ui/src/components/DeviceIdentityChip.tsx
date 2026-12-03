@@ -121,13 +121,14 @@ export function DeviceIdentityChip({ prominent = false }: { prominent?: boolean 
   const receiving = view?.unattended;
   const issue = unattendedIssue(receiving);
   const off = receiving?.enabled === false;
-  const look = deviceStatusLook(off && status !== "revoked" ? "no-address" : status);
+  const look = deviceStatusLook(off && !asked ? "no-address" : status);
   const tone = issue && status !== "revoked" ? (issue.recoverable ? "warn" : "bad") : look.tone;
-  const sentence = status === "revoked" ? t(look.labelKey) :
+  const sentence = checking ? t("device.status.checking") :
+    asked ? t(look.labelKey) :
     off ? t("device.receivingOff") :
     issue ? t(issue.label) :
     receiving?.reachable ? t("device.receivingReady") :
-    receiving?.enabled && !asked ? t("device.receivingStarting") : t(look.labelKey);
+    receiving?.enabled ? t("device.receivingStarting") : t(look.labelKey);
 
   async function enable() {
     setEnabling(true);
@@ -146,8 +147,10 @@ export function DeviceIdentityChip({ prominent = false }: { prominent?: boolean 
   return (
     <div
       className={classNames(
-        "relative mx-auto grid min-w-0 grid-cols-[2rem_minmax(0,1fr)_2rem] overflow-hidden rounded-md border border-subtle bg-inset/50",
-        prominent ? "w-full max-w-[27rem]" : "w-fit max-w-full",
+        "relative mx-auto grid min-w-0 overflow-hidden rounded-md border border-subtle bg-inset/50",
+        prominent
+          ? "w-full max-w-[27rem] grid-cols-[1.25rem_minmax(0,1fr)_1.25rem] sm:grid-cols-[2rem_minmax(0,1fr)_2rem]"
+          : "w-fit max-w-full grid-cols-[2rem_minmax(0,1fr)_2rem]",
       )}
       aria-busy={checking || undefined}
     >
@@ -161,8 +164,8 @@ export function DeviceIdentityChip({ prominent = false }: { prominent?: boolean 
           prominent ? "px-1 py-2.5" : "px-1.5 py-2")}
       >
         {prominent && <span className="text-xs font-medium text-secondary">{t("helpCenter.device")}</span>}
-        <span className="flex items-center gap-1.5 sm:gap-2.5">
-          <IconMonitor size={16} className="shrink-0 text-accent" />
+        <span className={classNames("flex items-center sm:gap-2.5", prominent ? "gap-1" : "gap-1.5")}>
+          <IconMonitor size={16} className={classNames("shrink-0 text-accent", prominent && "size-3 sm:size-4")} />
           {/*
             The spaces between the groups are bidi neutrals: in an Arabic
             paragraph "123 456 789" would be laid out right to left. The run is
@@ -173,17 +176,19 @@ export function DeviceIdentityChip({ prominent = false }: { prominent?: boolean 
           <span
             dir="ltr"
             style={{ unicodeBidi: "isolate" }}
-            className={classNames("mono shrink-0 whitespace-nowrap font-extrabold leading-none tabular-nums tracking-[0.04em] text-primary",
-              prominent ? "text-[clamp(1.5rem,7vw,2.625rem)]" : "text-[clamp(1.25rem,5vw,2.25rem)]")}
+            className={classNames("mono shrink-0 whitespace-nowrap font-extrabold leading-none tabular-nums text-primary",
+              prominent
+                ? "text-[clamp(1.5rem,7vw,2.625rem)] tracking-normal max-[359px]:text-lg sm:tracking-[0.04em]"
+                : "text-[clamp(1.25rem,5vw,2.25rem)] tracking-[0.04em]")}
           >
             {groupDigits(identity.number)}
           </span>
           {copied ? (
-            <IconCheck size={16} className="shrink-0 text-success" />
+            <IconCheck size={16} className={classNames("shrink-0 text-success", prominent && "size-3 sm:size-4")} />
           ) : (
             <IconClipboard
               size={16}
-              className="shrink-0 text-tertiary group-hover:text-primary"
+              className={classNames("shrink-0 text-tertiary group-hover:text-primary", prominent && "size-3 sm:size-4")}
             />
           )}
         </span>
@@ -213,7 +218,7 @@ export function DeviceIdentityChip({ prominent = false }: { prominent?: boolean 
           {t(enabling ? "device.receivingStarting" : "device.enableReceiving")}
         </button>
       )}
-      <span className="sr-only" role="status">{asked || off === false ? sentence : ""}</span>
+      <span className="sr-only" role="status">{checking || asked || off === false ? sentence : ""}</span>
       {error ? (
         <p role="alert" className="col-span-full break-words px-3 py-1 text-xs text-danger">{error}</p>
       ) : issue && (

@@ -53,7 +53,7 @@ it("keeps both cards on the new number when an old lookup finishes", async () =>
 
     await act(async () => { pending.get("123456789")?.("no-address"); });
     expect(checks().every((button) => button.disabled)).toBe(true);
-    expect(labels().every((label) => label?.includes(t("device.status.unchecked")))).toBe(true);
+    expect(labels().every((label) => label?.includes(t("device.status.checking")))).toBe(true);
 
     await act(async () => { pending.get("987654321")?.("published"); });
     expect(checks().every((button) => !button.disabled)).toBe(true);
@@ -89,6 +89,9 @@ it("shows a localized status when the Support app owns incoming connections", as
   try {
     supportState.mockReturnValue({ unattended });
     await render();
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent("oraxdesk:registry-number", { detail: "987654322" }));
+    });
     expect(host.textContent).toContain(t("device.receivingElsewhere"));
     expect(host.textContent).toContain(t("device.receivingElsewhereHint"));
     expect(host.textContent).not.toContain(nativeMessage);
@@ -99,7 +102,18 @@ it("shows a localized status when the Support app owns incoming connections", as
     expect(host.textContent).toContain(t("device.receivingReady"));
     expect(host.textContent).not.toContain(t("device.receivingElsewhereHint"));
 
+    const checkButton = host.querySelector<HTMLButtonElement>(`button[aria-label="${t("device.status.check")}"]`)!;
+    check.mockResolvedValueOnce("unknown");
+    await act(async () => { checkButton.click(); });
+    expect(host.textContent).toContain(t("device.status.unknown"));
+    check.mockResolvedValueOnce("published");
+    await act(async () => { checkButton.click(); });
+    expect(host.textContent).toContain(t("device.status.published"));
+
     supportState.mockReturnValue({ unattended: { ...unattended, failureReason: "no-display" } });
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent("oraxdesk:registry-number", { detail: "987654323" }));
+    });
     await render();
     expect(host.querySelector('[role="alert"]')?.textContent).toBe(t("device.receivingNoDisplay"));
     expect(host.textContent).toContain(t("device.receivingUnavailable"));

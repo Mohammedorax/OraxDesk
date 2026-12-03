@@ -1713,7 +1713,17 @@ export function Library({
     <div className="flex h-full flex-col bg-canvas">
       <header className="shrink-0 border-b border-subtle">
         <div className="bg-surface/80 px-3 py-3 sm:px-4">
-          <DeviceIdentityChip prominent />
+          <div className="mx-auto grid max-w-4xl grid-cols-[minmax(3rem,1fr)_minmax(0,27rem)_minmax(3rem,1fr)] items-center gap-1 sm:gap-3">
+            <div className="col-start-2 row-start-1 min-w-0">
+              <DeviceIdentityChip prominent />
+            </div>
+            <div className="col-start-3 row-start-1 justify-self-start rtl:col-start-1 rtl:justify-self-end">
+              <span lang="ar" dir="rtl" className="block whitespace-nowrap text-center text-[0.6875rem] font-semibold leading-tight text-primary sm:text-lg">
+                <span className="block">أوراكـــس</span>
+                <span className="block text-accent">ديســـــك</span>
+              </span>
+            </div>
+          </div>
         </div>
       </header>
 

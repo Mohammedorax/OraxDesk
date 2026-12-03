@@ -8,6 +8,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 While the version stays below 1.0, minor releases may contain breaking changes
 to stored data and to the IPC contract between the Rust core and the frontend.
 
+## 0.31.17 — 2026-12-03
+
+- Added the Arabic OraxDesk wordmark beside the centered device number.
+- The device card reports the result of a registry check separately from the previous receiving status.
+
 ## 0.31.16 — 2026-12-03
 
 - Aligned the library search and connection bar with the first sidebar item. The device number remains centered above the library.

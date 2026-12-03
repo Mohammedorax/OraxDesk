@@ -158,6 +158,14 @@ for (const width of [360, 1120]) {
     const search = library.getByRole("combobox", { name: "البحث في الأجهزة" });
     await expect(search).toBeInViewport();
     const numberBox = (await number.boundingBox())!;
+    const brand = header.getByText("أوراكـــس", { exact: true });
+    const secondLine = header.getByText("ديســـــك", { exact: true });
+    await expect(brand).toBeInViewport();
+    await expect(secondLine).toBeInViewport();
+    const brandBox = (await brand.boundingBox())!;
+    const secondLineBox = (await secondLine.boundingBox())!;
+    expect(brandBox.x).toBeGreaterThan(numberBox.x + numberBox.width);
+    expect(secondLineBox.y).toBeGreaterThanOrEqual(brandBox.y + brandBox.height);
     const searchBox = (await search.boundingBox())!;
     expect(searchBox.y - (numberBox.y + numberBox.height)).toBeGreaterThanOrEqual(20);
     const navigation = library.getByRole("navigation", { name: "أقسام المكتبة" });
