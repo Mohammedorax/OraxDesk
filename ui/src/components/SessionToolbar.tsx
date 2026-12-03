@@ -165,6 +165,7 @@ export interface SessionToolbarProps {
   captureStatus: CaptureStatus;
   viewOnly: boolean;
   recallSignal: number;
+  toolbarShortcutHint?: string;
   /**
    * The bar is put away: folded to its chevron, which is also the control
    * that brings it back. Not "not rendered" — a bar that is not there cannot
@@ -787,6 +788,7 @@ export function SessionToolbar(props: SessionToolbarProps): ReactNode {
         : t("session.terminalNeedSsh");
   const splitRightLabel = `${t("about.shortcut.splitRight")} (${modKeyLabel}⌥D)`;
   const splitDownLabel = `${t("about.shortcut.splitDown")} (${modKeyLabel}⌥⇧D)`;
+  const toolbarShortcut = props.toolbarShortcutHint ?? `${modKeyLabel}⇧M`;
   const viewOnlyLabel = props.hostViewOnly ? t("session.hostViewOnly") :
     props.viewOnly ? t("session.viewOnlyOn") : t("session.viewOnlyOff");
   const audioLabel = props.audio?.available
@@ -800,8 +802,8 @@ export function SessionToolbar(props: SessionToolbarProps): ReactNode {
       <div ref={rootRef} style={style} className="flex items-center gap-1.5">
         <button
           type="button"
-          aria-label={t("session.showToolbar", { chord: `${modKeyLabel}⇧M` })}
-          title={t("session.showToolbar", { chord: `${modKeyLabel}⇧M` })}
+          aria-label={t("session.showToolbar", { chord: toolbarShortcut })}
+          title={t("session.showToolbar", { chord: toolbarShortcut })}
           className="fade-in cursor-grab touch-none rounded-pill border border-subtle bg-raised/90 px-3 py-0.5 text-tertiary shadow-(--shadow-tile) backdrop-blur transition-shadow duration-150 hover:text-primary hover:shadow-(--shadow-glow) active:cursor-grabbing"
           onPointerDown={beginDrag}
           onClick={() => {
@@ -1028,7 +1030,7 @@ export function SessionToolbar(props: SessionToolbarProps): ReactNode {
                 is the way back, and the chord does the same thing. It is the only
                 control on the bar whose state outlives the session, which is why
                 its label says so rather than repeating "collapse". */}
-            <ToolButton label={t("session.hideToolbar", { chord: `${modKeyLabel}⇧M` })} onClick={hide}>
+            <ToolButton label={t("session.hideToolbar", { chord: toolbarShortcut })} onClick={hide}>
               <IconChevronDown size={15} className={menuBelow ? "rotate-180" : ""} />
             </ToolButton>
 
@@ -1318,11 +1320,11 @@ export function SessionToolbar(props: SessionToolbarProps): ReactNode {
           */}
           {openMenu === "more" ? (
             <div>
-              <MenuRow onClick={() => {
+              {collapsedGroups.has("status") ? <MenuRow onClick={() => {
                 menuTrigger.current?.focus();
                 setOpenMenu(null);
                 props.onConnectionInfo();
-              }}>{t("session.connectionInfo")}</MenuRow>
+              }}>{t("session.connectionInfo")}</MenuRow> : null}
               <MenuRow onClick={() => setOpenMenu("quality")}>
                 {t("host.quality")}{boundaryQualityDisabled ? "" : ` · ${qualityBadge(props.quality, t)}`}
               </MenuRow>

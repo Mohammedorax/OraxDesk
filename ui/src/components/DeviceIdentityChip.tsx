@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useI18n } from "../lib/i18n";
 import { mustInvoke, writeClipboard } from "../lib/tauri";
-import { support, useSupport } from "../lib/support";
+import { support, unattendedIssue, useSupport } from "../lib/support";
 import { classNames, describeError } from "../lib/util";
 import {
   checkDeviceStatus,
@@ -37,6 +37,8 @@ let shared: SharedDeviceState = {
   asked: false,
   checking: false,
 };
+let checkGeneration = 0;
+const uncheckedStatus = { status: "unchecked", asked: false, checking: false } as const;
 const subscribers = new Set<() => void>();
 function publish(patch: Partial<SharedDeviceState>): void {
   shared = { ...shared, ...patch };
@@ -79,10 +81,6 @@ export function DeviceIdentityChip({ toolbar = false }: { toolbar?: boolean }): 
   const [enabling, setEnabling] = useState(false);
   const [error, setError] = useState("");
   const { identity, status, asked, checking } = useSyncExternalStore(subscribe, snapshot, snapshot);
-  const setStatus = (next: DeviceStatus): void => publish({ status: next });
-  // `asked` says whether a check has ever finished, so the live region stays
-  // quiet at rest.
-  const setAsked = (next: boolean): void => publish({ asked: next });
   const [copied, setCopied] = useState(false);
   const timer = useRef<number | null>(null);
 
@@ -93,7 +91,7 @@ export function DeviceIdentityChip({ toolbar = false }: { toolbar?: boolean }): 
     if (shared.identity === null) {
       void mustInvoke<Identity>("machine_identity")
         .then((value) => {
-          if (alive && value?.number) publish({ identity: value });
+          if (alive && value?.number && !shared.identity) publish({ identity: value });
         })
         .catch(() => undefined);
     }
@@ -103,11 +101,11 @@ export function DeviceIdentityChip({ toolbar = false }: { toolbar?: boolean }): 
     // number, so it is discarded rather than shown against the new one.
     const onNumber = (event: Event): void => {
       const next = (event as CustomEvent<string>).detail;
-      if (!next || !shared.identity) return;
+      if (!next || !shared.identity || next === shared.identity.number) return;
+      checkGeneration++;
       publish({
         identity: { ...shared.identity, number: next },
-        status: "unchecked",
-        asked: false,
+        ...uncheckedStatus,
       });
     };
     window.addEventListener("oraxdesk:registry-number", onNumber);
@@ -129,22 +127,26 @@ export function DeviceIdentityChip({ toolbar = false }: { toolbar?: boolean }): 
   }, [identity]);
 
   const check = useCallback((): void => {
-    if (!identity || shared.checking) return;
+    const number = shared.identity?.number;
+    if (!number || shared.checking) return;
+    const generation = ++checkGeneration;
     publish({ checking: true });
-    void checkDeviceStatus(identity.number)
-      .then((next) => {
-        setStatus(next);
-        setAsked(true);
-      })
-      .finally(() => publish({ checking: false }));
-  }, [identity]);
+    void checkDeviceStatus(number).then((status) => {
+      if (generation !== checkGeneration) return;
+      publish({ status, asked: true, checking: false });
+    });
+  }, []);
 
   if (identity === null) return null;
 
   const receiving = view?.unattended;
+  const issue = unattendedIssue(receiving);
   const off = receiving?.enabled === false;
-  const look = deviceStatusLook(off ? "no-address" : status);
-  const sentence = off ? t("device.receivingOff") :
+  const look = deviceStatusLook(off && status !== "revoked" ? "no-address" : status);
+  const tone = issue && status !== "revoked" ? (issue.recoverable ? "warn" : "bad") : look.tone;
+  const sentence = status === "revoked" ? t(look.labelKey) :
+    off ? t("device.receivingOff") :
+    issue ? t(issue.label) :
     receiving?.reachable ? t("device.receivingReady") :
     receiving?.enabled && !asked ? t("device.receivingStarting") : t(look.labelKey);
 
@@ -153,8 +155,8 @@ export function DeviceIdentityChip({ toolbar = false }: { toolbar?: boolean }): 
     setError("");
     try {
       await support.setUnattended(true);
-      setStatus("unchecked");
-      setAsked(false);
+      checkGeneration++;
+      publish(uncheckedStatus);
     } catch (err) {
       setError(describeError(err));
     } finally {
@@ -166,14 +168,14 @@ export function DeviceIdentityChip({ toolbar = false }: { toolbar?: boolean }): 
     <div
       className={classNames(
         "flex min-w-0 flex-wrap items-stretch overflow-hidden rounded-md border border-subtle bg-inset/50",
-        toolbar && "max-w-full",
+        toolbar ? "max-w-full" : "mx-auto w-fit max-w-full justify-center",
       )}
       aria-busy={checking || undefined}
     >
       {/* The inline-start edge states the colour. It is the second carrier,
           never the only one: the sentence below the digits says the same
           thing in words. */}
-      <span aria-hidden="true" className={classNames("w-[3px] shrink-0", DEVICE_TONE_CLASS[look.tone])} />
+      <span aria-hidden="true" className={classNames("w-[3px] shrink-0", DEVICE_TONE_CLASS[tone])} />
       <button
         type="button"
         onClick={copy}
@@ -185,7 +187,7 @@ export function DeviceIdentityChip({ toolbar = false }: { toolbar?: boolean }): 
         // somebody else, so it is the largest text in the header rather than a
         // label beside an icon. The vertical padding is what keeps the two
         // lines (digits, state) inside a 48-pixel bar without clipping.
-        className={classNames("group flex min-w-0 flex-col items-start gap-0.5 bg-inset/40 py-1 text-start transition-colors hover:bg-inset",
+        className={classNames("group flex min-w-0 flex-col items-center gap-1 bg-inset/40 py-1.5 text-center transition-colors hover:bg-inset",
           toolbar ? "px-2.5" : "px-4")}
       >
         <span className={classNames("flex items-center", toolbar ? "gap-1.5" : "gap-2.5")}>
@@ -201,7 +203,7 @@ export function DeviceIdentityChip({ toolbar = false }: { toolbar?: boolean }): 
             dir="ltr"
             style={{ unicodeBidi: "isolate" }}
             className={classNames("mono shrink-0 whitespace-nowrap font-extrabold leading-none tabular-nums tracking-[0.04em] text-primary",
-              toolbar ? "text-base" : "text-2xl")}
+              toolbar ? "text-xl" : "text-[clamp(1.375rem,5vw,2.25rem)]")}
           >
             {groupDigits(identity.number)}
           </span>
@@ -215,7 +217,7 @@ export function DeviceIdentityChip({ toolbar = false }: { toolbar?: boolean }): 
           )}
         </span>
         <span
-          className={toolbar ? "w-full max-w-40 truncate text-xs text-secondary" : "max-w-[22rem] text-xs text-secondary"}
+          className={toolbar ? "w-full max-w-48 truncate text-xs text-secondary" : "max-w-[22rem] text-xs text-secondary"}
           title={sentence}
         >
           {sentence}
@@ -241,8 +243,13 @@ export function DeviceIdentityChip({ toolbar = false }: { toolbar?: boolean }): 
         </button>
       )}
       <span className="sr-only" role="status">{asked || off === false ? sentence : ""}</span>
-      {(error || receiving?.error) && (
-        <p role="alert" className="basis-full break-words px-3 py-1 text-xs text-danger">{error || receiving?.message}</p>
+      {error ? (
+        <p role="alert" className="basis-full break-words px-3 py-1 text-xs text-danger">{error}</p>
+      ) : issue && (
+        <p role={issue.recoverable ? "status" : "alert"}
+          className={classNames("basis-full break-words px-3 py-1 text-xs", issue.recoverable ? "text-warning" : "text-danger")}>
+          {t(issue.detail)}
+        </p>
       )}
     </div>
   );

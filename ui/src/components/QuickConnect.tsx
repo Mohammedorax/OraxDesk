@@ -13,7 +13,7 @@
  */
 import { BoundaryConnect } from "./BoundaryConnect";
 import { GetHelp } from "./GetHelp";
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useImperativeHandle, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import type { DiscoveredHost, HostProfile, ProtocolKind } from "../lib/types";
 import { DEFAULT_PORT, PROTOCOLS, hostProtocol, protocolLabel, protocolName } from "../lib/types";
 import {
@@ -25,6 +25,7 @@ import {
   presetProtocol,
 } from "../lib/address";
 import { classNames, fuzzyMatch, modKeyLabel } from "../lib/util";
+import { quickConnectShortcutLabel } from "../lib/connectionShortcuts";
 import { useI18n, type MessageKey } from "../lib/i18n";
 import { enterAction, modeToggle, type QuickMode } from "../lib/quickConnect";
 import { IconArrowRight, IconClock, IconMonitor, IconSearch, IconZap } from "./icons";
@@ -104,10 +105,12 @@ export function QuickConnect({
   discovered,
   recents,
   inputRef,
+  focusRef,
   onConnectHost,
   onConnectAddress,
   onRemember,
   onSearch,
+  shortcut = quickConnectShortcutLabel("t"),
   embedded = false,
   showSupport = true,
 }: {
@@ -116,11 +119,13 @@ export function QuickConnect({
   /** Previously quick-connected addresses, most recent first. */
   recents: string[];
   inputRef: React.RefObject<HTMLInputElement | null>;
+  focusRef?: Ref<(mode: QuickMode) => void>;
   onConnectHost: (host: HostProfile) => void;
   onConnectAddress: (protocol: ProtocolKind, address: string, port: number) => void;
   onRemember: (address: string) => void;
   /** In search mode this feeds the Library filter. */
   onSearch?: (value: string) => void;
+  shortcut?: string;
   /** The header draws the field without its own border and padding. */
   embedded?: boolean;
   /** The sidebar owns the support actions when the field is in the header. */
@@ -137,6 +142,12 @@ export function QuickConnect({
   const listRef = useRef<HTMLDivElement>(null);
   const searchMode = mode === "search";
   const toggle = modeToggle(mode);
+  useImperativeHandle(focusRef, () => (nextMode: QuickMode) => {
+    setMode(nextMode);
+    setOpen(true);
+    inputRef.current?.focus();
+    inputRef.current?.select();
+  }, [inputRef]);
 
   // Typing ALWAYS filters the Library, in both modes: the mode decides what
   // Enter does, never whether this field is a search box. Flipping to connect
@@ -453,7 +464,7 @@ export function QuickConnect({
     )}>
       {showSupport ? <BoundaryConnect /> : null}
       {showSupport ? <GetHelp /> : null}
-      <div className={embedded ? "relative min-w-36 flex-1 md:max-w-xl" : "relative min-w-[17rem] flex-1 md:max-w-xl"}>
+      <div className={embedded ? "relative min-w-36 flex-1" : "relative min-w-[17rem] flex-1 md:max-w-xl"}>
         {searchMode ? (
           <IconSearch
             size={15}
@@ -467,11 +478,11 @@ export function QuickConnect({
         )}
         <input
           ref={inputRef}
-          className={searchMode ? "field !pe-20 !ps-8" : "field mono !pe-20 !ps-8"}
+          className={searchMode ? "field min-h-10 !pe-20 !ps-8" : "field mono min-h-10 !pe-20 !ps-8"}
           placeholder={
             searchMode
               ? t("library.searchPlaceholder", { chord: modKeyLabel })
-              : t("quick.placeholder", { key: modKeyLabel })
+              : t("quick.placeholder", { shortcut })
           }
           aria-label={searchMode ? t("library.searchAria") : t("quick.label")}
           spellCheck={false}

@@ -11,7 +11,7 @@ import { classNames } from "../lib/util";
 import type { SessionState } from "../lib/types";
 import type { TabSummary } from "../state/TabsContext";
 import { SESSION_PANEL_ID } from "./SplitView";
-import { IconGrid, IconX } from "./icons";
+import { IconGrid, IconWindows, IconX } from "./icons";
 
 /**
  * DOM id of the surface a tab controls.
@@ -47,6 +47,7 @@ export function TabStrip({
   activeId,
   onSelect,
   onClose,
+  onUndock,
   onSelectRelative,
   drivenTabIds = NO_TABS_DRIVEN,
 }: {
@@ -54,6 +55,7 @@ export function TabStrip({
   activeId: string | null;
   onSelect: (id: string | null) => void;
   onClose: (id: string) => void;
+  onUndock?: (sessionId: string, title: string) => void;
   /** Left/right arrow within the strip, the ARIA tablist keyboard contract. */
   onSelectRelative: (delta: number) => void;
   /**
@@ -102,6 +104,7 @@ export function TabStrip({
         const selected = tab.id === activeId;
         const status = statusOf(tab.state, t);
         const driven = drivenTabIds.has(tab.id);
+        const sessionId = tab.undockSessionId;
         return (
           <Tab
             key={tab.id}
@@ -109,6 +112,7 @@ export function TabStrip({
             selected={selected}
             onSelect={() => onSelect(tab.id)}
             onClose={() => onClose(tab.id)}
+            onUndock={onUndock && sessionId ? () => onUndock(sessionId, tab.title) : undefined}
             panelId={tabPanelId(tab.id)}
             // Both glyphs are decorative here: their meaning is already in the
             // tab's own accessible name, and announcing it twice is just noise.
@@ -144,6 +148,7 @@ function Tab({
   selected,
   onSelect,
   onClose,
+  onUndock,
   panelId,
   icon,
   label,
@@ -153,12 +158,14 @@ function Tab({
   selected: boolean;
   onSelect: () => void;
   onClose?: () => void;
+  onUndock?: () => void;
   panelId: string;
   icon: ReactNode;
   label: string;
   status?: string;
 }): ReactNode {
   const t = useT();
+  const dragStart = useRef<{ pointer: number; x: number; y: number } | null>(null);
   return (
     <div
       ref={ref}
@@ -173,14 +180,41 @@ function Tab({
       tabIndex={selected ? 0 : -1}
       title={label}
       className={classNames(
-        "group flex min-w-0 shrink-0 cursor-default items-center gap-2 rounded-t-md border border-b-0 px-3 py-1.5 text-xs",
+        "group flex min-w-0 shrink-0 items-center gap-2 rounded-t-md border border-b-0 px-3 py-1.5 text-xs",
+        onUndock ? "cursor-grab active:cursor-grabbing" : "cursor-default",
         selected
           ? "border-subtle bg-surface text-primary"
           : "border-transparent text-secondary hover:bg-surface/60",
       )}
       onClick={onSelect}
+      onPointerDown={onUndock ? (e) => {
+        if (e.button !== 0 || e.pointerType !== "mouse" || (e.target as Element).closest("button")) return;
+        dragStart.current = { pointer: e.pointerId, x: e.clientX, y: e.clientY };
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          dragStart.current = null;
+        }
+      } : undefined}
+      onPointerUp={onUndock ? (e) => {
+        const start = dragStart.current;
+        dragStart.current = null;
+        if (!start || start.pointer !== e.pointerId) return;
+        const outside = e.clientX < 0 || e.clientX >= window.innerWidth ||
+          e.clientY < 0 || e.clientY >= window.innerHeight;
+        const belowStrip = e.clientY - start.y >= 80;
+        if (belowStrip || (outside && Math.hypot(e.clientX - start.x, e.clientY - start.y) >= 16)) {
+          onUndock();
+        }
+      } : undefined}
+      onLostPointerCapture={() => { dragStart.current = null; }}
       onKeyDown={(e) => {
-        if (e.key === "Enter" || e.key === " ") {
+        if (e.key === "Escape" && dragStart.current) {
+          const { pointer } = dragStart.current;
+          dragStart.current = null;
+          if (e.currentTarget.hasPointerCapture(pointer)) e.currentTarget.releasePointerCapture(pointer);
+        }
+        if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
           e.preventDefault();
           onSelect();
         }
@@ -195,6 +229,18 @@ function Tab({
     >
       {icon}
       <span className={classNames("max-w-40 truncate", selected && "font-medium")}>{label}</span>
+      {onUndock && (
+        <button type="button"
+          aria-label={t("session.undockTab", { title: label })}
+          title={t("session.undockTab", { title: label })}
+          className={classNames(
+            "shrink-0 rounded-sm p-0.5 text-tertiary hover:bg-inset hover:text-primary",
+            selected ? "" : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100",
+          )}
+          onClick={(e) => { e.stopPropagation(); onUndock(); }}>
+          <IconWindows size={12} />
+        </button>
+      )}
       {onClose ? (
         <button
           type="button"

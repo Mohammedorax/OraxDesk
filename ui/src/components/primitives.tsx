@@ -50,7 +50,7 @@ export function ToastShelf(): ReactNode {
   const { toasts, dismiss } = useToasts();
   return (
     <div
-      className="pointer-events-none fixed bottom-4 left-1/2 z-50 flex w-full max-w-sm -translate-x-1/2 flex-col gap-2"
+      className="pointer-events-none fixed inset-x-4 bottom-4 z-50 flex flex-col gap-2"
       role="status"
       aria-live="polite"
     >
@@ -78,7 +78,7 @@ function ToastCard({ toast, onDismiss }: { toast: Toast; onDismiss: () => void }
       // stays polite: "copied" is not worth talking over the screen reader.
       role={toast.kind === "danger" ? "alert" : undefined}
       aria-live={toast.kind === "danger" ? "assertive" : undefined}
-      className="toast-in pointer-events-auto flex items-center gap-2.5 rounded-md border border-subtle bg-raised px-3.5 py-2.5 shadow-(--shadow-pop)"
+      className={`toast-in pointer-events-auto flex w-full max-w-sm items-center gap-2.5 rounded-md border border-subtle bg-raised px-3.5 py-2.5 shadow-(--shadow-pop) ${toast.placement === "side" ? "self-end" : "self-center"}`}
     >
       <span className={color}>
         {toast.kind === "success" ? (
@@ -283,6 +283,7 @@ export function Dialog({
   width = 520,
   danger = false,
   initialFocusSelector,
+  headerContent,
 }: {
   title: string;
   onClose: () => void;
@@ -290,6 +291,7 @@ export function Dialog({
   width?: number;
   danger?: boolean;
   initialFocusSelector?: string;
+  headerContent?: ReactNode;
 }): ReactNode {
   const ref = useRef<HTMLDivElement>(null);
   const t = useT();
@@ -399,23 +401,35 @@ export function Dialog({
         aria-modal="true"
         aria-label={title}
         className={classNames(
-          "max-h-[85vh] overflow-y-auto scroll-pt-14 rounded-lg border bg-surface shadow-(--shadow-pop)",
+          "max-h-[85vh] overflow-y-auto rounded-lg border bg-surface shadow-(--shadow-pop)",
+          headerContent ? "scroll-pt-24 min-[480px]:scroll-pt-16" : "scroll-pt-14",
           danger ? "border-danger" : "border-subtle",
         )}
         style={style}
       >
-        <div className="sticky top-0 z-10 flex items-center justify-between border-b border-subtle bg-surface px-5 py-3.5">
-          <h2 className={classNames("text-base font-semibold", danger ? "text-danger" : "text-primary")}>
+        <div className={classNames(
+          "sticky top-0 z-10 items-center border-b border-subtle bg-surface px-5 py-3.5",
+          headerContent ? "grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-2 min-[480px]:grid-cols-[auto_minmax(0,1fr)_auto]" : "flex justify-between",
+        )}>
+          <h2 className={classNames("min-w-0 text-base font-semibold", danger ? "text-danger" : "text-primary")}>
             {title}
           </h2>
           <button
             type="button"
             aria-label={t("common.closeDialog")}
-            className="rounded-sm p-1 text-tertiary hover:text-primary"
+            className={classNames(
+              "rounded-sm p-1 text-tertiary hover:text-primary",
+              headerContent ? "col-start-2 row-start-1 grid size-8 place-items-center hover:bg-inset min-[480px]:col-start-3" : undefined,
+            )}
             onClick={onClose}
           >
             <IconX size={16} />
           </button>
+          {headerContent && (
+            <div className="col-span-2 row-start-2 min-w-0 min-[480px]:col-span-1 min-[480px]:col-start-2 min-[480px]:row-start-1">
+              {headerContent}
+            </div>
+          )}
         </div>
         <div className="p-5">{children}</div>
       </div>

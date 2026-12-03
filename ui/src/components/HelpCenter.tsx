@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { useI18n } from "../lib/i18n";
 import { useSupport } from "../lib/support";
-import { BoundaryConnect } from "./BoundaryConnect";
+import { BoundaryConnect, type BoundaryConnectProps } from "./BoundaryConnect";
 import { DeviceIdentityChip } from "./DeviceIdentityChip";
 import { GetHelpBody } from "./GetHelp";
 import { InboxDialog } from "./InboxDialog";
@@ -17,7 +17,7 @@ import { Dialog } from "./primitives";
  * forms, so the behaviour (registry lookups, consent, approval, rate-limited
  * checks) stays exactly as it was; only the entry point moved.
  */
-export function HelpCenter(): ReactNode {
+export function HelpCenter({ openMachine, openInvitationTab }: Pick<BoundaryConnectProps, "openMachine" | "openInvitationTab"> = {}): ReactNode {
   const { t } = useI18n();
   const view = useSupport();
   const [open, setOpen] = useState(false);
@@ -38,20 +38,20 @@ export function HelpCenter(): ReactNode {
       {open ? (
         <Dialog title={t("helpCenter.title")} onClose={() => setOpen(false)} width={900}>
           <div className="flex flex-col gap-4">
-            <p className="-mt-1 text-sm text-secondary">{t("helpCenter.intro")}</p>
-            <section className="rounded-lg border border-subtle bg-inset/40 p-4">
+            <section className="flex flex-col items-center rounded-lg border border-subtle bg-inset/40 p-4 text-center">
               <h3 className="mb-2 text-sm font-semibold text-secondary">{t("helpCenter.device")}</h3>
               <DeviceIdentityChip />
             </section>
             <div className="grid gap-4 md:grid-cols-2">
               <section className="rounded-lg border border-subtle p-4">
                 <h3 className="mb-3 text-sm font-semibold text-secondary">{t("helpCenter.connect")}</h3>
-                <BoundaryConnect embedded />
+                <BoundaryConnect embedded openMachine={openMachine} openInvitationTab={openInvitationTab}
+                  onClosed={() => setOpen(false)} />
               </section>
               <section className="rounded-lg border border-subtle p-4">
                 <h3 className="mb-3 text-sm font-semibold text-secondary">{t("helpCenter.getHelp")}</h3>
                 {view ? (
-                  <GetHelpBody view={view} />
+                  <GetHelpBody view={view} showDeviceNumber={false} />
                 ) : (
                   <p className="py-6 text-center text-sm text-secondary">{t("gethelp.loading")}</p>
                 )}

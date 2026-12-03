@@ -34,6 +34,7 @@ import { QuickFilePanel } from "../components/QuickFilePanel";
 import { DropOverlay, FilePanel } from "../components/FilePanel";
 import { ConnectingOverlay, DisconnectedOverlay, ReconnectOverlay } from "../components/SessionOverlays";
 import { BoundaryConnect } from "../components/BoundaryConnect";
+import { toolbarShortcutLabel } from "../lib/connectionShortcuts";
 import { useFiles } from "../hooks/useFiles";
 import type { RdpResolution } from "../lib/rdp";
 import { parseRdpSettings } from "../lib/rdp";
@@ -332,6 +333,8 @@ function SessionView({
   const teardownCaptureRef = useRef<() => void>(() => undefined);
   const { push, dismiss: dismissToast } = useToasts();
   const { settings, update } = useSettings();
+  const toolbarShortcutRef = useRef(settings.sessionToolbarShortcut);
+  toolbarShortcutRef.current = settings.sessionToolbarShortcut;
 
   // Honour the "show remote pointer" preference (Preferences ▸ Input). Purely
   // visual: hiding it does not change what input we send.
@@ -521,6 +524,7 @@ function SessionView({
   );
 
   const session = useSession(params, bridge, frame, audioMuted);
+  // Boundary reports a generic desktop name. Keep the target chosen by the user.
   const sessionTitle = isBoundary ? params.name : session.desktopName;
   const localOffline = useLocalOffline();
   const connected = session.state.state === "connected";
@@ -635,21 +639,23 @@ function SessionView({
       // both the master sync switch and its own preference: with either off,
       // nothing leaves this machine implicitly.
       onForwardedPaste: async () => {
+        if (isBoundary && !sessionRef.current.boundaryClipboard) return true;
         if (
           !readBoolPref(PREF_CLIPBOARD_AUTO, true) ||
           !readBoolPref(PREF_CLIPBOARD_ON_PASTE, true)
         ) {
-          return "unchanged" as const;
+          return true;
         }
         // An explicit paste must never be deduped away.
         const outcome = await pushClipboardRef.current(true);
         if (outcome === "unreadable") {
-          // pushClipboard already toasts on a caught send error; the unreadable
-          // path is the silent one, so say why nothing reached the remote.
-          push("warning", t("session.clipboardSendFailed"));
+          push("warning", t(isBoundary && sessionRef.current.boundaryFiles
+            ? "session.clipboardFileHint"
+            : "session.clipboardUnreadable"));
         }
-        return outcome;
+        return outcome === "sent" || outcome === "unchanged";
       },
+      onPasteSyncTimeout: () => push("warning", t("session.clipboardSendFailed")),
       onAppHotkey: (e) => {
         // Something has already acted on this. Claim it anyway rather than
         // falling through: a consumed keystroke must not go on to reach the
@@ -659,8 +665,9 @@ function SessionView({
         // its shortcuts have to beat both this view's and the remote desktop's.
         if (appHotkeyRef.current?.(e)) return true;
         const mod = e.metaKey || e.ctrlKey;
-        if (mod && e.shiftKey && e.code === "KeyM") {
-          setRecallSignal((n) => n + 1);
+        if (mod && e.shiftKey && !e.altKey &&
+          e.code === (toolbarShortcutRef.current === "shift-b" ? "KeyB" : "KeyM")) {
+          if (!e.repeat) setRecallSignal((n) => n + 1);
           return true;
         }
         if (mod && e.altKey && e.code === "Enter") {
@@ -1286,12 +1293,11 @@ function SessionView({
   useEffect(() => {
     if (embedded) return;
     document.title = remoteSize
-      ? `${session.desktopName}, ${remoteSize.w}×${remoteSize.h}`
-      : session.desktopName;
-  }, [embedded, session.desktopName, remoteSize]);
+      ? `${sessionTitle}, ${remoteSize.w}×${remoteSize.h}`
+      : sessionTitle;
+  }, [embedded, sessionTitle, remoteSize]);
 
-  // Report upwards so a tab can be labelled with what the server calls itself
-  // and show the connection's state, rather than the address it was dialled at.
+  // Report the same title and connection state to the tab strip.
   //
   // Read through refs so these fire on a real change and nothing else: the
   // shell re-renders whenever a tab's label changes, which would hand us fresh
@@ -1300,8 +1306,8 @@ function SessionView({
   reportRef.current = { onDesktopName, onState };
 
   useEffect(() => {
-    reportRef.current.onDesktopName?.(session.desktopName);
-  }, [session.desktopName]);
+    reportRef.current.onDesktopName?.(sessionTitle);
+  }, [sessionTitle]);
 
   useEffect(() => {
     reportRef.current.onState?.(session.state);
@@ -1421,10 +1427,16 @@ function SessionView({
       if (isBoundary && !session.boundaryClipboard) {
         warnedAboutClipboardSize.current = false;
         if (force) push("warning", t("session.clipboardNeedsPermission"));
-        return "unchanged";
+        return force ? "failed" : "unchanged";
       }
       const text = await readClipboard();
       if (text === null) return "unreadable";
+      if (force && text.length === 0) {
+        push("warning", t(isBoundary && session.boundaryFiles
+          ? "session.clipboardFileHint"
+          : "session.clipboardNoText"));
+        return "failed";
+      }
       if (isBoundary && (text.length > 8192
         || new TextEncoder().encode(JSON.stringify({ Clipboard: text })).length > 8192)) {
         if (force || !warnedAboutClipboardSize.current) push("warning", t("session.clipboardTooLong"));
@@ -1438,7 +1450,7 @@ function SessionView({
       // keystroke sent after it.
       try {
         const sent = await clipboardEcho.push(text, force, session.sendClipboard);
-        return sent ? "sent" : "unchanged";
+        return sent ? "sent" : force ? "failed" : "unchanged";
       } catch {
         push("warning", t("session.clipboardSendFailed"));
         return "failed";
@@ -1978,11 +1990,11 @@ function SessionView({
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `${session.desktopName.replace(/[^\w.-]+/g, "_")}-${Date.now()}.png`;
+    a.download = `${sessionTitle.replace(/[^\w.-]+/g, "_")}-${Date.now()}.png`;
     a.click();
     URL.revokeObjectURL(url);
     push("success", t("session.screenshotSaved"));
-  }, [session.desktopName, push]);
+  }, [sessionTitle, push]);
   sendComboRef.current = sendCombo;
 
   // Manual staleness override; off by default because it costs bandwidth.
@@ -2027,11 +2039,13 @@ function SessionView({
   const clipboardSend = useCallback(async (): Promise<void> => {
     const outcome = await pushClipboard(true);
     if (outcome === "unreadable") {
-      push("warning", t("session.clipboardUnreadable"));
+      push("warning", t(isBoundary && session.boundaryFiles
+        ? "session.clipboardFileHint"
+        : "session.clipboardUnreadable"));
       return;
     }
     if (outcome === "sent") push("success", t("session.clipboardSent"));
-  }, [pushClipboard, push]);
+  }, [pushClipboard, push, isBoundary, session.boundaryFiles, t]);
 
   const changeQuality = useCallback((q: QualityPreset): void => {
     if (isBoundary && (sessionRef.current.state.state !== "connected" || !sessionRef.current.boundaryScreenQuality)) {
@@ -2346,7 +2360,7 @@ function SessionView({
           settings.localCursor === "off" && "local-cursor-hidden",
         )}
         tabIndex={0}
-        aria-label={t("session.remoteDesktopAria", { name: session.desktopName })}
+        aria-label={t("session.remoteDesktopAria", { name: sessionTitle })}
       />
 
       {/* Preferences ▸ Session, the View menu and the bar's own toggle all
@@ -2365,7 +2379,7 @@ function SessionView({
           onHiddenChange={setToolbarHidden}
           frame={frame}
           onSplit={onSplit}
-          desktopName={session.desktopName}
+          desktopName={sessionTitle}
           protocol={params.protocol}
           state={st}
           stats={session.stats}
@@ -2382,6 +2396,7 @@ function SessionView({
           captureStatus={capture}
           viewOnly={viewOnly}
           recallSignal={recallSignal}
+          toolbarShortcutHint={toolbarShortcutLabel(settings.sessionToolbarShortcut)}
           onScalingMode={setScalingModeState}
           onZoom={(z) => {
             setScalingModeState("custom");
@@ -2482,7 +2497,7 @@ function SessionView({
         </div>
       ) : null}
 
-      {showConnecting ? <ConnectingOverlay state={st} name={session.desktopName} /> : null}
+      {showConnecting ? <ConnectingOverlay state={st} name={sessionTitle} /> : null}
 
       {scrimFading && st.state === "connected" ? (
         <div className="scrim-out pointer-events-none absolute inset-0 z-20 bg-scrim" aria-hidden="true" />
@@ -2490,7 +2505,7 @@ function SessionView({
 
       {st.state === "reconnecting" ? (
         <ReconnectOverlay
-          name={session.desktopName}
+          name={sessionTitle}
           attempt={st.attempt}
           nextRetryMs={st.next_retry_ms}
           reason={st.reason}
@@ -2503,7 +2518,7 @@ function SessionView({
 
       {st.state === "disconnected" ? (
         <DisconnectedOverlay
-          name={session.desktopName}
+          name={sessionTitle}
           reason={st.reason}
           canRetry={st.can_retry}
           symbol={st.symbol}
@@ -2640,7 +2655,7 @@ function SessionView({
         <FilePanel
           files={files}
           hostName={sessionTitle}
-          allowFolderTransfers={!isBoundary}
+          transport={isBoundary ? "boundary" : "sftp"}
           onClose={() => setFilesOpen(false)}
         />
       ) : null}
@@ -2651,7 +2666,7 @@ function SessionView({
             sessionId={params.sessionId ?? ""}
             windowLabel={terminalWindow}
             config={sshTerminalConfig}
-            hostName={session.desktopName}
+            hostName={sessionTitle}
             onClose={() => setTerminalWindow(null)}
           />
         </Suspense>
@@ -2660,7 +2675,7 @@ function SessionView({
       {dropCount !== null ? (
         <DropOverlay
           count={dropCount}
-          hostName={session.desktopName}
+          hostName={sessionTitle}
           remoteDir={dropDir()}
         />
       ) : null}
@@ -2671,7 +2686,7 @@ function SessionView({
             fingerprint: session.certPrompt.fingerprint,
             subject: session.certPrompt.subject,
             isChange: session.certPrompt.isChange,
-            hostName: session.desktopName,
+            hostName: sessionTitle,
             scheme: session.certPrompt.scheme,
           }}
           onTrust={() => session.trustCertificate(true)}
@@ -2705,7 +2720,7 @@ function SessionView({
         <div className="relative z-50">
           <CredentialPrompt
             request={session.credentialRequest}
-            hostName={session.desktopName}
+            hostName={sessionTitle}
             protocol={params.protocol}
             previous={session.lastCredentialAnswer}
             savedBefore={savedBefore}

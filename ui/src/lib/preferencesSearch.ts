@@ -1,13 +1,14 @@
 import type { MessageKey, Translate } from "./i18n";
 
 const INDEX = {
-  General: ["prefs.tabGeneral", "library.livePreviews", "prefs.compactDensity", "library.aboutAndHelp"],
-  Appearance: ["prefs.tabAppearance", "prefs.theme", "app.language"],
+  General: ["prefs.tabGeneral", "library.aboutAndHelp"],
+  Appearance: ["prefs.tabAppearance", "prefs.theme", "app.language", "prefs.compactDensity", "prefs.sessionImage",
+    "host.scaling", "host.quality", "prefs.sharpenOnStop"],
   Connections: ["prefs.tabConnections", "prefs.tabsInOneWindow", "prefs.multipleTabs", "prefs.multipleWindows",
-    "prefs.sharpenOnStop", "prefs.rdpDefaults", "prefs.resolutionForNew", "prefs.playRemoteSound", "prefs.shareClipboardRdp"],
+    "prefs.rdpDefaults", "prefs.resolutionForNew", "prefs.playRemoteSound", "prefs.shareClipboardRdp"],
   Session: ["prefs.tabSession", "prefs.hideToolbar", "prefs.autoHideToolbar", "session.lockZoom", "session.panByEdges",
-    "host.scaling", "host.quality", "prefs.viewOnly", "session.alwaysFresh", "session.passShortcuts"],
-  Input: ["prefs.tabInput", "prefs.matchScroll", "prefs.matchKeyboard", "prefs.typeDictation",
+    "prefs.viewOnly", "session.alwaysFresh", "session.passShortcuts"],
+  Input: ["prefs.tabInput", "prefs.quickConnectShortcut", "prefs.sessionToolbarShortcut", "prefs.matchScroll", "prefs.matchKeyboard", "prefs.typeDictation",
     "prefs.typeLocalPaste", "session.showRemotePointer", "session.myPointer"],
   Clipboard: ["prefs.tabClipboard", "prefs.clipboardSync", "prefs.clipboardOnFocus", "prefs.clipboardOnPaste"],
   Security: ["prefs.tabSecurity", "prefs.credentialStorage"],

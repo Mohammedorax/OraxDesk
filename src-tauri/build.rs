@@ -401,6 +401,7 @@ fn main() {
             "set_app_setting",
             // build/system fingerprint for the About dialog and bug reports
             "about_info",
+            "check_latest_release",
             // the About dialog's two links, opened by the shell so the
             // webview never names a URL
             "open_about_link",
@@ -495,6 +496,9 @@ fn main() {
             "cancel_credentials",
             "pending_credential_request",
             "open_session_window",
+            "undock_session",
+            "attach_session_view",
+            "submit_terminal_checkpoint",
             "release_session_claim",
             "fullscreen_session",
             "list_active_sessions",
@@ -517,6 +521,7 @@ fn main() {
             "files_local_list",
             "files_local_grant_root",
             "files_pick_upload",
+            "files_clipboard_paths",
             "files_pick_download_dir",
             "files_local_mkdir",
             "files_local_rename",

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-submit-terminal-checkpoint"
+description = "Enables the submit_terminal_checkpoint command without any pre-configured scope."
+commands.allow = ["submit_terminal_checkpoint"]
+
+[[permission]]
+identifier = "deny-submit-terminal-checkpoint"
+description = "Denies the submit_terminal_checkpoint command without any pre-configured scope."
+commands.deny = ["submit_terminal_checkpoint"]

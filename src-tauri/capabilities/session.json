@@ -37,6 +37,7 @@
     "allow-set-has-password",
 
     "allow-connect-session",
+    "allow-attach-session-view",
     "allow-disconnect-session",
     "allow-send-input",
     "allow-trace-enabled",
@@ -85,6 +86,7 @@
     "allow-files-local-list",
     "allow-files-local-grant-root",
     "allow-files-pick-upload",
+    "allow-files-clipboard-paths",
     "allow-files-pick-download-dir",
     "allow-files-local-mkdir",
     "allow-files-local-rename",

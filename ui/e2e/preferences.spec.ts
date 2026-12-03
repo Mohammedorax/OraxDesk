@@ -10,6 +10,90 @@ async function openLibrary(page: Page, lang: "ar" | "en", theme: "dark" | "light
   await page.goto("/");
 }
 
+test("Arabic preferences expands search and opens compact layout under appearance", async ({ page }) => {
+  await page.setViewportSize({ width: 1150, height: 740 });
+  await openLibrary(page, "ar", "dark");
+  await page.getByRole("button", { name: "التفضيلات", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "التفضيلات" });
+  const search = dialog.getByRole("searchbox");
+  expect((await search.boundingBox())!.width).toBeGreaterThan((await dialog.boundingBox())!.width * 0.7);
+  await search.fill("عرض مدمج");
+  await search.press("Enter");
+  await expect(dialog.getByRole("heading", { name: "المظهر" })).toBeVisible();
+  await expect(dialog.getByText("عرض مدمج للمكتبة", { exact: true })).toBeVisible();
+  await search.fill("الضغط");
+  await search.press("Enter");
+  await expect(dialog.getByText("صورة الجلسة والضغط", { exact: true })).toBeVisible();
+});
+
+test("custom quick-connect shortcut opens connection mode while find opens search mode", async ({ page }) => {
+  await openLibrary(page, "en", "dark");
+  await page.getByRole("button", { name: "Preferences", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Preferences" });
+  await dialog.getByRole("button", { name: "Input", exact: true }).click();
+  const shortcuts = dialog.getByRole("radiogroup", { name: "Focus Quick Connect shortcut" });
+  await expect(dialog.getByRole("radiogroup", { name: "Show or hide session toolbar shortcut" })).toBeVisible();
+  await shortcuts.getByRole("radio").last().click();
+  await page.keyboard.press("Escape");
+  const field = page.getByRole("combobox").filter({ visible: true }).first();
+  await page.keyboard.press("Control+Shift+J");
+  await expect(field).toBeFocused();
+  await expect(field).toHaveAttribute("placeholder", /Enter a device name/);
+  await page.keyboard.press("Control+f");
+  await expect(field).toHaveAttribute("placeholder", /^Search/);
+  await page.keyboard.press("Control+t");
+  await expect(field).toHaveAttribute("placeholder", /^Search/);
+});
+
+test("Arabic onboarding labels the theme controls and keeps actions reachable in a short window", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 320 });
+  await page.addInitScript(() => { localStorage.setItem("deskvnc.language", "ar"); });
+  await page.goto("/");
+  const theme = page.getByRole("radiogroup", { name: "السمة" });
+  await expect(theme.getByRole("radio", { name: "فاتح" })).toBeVisible();
+  await theme.getByRole("radio", { name: "داكن" }).click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await page.getByRole("button", { name: "متابعة" }).click();
+  await page.getByRole("button", { name: "تخطّي" }).click();
+  await expect(page.getByRole("button", { name: "المساعدة والطلبات", exact: true })).toBeInViewport();
+});
+
+test("preferences and help stay visible when library groups fill a short sidebar", async ({ page }) => {
+  await page.setViewportSize({ width: 640, height: 440 });
+  await page.addInitScript(() => {
+    let callbackId = 0;
+    Object.assign(window, {
+      isTauri: true,
+      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
+      __TAURI_INTERNALS__: {
+        metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main", windowLabel: "main" } },
+        transformCallback: () => ++callbackId,
+        invoke: async (command: string) => {
+          if (command === "list_groups") {
+            return Array.from({ length: 28 }, (_, i) => ({ id: `group-${i}`, name: `Group ${i}`, parentId: null, sort: i }));
+          }
+          if (command.startsWith("list_") || command === "inbox_list") return [];
+          if (command === "plugin:event|listen") return ++callbackId;
+          return null;
+        },
+      },
+    });
+  });
+  await openLibrary(page, "en", "light");
+  const groups = page.getByRole("navigation", { name: "Library sections" });
+  await expect(groups.getByText("Group 27", { exact: true })).toBeAttached();
+  expect(await groups.evaluate((nav) => nav.scrollHeight > nav.clientHeight)).toBe(true);
+  const prefs = page.getByRole("button", { name: "Preferences", exact: true });
+  const help = page.getByRole("button", { name: "Help & requests", exact: true });
+  await expect(prefs).toBeInViewport();
+  await expect(help).toBeInViewport();
+  await prefs.press("Enter");
+  await expect(page.getByRole("dialog", { name: "Preferences" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await help.press("Enter");
+  await expect(page.getByRole("dialog", { name: "Help & requests center" })).toBeVisible();
+});
+
 for (const { lang, theme, preferences, network, proxy } of [
   { lang: "ar", theme: "dark", preferences: "التفضيلات", network: "الشبكة", proxy: "الاتصال عبر بروكسي SOCKS5" },
   { lang: "en", theme: "light", preferences: "Preferences", network: "Network", proxy: "Connect through a SOCKS5 proxy" },
@@ -25,7 +109,11 @@ for (const { lang, theme, preferences, network, proxy } of [
     await expect(page.locator("html")).toHaveAttribute("dir", lang === "ar" ? "rtl" : "ltr");
     await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
     await dialog.getByRole("button", { name: network, exact: true }).click();
-    await dialog.getByRole("switch", { name: proxy }).click();
+    const proxySwitch = dialog.getByRole("switch", { name: proxy });
+    const thumbX = () => proxySwitch.locator("span").evaluate((thumb) => thumb.getBoundingClientRect().x);
+    const off = await thumbX();
+    await proxySwitch.click();
+    await expect.poll(async () => (await thumbX() - off) * (lang === "ar" ? -1 : 1)).toBeGreaterThan(8);
     const check = await new AxeBuilder({ page }).include('[role="dialog"]')
       .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"]).analyze();
     expect(check.violations.map(({ id, nodes }) => ({ id, elements: nodes.map(({ target }) => target) }))).toEqual([]);
@@ -68,6 +156,38 @@ test("validates the proxy address and port and explains browser availability", a
   await expect(dialog.getByText("Open the desktop app to test the proxy.")).toBeHidden();
   await check.click();
   await expect(dialog.getByText("Open the desktop app to test the proxy.")).toBeVisible();
+});
+
+test("keeps preferences search in the header and focuses the selected result", async ({ page }) => {
+  await page.setViewportSize({ width: 800, height: 550 });
+  await openLibrary(page, "en", "dark");
+  await page.getByRole("button", { name: "Preferences", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Preferences" });
+  const title = dialog.getByRole("heading", { name: "Preferences", exact: true });
+  const search = dialog.getByRole("searchbox", { name: "Search settings" });
+  const sharesTitleRow = async () => {
+    const heading = (await title.boundingBox())!;
+    const input = (await search.boundingBox())!;
+    return heading.y < input.y + input.height && input.y < heading.y + heading.height;
+  };
+  await expect(search).toBeFocused();
+  expect(await sharesTitleRow()).toBe(true);
+  await search.fill("does not match any preference");
+  await expect(dialog.getByRole("status")).toContainText("No results");
+  await search.fill("theme");
+  await expect(dialog.getByRole("button", { name: "Theme Appearance" })).toBeVisible();
+  await search.press("Enter");
+  const activeTheme = dialog.getByRole("radiogroup", { name: "Theme", exact: true })
+    .getByRole("radio", { checked: true });
+  await expect(activeTheme).toBeFocused();
+  await activeTheme.press("ArrowLeft");
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await page.setViewportSize({ width: 360, height: 440 });
+  expect(await sharesTitleRow()).toBe(false);
+  await expect(search).toBeInViewport();
+  expect(await dialog.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+  await dialog.getByRole("combobox").selectOption("Other");
+  await expect(dialog.getByRole("switch", { name: "Show runbooks" })).toBeInViewport();
 });
 
 test("drops a late proxy success and explains a refused SOCKS5 authentication method", async ({ page }) => {
@@ -224,6 +344,42 @@ test("language lives in Appearance and runbooks remain opt-in across restarts", 
   const saved = await page.evaluate(() => JSON.parse(localStorage.getItem("deskvnc.settings.v1")!));
   expect(saved).toMatchObject({ showRunbooks: true, showSessionMenu: true });
 });
+
+for (const autostartAvailable of [true, false]) {
+  test(`Windows startup controls match the installation identity (${autostartAvailable ? "primary" : "QA"})`, async ({ page }) => {
+    await page.addInitScript((available) => {
+      Object.defineProperty(navigator, "userAgent", { get: () => "OraxDesk Windows test" });
+      let callbackId = 0;
+      Object.assign(window, {
+        isTauri: true,
+        __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
+        __TAURI_INTERNALS__: {
+          metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main", windowLabel: "main" } },
+          transformCallback: () => ++callbackId,
+          invoke: async (command: string) => {
+            if (command === "support_state") {
+              return { unattended: { autostartAvailable: available, autostart: available, active: [], ask: null } };
+            }
+            if (command === "plugin:event|listen") return ++callbackId;
+            return command.startsWith("list_") || command === "inbox_list" ? [] : null;
+          },
+        },
+      });
+    }, autostartAvailable);
+    await openLibrary(page, "en", "dark");
+    await page.getByRole("button", { name: "Preferences", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Preferences" });
+    await dialog.getByRole("button", { name: "Other settings", exact: true }).click();
+    const toggle = dialog.getByRole("switch", { name: "Start with Windows" });
+    if (autostartAvailable) {
+      await expect(toggle).toBeChecked();
+    } else {
+      await expect(toggle).toHaveCount(0);
+      await dialog.getByRole("searchbox").fill("Start with Windows");
+      await expect(dialog.getByRole("status")).toContainText("No results");
+    }
+  });
+}
 
 test("session menus start hidden and bare Alt reveals them", async ({ page }) => {
   await page.addInitScript(() => {

@@ -148,7 +148,7 @@ export function createTerminal(): TerminalSetup {
  */
 export function watchTerminalResize(
   container: HTMLElement,
-  fit: FitAddon,
+  fit: Pick<FitAddon, "fit">,
   debounceMs = 100,
 ): () => void {
   let timer = 0;

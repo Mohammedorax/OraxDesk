@@ -6,10 +6,16 @@ import { useT, type MessageKey } from "../lib/i18n";
 import { openAboutLink, safeInvoke, writeClipboard } from "../lib/tauri";
 import { classNames, fullscreenHint, modKeyLabel } from "../lib/util";
 import { useToasts } from "../state/ToastContext";
+import { useSettings } from "../state/SettingsContext";
+import { quickConnectShortcutLabel, toolbarShortcutLabel } from "../lib/connectionShortcuts";
+import { canCheckUpdates, checkForUpdate } from "../lib/updater";
 
 export const AUTHOR_NAME = "psmux";
 
 type Tab = "About" | "Help";
+type UpdateStatus =
+  | { state: "idle" | "checking" | "current" | "failed" }
+  | { state: "available"; version: string };
 
 /** The tab names are the app's own; the labels on them are translated. */
 const TAB_LABEL: Record<Tab, MessageKey> = {
@@ -107,12 +113,17 @@ const TROUBLESHOOTING: Array<[MessageKey, MessageKey]> = [
   ["about.issue.passwords", "about.issue.passwordsFix"],
 ];
 
-export function About({ onClose }: { onClose: () => void }): ReactNode {
+export function About({ onClose, allowUpdateCheck = false }: {
+  onClose: () => void;
+  allowUpdateCheck?: boolean;
+}): ReactNode {
   const t = useT();
+  const { settings } = useSettings();
   const { push } = useToasts();
   const [tab, setTab] = useState<Tab>("About");
   const info = useAboutInfo();
   const [copied, setCopied] = useState(false);
+  const [update, setUpdate] = useState<UpdateStatus>({ state: "idle" });
 
   /**
    * Open one of the two links, and say so when it does not open.
@@ -121,11 +132,25 @@ export function About({ onClose }: { onClose: () => void }): ReactNode {
    * browser, a blocked handler), and a button that silently does nothing is
    * the bug this replaces.
    */
-  const openLink = (target: "project" | "contact"): void => {
+  const openLink = (target: "project" | "contact" | "releases"): void => {
     void openAboutLink(target).catch(() =>
       push("danger", t("about.openFailed")),
     );
   };
+
+  const checkUpdate = async (): Promise<void> => {
+    setUpdate({ state: "checking" });
+    try {
+      const version = await checkForUpdate();
+      setUpdate(version ? { state: "available", version } : { state: "current" });
+    } catch {
+      setUpdate({ state: "failed" });
+    }
+  };
+  const updateMessage = update.state === "available" ? t("update.available", { version: update.version })
+    : update.state === "current" ? t("update.current")
+    : update.state === "failed" ? t("update.failed")
+    : "";
 
   const copyReport = (): void => {
     if (!info) return;
@@ -176,6 +201,21 @@ export function About({ onClose }: { onClose: () => void }): ReactNode {
               {t("about.version", { version: info ? `${info.appVersion} (${info.gitDescribe})` : "-" })}
             </p>
           </div>
+
+          {allowUpdateCheck && canCheckUpdates() && (
+            <div className="flex flex-wrap items-center gap-2 text-sm">
+              <button type="button" className="btn-secondary" disabled={update.state === "checking"}
+                onClick={() => void checkUpdate()}>
+                {t(update.state === "checking" ? "update.checking" : "update.check")}
+              </button>
+              <span role="status" className="text-secondary">{updateMessage}</span>
+              {update.state === "available" && (
+                <button type="button" className="text-accent hover:underline" onClick={() => openLink("releases")}>
+                  {t("update.openRelease")}
+                </button>
+              )}
+            </div>
+          )}
 
           {info ? (
             <section aria-label={t("about.buildLabel")}>
@@ -299,7 +339,8 @@ export function About({ onClose }: { onClose: () => void }): ReactNode {
               {SHORTCUTS.map(([keys, what]) => (
                 <div key={keys} className="flex items-baseline gap-2">
                   <dt className="shrink-0 rounded-sm bg-inset px-1.5 py-0.5 font-mono text-xs text-primary">
-                    {keys}
+                    {what === "about.shortcut.quickConnect" ? quickConnectShortcutLabel(settings.quickConnectShortcut)
+                      : what === "about.shortcut.toolbar" ? toolbarShortcutLabel(settings.sessionToolbarShortcut) : keys}
                   </dt>
                   <dd className="text-secondary">{t(what)}</dd>
                 </div>

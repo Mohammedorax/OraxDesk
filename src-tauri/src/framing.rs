@@ -107,6 +107,10 @@ pub const PTY_STREAM_OUTPUT: u8 = 0;
 /// remote output. See the module-level doc comment above and
 /// `crates/ssh-core/src/modes.rs`.
 pub const PTY_STREAM_RESET: u8 = 1;
+/// Ask the source terminal for a snapshot after its queued writes.
+pub const PTY_STREAM_CHECKPOINT: u8 = 2;
+/// Restore the destination terminal, starting with columns and rows as LE u16.
+pub const PTY_STREAM_RESTORE: u8 = 3;
 
 const FRAME_HEADER_LEN: usize = 12;
 const RECT_HEADER_LEN: usize = 14;
@@ -329,7 +333,8 @@ pub fn encode_cursor(shape: &CursorShape) -> Vec<u8> {
 }
 
 /// Encode a chunk of PTY bytes (msg_type = 3). `stream` is
-/// [`PTY_STREAM_OUTPUT`] or [`PTY_STREAM_RESET`].
+/// [`PTY_STREAM_OUTPUT`], [`PTY_STREAM_RESET`], [`PTY_STREAM_CHECKPOINT`],
+/// or [`PTY_STREAM_RESTORE`].
 pub fn encode_pty(stream: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(PTY_HEADER_LEN + payload.len());
     out.push(MSG_PTY);

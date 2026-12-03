@@ -598,17 +598,12 @@ fn build(app: &AppHandle, lang: Lang) -> tauri::Result<(Menu<Wry>, SessionMenu)>
         builder = builder.item(&app_menu);
     }
 
-    // A native accelerator is claimed by the OS before the webview receives a
-    // keydown. Ctrl+N/T are what a remote browser or editor uses for a new
-    // window/tab; keeping them here steals those chords from EVERY remote
-    // session for the life of the app. On macOS Cmd+N/T are expected and a
-    // WKWebView relies on the menu, so keep them there only.
+    // Keep the macOS convention for New Host. Quick Connect is handled by
+    // the library so the configured chord wins and the old chord is released.
     let new_host = MenuItemBuilder::with_id("menu:new-host", t.new_host);
     #[cfg(target_os = "macos")]
     let new_host = new_host.accelerator("CmdOrCtrl+N");
     let quick_connect = MenuItemBuilder::with_id("menu:quick-connect", t.quick_connect);
-    #[cfg(target_os = "macos")]
-    let quick_connect = quick_connect.accelerator("CmdOrCtrl+T");
     let file = SubmenuBuilder::new(app, t.file)
         .item(&new_host.build(app)?)
         .item(&quick_connect.build(app)?)

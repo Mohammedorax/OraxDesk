@@ -23,7 +23,7 @@ export type LibraryView = "grid" | "list";
  * `tabs` is the default. A connection manager's whole point is holding many
  * machines at once, and one window with a tab strip shows what is open in a
  * glance where a pile of overlapping OS windows does not. Anyone who prefers
- * the old behaviour flips it in the library toolbar or in Preferences, and
+ * the old behaviour flips it in Preferences, and
  * that choice persists; see {@link DEFAULTS}.
  */
 export type WindowMode = "windows" | "tabs";
@@ -63,6 +63,8 @@ export interface Settings {
    * another one without reconnecting.
    */
   windowMode: WindowMode;
+  quickConnectShortcut: "t" | "shift-j";
+  sessionToolbarShortcut: "shift-m" | "shift-b";
   /**
    * Addresses reached through QuickConnect, most recent first.
    *
@@ -85,6 +87,8 @@ export const DEFAULTS: Settings = {
   showRemoteCursor: true,
   localCursor: "standard",
   windowMode: "tabs",
+  quickConnectShortcut: "t",
+  sessionToolbarShortcut: "shift-m",
   quickConnectHistory: [],
 };
 
@@ -112,6 +116,8 @@ export function loadSettings(): Settings {
     if (merged.windowMode !== "windows" && merged.windowMode !== "tabs") {
       merged.windowMode = DEFAULTS.windowMode;
     }
+    if (merged.quickConnectShortcut !== "shift-j") merged.quickConnectShortcut = DEFAULTS.quickConnectShortcut;
+    if (merged.sessionToolbarShortcut !== "shift-b") merged.sessionToolbarShortcut = DEFAULTS.sessionToolbarShortcut;
     // And an unknown theme sets a `data-theme` that matches no rule in the
     // stylesheet, so the window comes up with no colours at all.
     if (merged.theme !== "system" && merged.theme !== "light" && merged.theme !== "dark") {

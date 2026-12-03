@@ -66,10 +66,10 @@ const ar = {
   "device.copyId": "نسخ المعرّف",
   "device.status.unchecked": "لم يُتحقّق بعد",
   "device.status.published": "جاهز للاتصال",
-  "device.status.noAddress": "مسجّل، ولا عنوان منشور — شغّل الوصول دون حضور هناك",
+  "device.status.noAddress": "الرقم مسجّل، لكن الجهاز لم ينشر عنوان اتصال بعد.",
   "device.status.revoked": "أُبطل تسجيل هذا الجهاز",
   "device.status.notRegistered": "هذا الرقم غير مسجّل في هذا السجل",
-  "device.status.unknown": "تعذّر سؤال السجل",
+  "device.status.unknown": "تعذّر التحقق من السجل",
   "device.status.check": "تحقّق من السجل الآن",
 
   // شاشة البدء
@@ -80,7 +80,6 @@ const ar = {
     "شاهد أجهزتك الأخرى وتحكّم فيها: سريع، وآمن، وملكك وحدك. بلا حساب، أبدًا.",
   "onboarding.appearance": "المظهر",
   "onboarding.themeAria": "السمة",
-  "onboarding.themeSystem": "تابع النظام",
   "onboarding.findComputers": "ابحث عن أجهزتك",
   "onboarding.saveFirst": "احفظ جهازك الأول",
   "onboarding.save": "احفظ.",
@@ -127,7 +126,7 @@ const ar = {
   "onboarding.scanRetry": "أعد المحاولة",
 
   // شريط الاتصال السريع
-  "quick.placeholder": "اتصل بعنوان، مثل 192.168.1.20:1 أو rdp://frontdesk  ({key}T)",
+  "quick.placeholder": "أدخل اسم الجهاز أو رقمه أو عنوانه ({shortcut})",
   "quick.label": "العنوان الذي تريد الاتصال به",
   // زر الطريقة مفتاح ثنائي اسمه «اتصال»، وحالته المضغوطة هي الحقيقة؛
   // فلا حاجة لصيغة «بحث» سوى اسم الحالة، وهذا اسم الشيء نفسه.
@@ -170,6 +169,11 @@ const ar = {
   "device.receivingOff": "الاستقبال بالرقم متوقف",
   "device.receivingReady": "الاستقبال بالرقم مفعّل",
   "device.receivingStarting": "جارٍ تجهيز الاستقبال…",
+  "device.receivingElsewhere": "نسخة أخرى تتولى الاستقبال",
+  "device.receivingElsewhereHint": "تستقبل نسخة أخرى من OraxDesk الاتصالات على هذا الجهاز. ينتقل الاستقبال إلى هذه النسخة تلقائيًا عند إغلاقها.",
+  "device.receivingUnavailable": "الاستقبال غير متاح حاليًا",
+  "device.receivingNoDisplay": "لا توجد شاشة متاحة للمشاركة. وصّل شاشة ثم حدّث قائمة الشاشات من إعدادات استقبال المساعدة.",
+  "device.receivingErrorHint": "تعذّر تجهيز الاستقبال. افتح إعدادات استقبال المساعدة لعرض التفاصيل الفنية.",
   "device.enableReceiving": "تفعيل الاستقبال",
   "overlay.askHostToApprove": "اطلب من الشخص على الجهاز الآخر فتح OraxDesk والموافقة على الطلب.",
   "support.additionalPermissions": "صلاحيات إضافية",
@@ -180,6 +184,7 @@ const ar = {
   "session.sendFile": "إرسال ملف",
   "session.manageFiles": "مدير الملفات",
   "session.selectFiles": "اختيار ملفات…",
+  "session.selectCopiedFiles": "اختيار الملفات المنسوخة",
   "session.verifyFilesHost": "افتح مدير الملفات لمراجعة هوية خادم الملفات.",
   "session.fileDestination": "المجلد على الجهاز الآخر",
   "session.queueFiles": "إرسال إلى هذا المجلد",
@@ -213,7 +218,6 @@ const ar = {
   "support.computerIdHint": "اطلب منه الرقم التسعيني، أو المعرّف الكامل من «نسخ المعرّف».",
   "support.notAnId":
     "ليس هذا معرّف جهاز ولا رقمًا. اطلب الرقم التسعيني، أو المعرّف الكامل من «نسخ المعرّف».",
-  "support.numberNeedsRegistry": "الرقم يحتاج إلى عنوان سجل بالأعلى، أو المعرّف الكامل.",
   "support.libraryName": "الاسم في مكتبتك",
   "support.unattendedPassword": "كلمة المرور، إن لم يكن أحد هناك للموافقة",
   "support.unattendedPasswordHint":
@@ -245,6 +249,7 @@ const ar = {
   "support.libraryNamePlaceholder": "حاسوب أمي",
   "support.numberNotRegistered":
     "لا يوجد في هذا السجل جهاز بهذا الرقم. على الجهاز الآخر فتح OraxDesk وتحديثه وتسجيل رقمه، أو إعطاؤك معرّفه الكامل.",
+  "support.numberRevoked": "أُلغي رقم هذا الجهاز. اطلب من الشخص الآخر رقم الجهاز الحالي.",
   "support.saveMachineFailed": "تعذّر حفظ الجهاز في المكتبة",
 
   // طبقة الدعم: الموافقة واللافتات
@@ -553,7 +558,7 @@ const ar = {
   "session.displays": "الشاشات",
   "session.pointers": "المؤشرات",
   "session.sendClipboard": "أرسل الحافظة إلى الجهاز البعيد",
-  "session.fileTransfer": "نقل الملفات (SFTP)",
+  "session.fileTransfer": "نقل الملفات",
   "session.checkingSsh": "جارٍ التحقق من توفّر SSH على هذا الجهاز…",
   "session.filesNeedSsh": "نقل الملفات يحتاج SSH على الجهاز البعيد، وهو غير متاح على هذا الجهاز",
   "session.terminal": "الطرفية (SSH)",
@@ -922,7 +927,7 @@ const ar = {
 
   // المكتبة: شريط الأدوات أعلى الشاشة
   "library.searchPlaceholder": "ابحث أو اضغط {chord}F",
-  "library.searchAria": "ابحث في المضيفين",
+  "library.searchAria": "البحث في الأجهزة",
   "library.sortLastConnected": "آخر اتصال",
   "library.viewMode": "طريقة العرض",
   "library.gridView": "عرض شبكي",
@@ -958,7 +963,7 @@ const ar = {
   "library.nothingDiscoveredBody":
     "بعض الأجهزة لا تعلن عن نفسها على الشبكة. يمكنك فحص هذا المقطع على الشبكة بنشاط، أو إضافة جهاز بعنوانه.",
   "library.scanThisNetwork": "افحص هذه الشبكة",
-  "library.addManually": "أضف يدويًا",
+  "library.addManually": "إضافة جهاز يدويًا",
   "library.importRdp": "استيراد ملفات RDP",
   "library.importRdpFailed": "تعذّر استيراد ملف RDP: {reason}",
 
@@ -1073,7 +1078,6 @@ const ar = {
   "library.connectingTo": "جارٍ الاتصال بـ {address}",
   "library.connectingToPort": "جارٍ الاتصال بـ {address} على المنفذ {port}",
   "library.lookingUpNumber": "جارٍ البحث عن الرقم {number}…",
-  "library.numberNeedsRegistry": "الرقم التسعيني يحتاج سجل OraxDesk. اضبط عنوان السجل من «ساعد شخصًا» ← «أصل إلى جهاز» أولًا.",
   "library.numberLookupFailed": "تعذّر البحث عن الرقم {number}. تحقّق من اتصالك بالسجل ثم أعد المحاولة.",
   "library.numberNotRegistered": "لا يوجد جهاز بهذا الرقم في السجل. اطلب من الشخص الموجود هناك فتح OraxDesk وتحديثه، ثم أعد المحاولة.",
   "library.groupEmpty": "لا يوجد في «{group}» أي مضيف بعد",
@@ -1133,6 +1137,10 @@ const ar = {
   "files.localPane": "المحلي",
   "files.remotePane": "البعيد، {host}",
   "files.upload": "رفع ←",
+  "files.paste": "لصق ملفات",
+  "files.pasteTitle": "ارفع الملفات المنسوخة إلى المجلد البعيد المفتوح",
+  "files.clipboardEmpty": "لا توجد ملفات منسوخة. انسخ الملفات من مدير الملفات ثم حاول مرة أخرى.",
+  "files.clipboardFailed": "تعذّر رفع الملفات المنسوخة. تحقّق من رسالة المجلد البعيد أو اختر الملفات بزر الرفع.",
   "files.uploadTitle": "ارفع الملفات المحلية المحددة (أو اختر ملفات) إلى المجلد البعيد",
   "files.uploadTitleDisconnected": "وصّل قناة نقل الملفات أولًا",
   "files.download": "→ تنزيل",
@@ -1201,7 +1209,7 @@ const ar = {
   "files.noTransfers":
     "لا نقل بعد. اسحب الملفات إلى نافذة الجلسة، أو استعمل الرفع والتنزيل.",
   "files.cancelTransfer": "ألغِ نقل {name}",
-  "files.done": "تم · {size}",
+  "files.done": "تم",
   "files.cancelled": "أُلغي",
   "files.firstConnection": "أول اتصال إلى {host}:{port}",
   "files.sshUnknown":
@@ -1455,11 +1463,15 @@ const ar = {
   "prefs.showSessionMenu": "إبقاء شريط القوائم ظاهرًا أثناء الاتصال",
   "prefs.showSessionMenuHint": "اضغط Alt وحده لإظهار شريط القوائم أثناء الجلسة. فعّل هذا الخيار لإبقائه ظاهرًا.",
   "update.available": "يتوفر تحديث OraxDesk إلى الإصدار {version}.",
+  "update.check": "تحقّق من التحديثات",
+  "update.checking": "جارٍ التحقق…",
+  "update.current": "لا يتوفر تحديث متوافق حاليًا.",
+  "update.failed": "تعذّر فحص التحديثات. تحقّق من الاتصال بالإنترنت وحاول مجددًا.",
   "update.openRelease": "عرض الإصدار على GitHub",
+  "update.download": "تنزيل التحديث",
   "prefs.sectionsAria": "أقسام التفضيلات",
   "prefs.closeAria": "أغلق التفضيلات",
   "prefs.search": "البحث في الإعدادات",
-  "prefs.searchPlaceholder": "مثل الحافظة أو شريط الجلسة",
   "prefs.searchResults": "عدد النتائج {count}",
   "prefs.searchEmpty": "لا توجد نتائج. جرّب كلمة أقصر أو اسم القسم.",
   "prefs.autoHideToolbar": "إخفاء شريط الجلسة عند الخمول",
@@ -1467,6 +1479,7 @@ const ar = {
   "prefs.saveFailed": "تعذّر حفظ الإعداد. {reason}",
   "prefs.tabGeneral": "عام",
   "prefs.tabAppearance": "المظهر",
+  "prefs.sessionImage": "صورة الجلسة والضغط",
   "prefs.tabConnections": "الاتصالات",
   "prefs.tabSession": "الجلسة",
   "prefs.tabInput": "الإدخال",
@@ -1478,11 +1491,13 @@ const ar = {
   // التفضيلات: عام
   "prefs.livePreviewsHint":
     "أثناء وجود جلسة متصلة، تعرض بطاقتها في المكتبة صورة حيّة (نحو إطارين في الثانية) بدل الصورة المحفوظة",
-  "prefs.compactDensity": "كثافة مضغوطة للمكتبة",
-  "prefs.compactDensityHint": "بطاقات أصغر وتباعد أقرب، للمكتبات الكبيرة",
+  "prefs.compactDensity": "عرض مدمج للمكتبة",
+  "prefs.quickConnectShortcut": "اختصار الوصول إلى الاتصال السريع",
+  "prefs.sessionToolbarShortcut": "اختصار إظهار شريط الجلسة وإخفائه",
+  "prefs.compactDensityHint": "بطاقات أصغر ومسافات أقل بين العناصر",
 
   // التفضيلات: المظهر
-  "prefs.theme": "المظهر",
+  "prefs.theme": "نمط الألوان",
   "prefs.themeHint": "خيار «تابع النظام» يتبدّل تلقائيًا مع نظامك",
   "prefs.themeSystem": "تابع النظام",
   "prefs.themeLight": "فاتح",
@@ -1823,7 +1838,11 @@ const ar = {
   "session.reconnected": "أُعيد الاتصال",
   "session.screenshotSaved": "حُفظت لقطة الشاشة",
   "session.clipboardUnreadable": "تعذّرت قراءة الحافظة المحلية",
-  "session.clipboardSendFailed": "تعذّر إرسال الحافظة؛ قد يلصق الجهاز البعيد محتوى سابقًا.",
+  "session.clipboardFileHint": "تعذّرت قراءة نص من الحافظة. إذا نسخت ملفات، افتح «نقل الملفات» واختر «لصق ملفات».",
+  "session.clipboardSendFailed": "تعذّرت مزامنة الحافظة مع الجهاز البعيد.",
+  "session.clipboardNoText": "لا يوجد نص في الحافظة. لإرسال ملف منسوخ، افتح لوحة نقل الملفات واختر «لصق ملفات».",
+  "session.undockTab": "انقل «{title}» إلى نافذة مستقلة",
+  "session.undockFailed": "تعذّر نقل الجلسة إلى نافذة مستقلة.",
   "clipboard.remoteWouldReplace":
     "وصلت حافظة من الجهاز البعيد، لكن لديك نسخة محلية أحدث — لم تُستبدل.",
   "clipboard.useRemoteText": "استعمل نص البعيد",
@@ -1968,7 +1987,6 @@ const en: Record<keyof typeof ar, string> = {
     "See and control your other computers, fast, secure, and entirely yours. No account, ever.",
   "onboarding.appearance": "Appearance",
   "onboarding.themeAria": "Theme",
-  "onboarding.themeSystem": "Follow System",
   "onboarding.findComputers": "Find your computers",
   "onboarding.saveFirst": "Save your first computer",
   "onboarding.save": "Save.",
@@ -2015,7 +2033,7 @@ const en: Record<keyof typeof ar, string> = {
   "onboarding.scanRetry": "Try again",
 
   // The quick connect bar
-  "quick.placeholder": "Connect to an address, e.g. 192.168.1.20:1 or rdp://frontdesk  ({key}T)",
+  "quick.placeholder": "Enter a device name, number, or address ({shortcut})",
   "quick.label": "Address to connect to",
   "quick.modeConnect": "Connect",
   "quick.switchToSearch": "Switch to search",
@@ -2056,6 +2074,11 @@ const en: Record<keyof typeof ar, string> = {
   "device.receivingOff": "Receiving by number is off",
   "device.receivingReady": "Receiving by number is enabled",
   "device.receivingStarting": "Starting incoming connections…",
+  "device.receivingElsewhere": "Another copy is receiving connections",
+  "device.receivingElsewhereHint": "Another copy of OraxDesk is receiving connections on this computer. This copy will take over automatically when the other one closes.",
+  "device.receivingUnavailable": "Incoming connections are unavailable",
+  "device.receivingNoDisplay": "No display is available to share. Connect a display, then refresh the display list in Receive help settings.",
+  "device.receivingErrorHint": "Incoming connections could not be started. Open the Receive help settings for technical details.",
   "device.enableReceiving": "Enable incoming connections",
   "overlay.askHostToApprove": "Ask the person at the other device to open OraxDesk and approve your request.",
   "support.additionalPermissions": "Additional permissions",
@@ -2066,6 +2089,7 @@ const en: Record<keyof typeof ar, string> = {
   "session.sendFile": "Send a file",
   "session.manageFiles": "File manager",
   "session.selectFiles": "Choose files…",
+  "session.selectCopiedFiles": "Choose copied files",
   "session.verifyFilesHost": "Open the file manager to review the file server’s identity.",
   "session.fileDestination": "Destination folder on the other device",
   "session.queueFiles": "Send to this folder",
@@ -2100,7 +2124,6 @@ const en: Record<keyof typeof ar, string> = {
   "support.computerIdHint": "Ask them for the number they can read out, or for the full ID from Copy ID.",
   "support.notAnId":
     "That is not a computer ID or a number. Ask for the nine-digit number, or for the full ID from Copy ID.",
-  "support.numberNeedsRegistry": "A number needs a registry URL above, or the full ID.",
   "support.libraryName": "Name in your Library",
   "support.unattendedPassword": "Password, if nobody is there to approve you",
   "support.unattendedPasswordHint":
@@ -2134,6 +2157,7 @@ const en: Record<keyof typeof ar, string> = {
   "support.libraryNamePlaceholder": "Mum's laptop",
   "support.numberNotRegistered":
     "No computer with that number is registered at this registry. Open and update OraxDesk on the other computer so it registers, or use its full ID.",
+  "support.numberRevoked": "This device number has been revoked. Ask the other person for their current number.",
   "support.saveMachineFailed": "The computer could not be saved to the Library",
 
   // The support overlay: the approval dialog and the banners
@@ -2451,7 +2475,7 @@ const en: Record<keyof typeof ar, string> = {
   "session.displays": "Displays",
   "session.pointers": "Pointers",
   "session.sendClipboard": "Send clipboard to remote",
-  "session.fileTransfer": "File transfer (SFTP)",
+  "session.fileTransfer": "File transfer",
   "session.checkingSsh": "Checking whether SSH is available on this computer…",
   "session.filesNeedSsh":
     "File transfer needs SSH on the remote computer, and it isn't reachable on this one",
@@ -2980,8 +3004,6 @@ const en: Record<keyof typeof ar, string> = {
   "library.connectingTo": "Connecting to {address}",
   "library.connectingToPort": "Connecting to {address} on port {port}",
   "library.lookingUpNumber": "Looking up number {number}…",
-  "library.numberNeedsRegistry":
-    "A nine-digit number needs the OraxDesk registry. Set the registry URL under Help someone → A computer I can reach first.",
   "library.numberLookupFailed":
     "Could not look up {number}. Check the registry connection and try again.",
   "library.numberNotRegistered":
@@ -3042,6 +3064,10 @@ const en: Record<keyof typeof ar, string> = {
   "files.localPane": "Local",
   "files.remotePane": "Remote, {host}",
   "files.upload": "Upload →",
+  "files.paste": "Paste files",
+  "files.pasteTitle": "Upload copied files to the open remote folder",
+  "files.clipboardEmpty": "No copied files found. Copy files from your file manager and try again.",
+  "files.clipboardFailed": "Could not upload the copied files. Check the remote pane message or choose the files with Upload.",
   "files.uploadTitle":
     "Upload the selected local files (or choose files) to the remote folder",
   "files.uploadTitleDisconnected": "Connect the file-transfer channel first",
@@ -3113,7 +3139,7 @@ const en: Record<keyof typeof ar, string> = {
   "files.noTransfers":
     "No transfers yet. Drag files onto the session window, or use Upload / Download.",
   "files.cancelTransfer": "Cancel transfer of {name}",
-  "files.done": "Done · {size}",
+  "files.done": "Done",
   "files.cancelled": "Cancelled",
   "files.firstConnection": "First connection to {host}:{port}",
   "files.sshUnknown":
@@ -3367,11 +3393,15 @@ const en: Record<keyof typeof ar, string> = {
   "prefs.showSessionMenu": "Keep the menu bar visible during sessions",
   "prefs.showSessionMenuHint": "Press Alt alone to reveal the menu during a session. Turn on this option to keep it visible.",
   "update.available": "OraxDesk {version} is available.",
+  "update.check": "Check for updates",
+  "update.checking": "Checking…",
+  "update.current": "No compatible update is available.",
+  "update.failed": "Could not check for updates. Check your internet connection and try again.",
   "update.openRelease": "View release on GitHub",
+  "update.download": "Get update",
   "prefs.sectionsAria": "Preference sections",
   "prefs.closeAria": "Close preferences",
   "prefs.search": "Search settings",
-  "prefs.searchPlaceholder": "For example, clipboard or toolbar",
   "prefs.searchResults": "{count} results",
   "prefs.searchEmpty": "No results. Try a shorter term or a section name.",
   "prefs.autoHideToolbar": "Auto-hide the session toolbar",
@@ -3379,6 +3409,7 @@ const en: Record<keyof typeof ar, string> = {
   "prefs.saveFailed": "Could not save the setting. {reason}",
   "prefs.tabGeneral": "General",
   "prefs.tabAppearance": "Appearance",
+  "prefs.sessionImage": "Session picture and compression",
   "prefs.tabConnections": "Connections",
   "prefs.tabSession": "Session",
   "prefs.tabInput": "Input",
@@ -3391,6 +3422,8 @@ const en: Record<keyof typeof ar, string> = {
   "prefs.livePreviewsHint":
     "While a session is connected, its library tile shows a live picture (about 2 frames per second) instead of the saved thumbnail",
   "prefs.compactDensity": "Compact library density",
+  "prefs.quickConnectShortcut": "Focus Quick Connect shortcut",
+  "prefs.sessionToolbarShortcut": "Show or hide session toolbar shortcut",
   "prefs.compactDensityHint": "Smaller tiles and tighter spacing for large libraries",
 
   // Preferences: appearance
@@ -3736,7 +3769,11 @@ const en: Record<keyof typeof ar, string> = {
   "session.reconnected": "Reconnected",
   "session.screenshotSaved": "Screenshot saved",
   "session.clipboardUnreadable": "Could not read the local clipboard",
-  "session.clipboardSendFailed": "Could not send the clipboard; the remote computer may paste older content.",
+  "session.clipboardFileHint": "Could not read text from the clipboard. To send copied files, open File transfer and choose Paste files.",
+  "session.clipboardSendFailed": "Could not sync the clipboard with the remote computer.",
+  "session.clipboardNoText": "No text in the clipboard. To send a copied file, open File transfer and choose Paste files.",
+  "session.undockTab": "Move {title} to its own window",
+  "session.undockFailed": "Could not move the session to a separate window.",
   "clipboard.remoteWouldReplace":
     "A remote clipboard arrived, but you have a newer local copy — it was kept.",
   "clipboard.useRemoteText": "Use the remote text",

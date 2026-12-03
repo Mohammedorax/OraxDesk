@@ -37,7 +37,7 @@ function pointers(packets: Uint8Array[]): Pointer[] {
   return out;
 }
 
-function setup() {
+function setup(onForwardedPaste?: () => Promise<boolean>, onPasteSyncTimeout?: () => void) {
   const canvas = document.createElement("canvas");
   // jsdom implements neither of these, and the real handler captures the
   // pointer so a drag that leaves the canvas keeps reporting.
@@ -76,11 +76,86 @@ function setup() {
     },
     releaseAllKeys: () => { released.push(1); },
     onAppHotkey: () => false,
+    onForwardedPaste,
+    onPasteSyncTimeout,
     onZoomGesture: (z) => zoomed.push(z),
   });
   input.attach();
   return { canvas, input, sent, keys, released, zoomed, panned, panRoom };
 }
+
+describe("remote clipboard paste", () => {
+  it.each([true, false])("orders input while clipboard readiness is %s", async (ready) => {
+    let resolve!: (ready: boolean) => void;
+    const pending = new Promise<boolean>((done) => { resolve = done; });
+    const { canvas, input, sent } = setup(() => pending);
+    input.focus();
+    const key = (type: string, code: string, value: string) =>
+      document.activeElement?.dispatchEvent(new KeyboardEvent(type, {
+        code, key: value, ctrlKey: type === "keydown", bubbles: true, cancelable: true,
+      }));
+    try {
+      key("keydown", "ControlLeft", "Control");
+      key("keydown", "KeyV", "v");
+      key("keyup", "KeyV", "v");
+      key("keyup", "ControlLeft", "Control");
+      expect(keyEvents(sent)).toEqual([[0xffe3, true]]);
+      resolve(ready);
+      await pending;
+      expect(keyEvents(sent)).toEqual(ready
+        ? [[0xffe3, true], [0x76, true], [0x76, false], [0xffe3, false]]
+        : [[0xffe3, true], [0xffe3, false]]);
+    } finally {
+      input.detach();
+      canvas.remove();
+    }
+  });
+
+  it("drops a pending paste when the viewer loses focus", async () => {
+    let resolve!: (ready: boolean) => void;
+    const pending = new Promise<boolean>((done) => { resolve = done; });
+    const { canvas, input, sent } = setup(() => pending);
+    input.focus();
+    try {
+      document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", {
+        code: "KeyV", key: "v", ctrlKey: true, bubbles: true, cancelable: true,
+      }));
+      window.dispatchEvent(new Event("blur"));
+      resolve(true);
+      await pending;
+      expect(keyEvents(sent)).toEqual([]);
+    } finally {
+      input.detach();
+      canvas.remove();
+    }
+  });
+
+  it("unblocks subsequent keys on timeout without pasting stale text", async () => {
+    vi.useFakeTimers();
+    const timedOut = vi.fn();
+    const { canvas, input, sent } = setup(() => new Promise(() => {}), timedOut);
+    input.focus();
+    const target = document.activeElement!;
+    const key = (type: string, code: string, value: string, ctrlKey = false) =>
+      target.dispatchEvent(new KeyboardEvent(type, {
+        code, key: value, ctrlKey, bubbles: true, cancelable: true,
+      }));
+    try {
+      key("keydown", "ControlLeft", "Control", true);
+      key("keydown", "KeyV", "v", true);
+      key("keyup", "ControlLeft", "Control");
+      key("keydown", "KeyA", "a");
+      expect(keyEvents(sent)).toEqual([[0xffe3, true]]);
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(timedOut).toHaveBeenCalledOnce();
+      expect(keyEvents(sent)).toEqual([[0xffe3, true], [0xffe3, false], [0x61, true]]);
+    } finally {
+      input.detach();
+      canvas.remove();
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe("keyboard focus around a remote desktop", () => {
   it("prevents repeated keydowns from inserting text into the capture element", () => {

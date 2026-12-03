@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-undock-session"
+description = "Enables the undock_session command without any pre-configured scope."
+commands.allow = ["undock_session"]
+
+[[permission]]
+identifier = "deny-undock-session"
+description = "Denies the undock_session command without any pre-configured scope."
+commands.deny = ["undock_session"]

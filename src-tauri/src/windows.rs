@@ -47,6 +47,8 @@ pub struct SessionWindowParams<'a> {
     /// Take focus when the window appears. False for a machine an agent
     /// opened, so the window the person is typing into keeps the keyboard.
     pub focus: bool,
+    /// A handoff window attaches to the existing connection before it is shown.
+    pub handoff: bool,
 }
 
 /// Percent-encode a query-string value, keeping only the RFC 3986 unreserved
@@ -100,6 +102,9 @@ pub fn open_session_window(
         query.push_str("&protocol=");
         query.push_str(&encode_component(params.protocol.as_str()));
     }
+    if params.handoff {
+        query.push_str("&handoff=1");
+    }
 
     let url = WebviewUrl::App(format!("index.html?{query}").into());
     let window = WebviewWindowBuilder::new(app, &label, url)
@@ -107,6 +112,7 @@ pub fn open_session_window(
         .inner_size(1280.0, 800.0)
         .min_inner_size(640.0, 480.0)
         .center()
+        .visible(!params.handoff)
         .focused(params.focus)
         .build()?;
     apply_brand_icon(&window);

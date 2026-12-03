@@ -1,5 +1,23 @@
-import { expect, it } from "vitest";
-import { applyEvent, isActiveTransfer, recordQueuedTransfers } from "./useFiles";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+import { expect, it, vi } from "vitest";
+import { applyEvent, isActiveTransfer, recordQueuedTransfers, useFiles, type FilesApi } from "./useFiles";
+
+const clipboardTransfer = vi.hoisted(() => ({
+  paths: vi.fn<() => Promise<string[]>>(),
+  upload: vi.fn(async () => ["clipboard-upload"]),
+}));
+
+vi.mock("../lib/tauri", async (original) => ({
+  ...(await original<typeof import("../lib/tauri")>()),
+  filesConnect: vi.fn(async () => ({ status: "connected", host: "test-peer", username: "", home: "/home" })),
+  filesList: vi.fn(async () => []),
+  filesClipboardPaths: clipboardTransfer.paths,
+  filesUpload: clipboardTransfer.upload,
+  listenFiles: vi.fn(async () => () => {}),
+}));
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 it("shows queued files immediately and lets them settle before starting", () => {
   const queued = recordQueuedTransfers([], ["file"], ["C:/share/report.txt"], "upload");
@@ -50,4 +68,37 @@ it("keeps an upload conflict associated with the upload direction and alternate 
     sessionId: "session", type: "destination-conflict", id: "file", name: "report (2).pdf", direction: "upload",
   });
   expect(rows[0]).toMatchObject({ name: "report (2).pdf", direction: "upload", destinationConflict: true });
+});
+
+it("queues copied files for the chosen directory and discards a clipboard read from a previous connection", async () => {
+  const root = createRoot(document.createElement("div"));
+  let files!: FilesApi;
+  function Harness() {
+    files = useFiles("clipboard-session", false, true);
+    return null;
+  }
+  clipboardTransfer.upload.mockClear();
+  clipboardTransfer.paths.mockResolvedValueOnce(["C:/home/copied.txt"]);
+  try {
+    await act(async () => { root.render(createElement(Harness)); });
+    await act(async () => {
+      await files.connect({ host: "test-peer", username: "", defaultRemoteDir: "/chosen" });
+    });
+    await act(async () => { expect(await files.uploadFromClipboard()).toBe("submitted"); });
+    expect(clipboardTransfer.paths).toHaveBeenCalledWith("clipboard-session");
+    expect(clipboardTransfer.upload).toHaveBeenCalledWith(
+      "clipboard-session", ["C:/home/copied.txt"], "/chosen", undefined, undefined,
+    );
+    expect(files.transfers).toMatchObject([{ id: "clipboard-upload", name: "copied.txt", state: "queued" }]);
+
+    let finishRead!: (paths: string[]) => void;
+    clipboardTransfer.paths.mockReturnValueOnce(new Promise((resolve) => { finishRead = resolve; }));
+    const pending = files.uploadFromClipboard();
+    await act(async () => { files.suspend(); });
+    finishRead(["C:/home/stale.txt"]);
+    await expect(pending).resolves.toBe("failed");
+    expect(clipboardTransfer.upload).toHaveBeenCalledOnce();
+  } finally {
+    act(() => root.unmount());
+  }
 });

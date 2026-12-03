@@ -16,6 +16,7 @@ every platform we ship.
 | Rust → JS | discovery events | JSON event `discovery://event` (app-wide), `discovery://scan-complete` when a scan ends |
 | JS → Rust | pointer/key input, terminal input, terminal resize | `invoke("send_input", <ArrayBuffer>, { headers: { "x-session-id": id } })`, raw body, format below |
 | JS → Rust | thumbnail capture | `invoke("capture_thumbnail", <ArrayBuffer of raw RGBA8888>, { headers: { "x-session-id": id, "x-width": w, "x-height": h } })`, body length must be exactly `w*h*4`; Rust does the downscale + PNG encode |
+| JS → Rust → JS | live tile preview | `invoke("publish_live_preview", <ArrayBuffer of JPEG>, { headers: { "x-session-id": id, "x-width": w, "x-height": h } })` from the session window; the shell relays `msg_type = 4` to the Library window's channel opened by `subscribe_live_previews` |
 
 Every channel message starts with a 1-byte `msg_type`. Unknown `msg_type`
 values must be ignored (forward compatibility).
@@ -170,6 +171,8 @@ many payload bytes follow.
 |---|---|
 | 0 | normal output, bytes read from the PTY, verbatim |
 | 1 | a terminal reset: the bytes the client must write to undo whatever DEC private modes, alternate screen, or bracketed paste a dead session left switched on (see `crates/ssh-core/src/modes.rs`). Kept on a separate `stream` value, not folded into output, so the webview can apply it unconditionally on reconnect without it being mistaken for something the remote program actually printed |
+| 2 | checkpoint request to the current viewer. The UTF-8 payload is the handoff id. The viewer processes preceding writes, then sends its terminal snapshot to `submit_terminal_checkpoint`. |
+| 3 | destination restore. The first four bytes are the snapshot's column and row counts as little-endian u16 values. The remaining bytes are the serialized terminal plus output received during handoff, in order. |
 
 The header is 8 bytes, one longer than the 7 a `msg_type`, `stream`, and
 `len` alone would need, so `payload` starts 4-byte aligned, matching the
@@ -182,6 +185,36 @@ fast-scrolling stream such as a build log: roughly 33% size inflation from
 base64 itself, JSON string escaping on top of that, and a `serde_json::Value`
 allocation per chunk. This channel is the same fix the framebuffer path
 already uses for the same reason, applied to PTY bytes.
+
+## msg_type = 5, detached RGBA frame
+
+The 26-byte descriptor uses the framebuffer header with one RGBA
+rectangle and omits the rectangle payload. The next message on the same
+ordered channel is the complete RGBA buffer. The webview verifies its
+length against both the descriptor and the rectangle area. The shell uses
+this path for exclusively owned RGBA rectangles of at least 256 KiB.
+Small, shared and compound updates continue to use the packed format.
+
+## msg_type = 4, live tile preview
+
+A small JPEG from a connected session window to the Library window's tile.
+The tile key is resolved by the shell from its session registry, never from a
+webview header, so a session cannot publish a frame for a different machine.
+
+```
+header (12 bytes):
+  [u8  msg_type = 4]
+  [u8  reserved  = 0]
+  [u16 key_len]        (1..=256)
+  [u16 width]          (1..=4096)
+  [u16 height]         (1..=4096)
+  [u32 payload_len]    (1..=1048576)
+then key_len UTF-8 key bytes, then payload_len JPEG bytes
+```
+
+The Library builds a local blob URL from the JPEG and revokes it when the next
+frame for that key arrives, when the session ends, or when it unmounts. A
+malformed message or unknown `msg_type` is ignored, like every other lane.
 
 ## Input events (JS → Rust, body of `send_input`), continued
 

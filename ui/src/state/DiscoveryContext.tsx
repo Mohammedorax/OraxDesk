@@ -15,6 +15,7 @@ import { tNow } from "../lib/i18n";
 interface DiscoveryContextValue {
   discovered: DiscoveredHost[];
   scan: ScanProgress;
+  startBrowse: () => void;
   startScan: () => Promise<void>;
 }
 
@@ -24,6 +25,7 @@ export function DiscoveryProvider({ children }: { children: ReactNode }): ReactN
   const mock = useMockData();
   const [discovered, setDiscovered] = useState<DiscoveredHost[]>([]);
   const [scan, setScan] = useState<ScanProgress>({ running: false, done: 0, total: 0 });
+  const [browseRequested, setBrowseRequested] = useState(false);
 
   useEffect(() => {
     if (mock) {
@@ -31,15 +33,6 @@ export function DiscoveryProvider({ children }: { children: ReactNode }): ReactN
       return;
     }
     if (!inTauri()) return;
-    // No "run once" latch.
-    //
-    // StrictMode runs an effect, cleans it up, and runs it again on the same
-    // component instance, so a ref used as a latch means "run, then be
-    // cleaned up, and never run again": discovery was started, immediately
-    // stopped, and never started again, and the listener leaked because the
-    // cleanup ran before the listen promise had resolved. The other three
-    // contexts already use the pattern below, where the cleanup and the
-    // second run cancel out correctly.
     let unlisten: (() => void) | undefined;
     let cancelled = false;
     void safeListen<DiscoveryEventPayload>("discovery://event", (ev) => {
@@ -73,13 +66,27 @@ export function DiscoveryProvider({ children }: { children: ReactNode }): ReactN
       if (cancelled) fn();
       else unlisten = fn;
     });
-    void mustInvoke("start_discovery").catch(() => undefined);
     return () => {
       cancelled = true;
       unlisten?.();
-      void mustInvoke("stop_discovery").catch(() => undefined);
     };
   }, [mock]);
+
+  // Browsing opens an mDNS listener. The outgoing connect form does not
+  // need it, so start only when the person opens Nearby.
+  useEffect(() => {
+    if (!browseRequested || mock || !inTauri()) return;
+    let active = true;
+    const started = mustInvoke("start_discovery");
+    void started.catch(() => { if (active) setBrowseRequested(false); });
+    return () => {
+      active = false;
+      // Do not let a late start outlive the window that requested it.
+      void started.then(() => mustInvoke("stop_discovery")).catch(() => undefined);
+    };
+  }, [browseRequested, mock]);
+
+  const startBrowse = useCallback(() => setBrowseRequested(true), []);
 
   const startScan = useCallback(async (): Promise<void> => {
     if (mock) {
@@ -105,8 +112,8 @@ export function DiscoveryProvider({ children }: { children: ReactNode }): ReactN
   }, [mock]);
 
   const value = useMemo(
-    () => ({ discovered, scan, startScan }),
-    [discovered, scan, startScan],
+    () => ({ discovered, scan, startBrowse, startScan }),
+    [discovered, scan, startBrowse, startScan],
   );
   return <DiscoveryContext.Provider value={value}>{children}</DiscoveryContext.Provider>;
 }

@@ -897,6 +897,28 @@ pub async fn files_upload(
     Ok(ids)
 }
 
+/// Read a copied file list for an explicit paste in the session's file panel.
+#[tauri::command]
+pub async fn files_clipboard_paths(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    state: State<'_, FilesState>,
+    session_id: String,
+) -> Result<Vec<String>, String> {
+    state.entry_for_window(&session_id, &window)?;
+    let paths = super::blocking(boundary_platform::clipboard_file_paths).await?;
+    paths
+        .into_iter()
+        .map(|path| {
+            let source = path
+                .to_str()
+                .ok_or("A copied file path is not valid Unicode")?;
+            guard_transfer_source(source, &state, &app)?;
+            Ok(source.to_owned())
+        })
+        .collect()
+}
+
 /// Queue a download of each remote path into `localDir`.
 ///
 /// `localDir` must be inside a folder the local pane may write: the home

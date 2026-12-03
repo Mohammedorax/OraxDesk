@@ -637,7 +637,7 @@ export function HostDialog({
           </div>
         </Field>
 
-        <div className={isBoundary ? "grid grid-cols-1 gap-3" : "grid grid-cols-[1fr_120px] gap-3"}>
+        <div className={isBoundary ? "grid gap-3" : "grid gap-3 min-[480px]:grid-cols-[minmax(0,1fr)_8rem]"}>
           <Field
             label={isBoundary ? t("host.computerId") : t("host.address")}
             required

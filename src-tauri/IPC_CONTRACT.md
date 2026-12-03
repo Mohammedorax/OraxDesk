@@ -1484,6 +1484,7 @@ be refused over one setting this app does not have.
 | Command | JS call | Returns |
 |---|---|---|
 | `about_info` | `invoke("about_info")` | `{ appName, appVersion, … }` (`AboutInfo`) |
+| `check_latest_release` | `invoke("check_latest_release")` | `string \| null` (newer stable version with a compatible desktop package) |
 | `open_about_link` | `invoke("open_about_link", { target })` | `void` |
 | `sync_session_menu` | `invoke("sync_session_menu", { update })` | `void` |
 | `set_ui_language` | `invoke("set_ui_language", { lang })` | `void` |
@@ -1541,6 +1542,7 @@ It stores no secret.
 |---|---|---|
 | `files_local_grant_root` | `invoke("files_local_grant_root")` | `string` (the granted root) |
 | `files_pick_upload` | `invoke("files_pick_upload")` | `string[]` (picked paths) |
+| `files_clipboard_paths` | `invoke("files_clipboard_paths", { sessionId })` | `string[]` (copied paths within permitted transfer sources) |
 | `files_pick_download_dir` | `invoke("files_pick_download_dir")` | `string \| null` |
 
 These are the native-dialog half of the root model described in the File
@@ -1642,6 +1644,13 @@ revocable separately (`support_set_control` / `support_set_tools`) and per
 paired helper (`support_set_helper`). `support_set_password` sets or clears
 the unattended password (`null` to clear). The macOS permission trio opens
 System Settings panes the platform cannot be prompted for in-process.
+
+The `unattended` view in `support_state` and `support://state` may include
+`failureReason`: `"receiver-busy"` while another OraxDesk process owns the
+shared listener, or `"no-display"` when no display is available. The existing
+`error` and `message` remain available for older clients and diagnostics.
+`autostartAvailable` is false for builds with a separate app identifier, which
+do not manage the primary OraxDesk startup entry.
 
 ---
 

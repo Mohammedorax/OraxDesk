@@ -3094,6 +3094,7 @@ mod tests {
             thumbnails: Default::default(),
             last_pointer_mask: Arc::new(AtomicI32::new(-1)),
             facts: Default::default(),
+            view: None,
         };
         entry.facts.lock().state = SessionState::Connected;
         entry.facts.lock().size = Some((1280, 720));

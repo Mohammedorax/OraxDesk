@@ -50,6 +50,8 @@ import {
 } from "../lib/groupLayout";
 import { diagnoseStartFailure } from "../lib/diagnose";
 import { classNames, describeError, formatBps, fuzzyMatch, modKeyLabel, timeAgo } from "../lib/util";
+import { quickConnectShortcutLabel } from "../lib/connectionShortcuts";
+import type { QuickMode } from "../lib/quickConnect";
 import { radioMove } from "../lib/radioGroup";
 import { useI18n, useLang, useT } from "../lib/i18n";
 import { formatTarget } from "../lib/address";
@@ -80,8 +82,8 @@ import {
   IconFile,
   IconGrid,
   IconList,
+  IconPlus,
   IconMonitor,
-  IconWindows,
   IconZap,
 } from "../components/icons";
 import { relaunch } from "@tauri-apps/plugin-process";
@@ -164,7 +166,7 @@ export function Library({
   onAutoAddHandled?: () => void;
 }): ReactNode {
   const { hosts, groups, tags, loading, loadFailed, saveHost, deleteHost, saveGroup, saveTag, setHostsGroup, addTagToHosts, removeTagFromHosts, wakeHost, toggleFavorite, refresh, reload, refreshThumbnail } = useHosts();
-  const { discovered, startScan } = useDiscovery();
+  const { discovered, startBrowse, startScan } = useDiscovery();
   const { settings, update } = useSettings();
   const {
     summaries, open: openTab, select: selectTab, selectSession, has: hasTab,
@@ -216,15 +218,19 @@ export function Library({
   /** The machines the sidebar's trash button is about to delete, if it asked. */
   const [deleteAsk, setDeleteAsk] = useState<HostProfile[] | null>(null);
   const quickConnectRef = useRef<HTMLInputElement>(null);
+  const focusQuickMode = useRef<((mode: QuickMode) => void) | null>(null);
 
   const focusQuickConnect = useCallback((): void => {
-    quickConnectRef.current?.focus();
-    quickConnectRef.current?.select();
+    focusQuickMode.current?.("connect");
   }, []);
 
   // ------------------------------------------------------------ connect
 
   const tabbed = settings.windowMode === "tabs";
+  const mountSessionTab = useCallback((outcome: SessionWindowOutcome, background = false) => {
+    if (outcome.target !== "tab" || !outcome.params) return;
+    openTab(outcome.sessionId, { ...outcome.params, sessionId: outcome.sessionId }, undefined, background);
+  }, [openTab]);
 
   /**
    * Every connect gesture, in one place.
@@ -289,21 +295,10 @@ export function Library({
         push("info", t("library.alreadyOpen", { name: label }));
         return;
       }
-      if (outcome.target === "tab" && outcome.params) {
-        // A tab has no URL to read its parameters out of, so the shell hands
-        // them back and we mount the viewer with them.
-        openTab(outcome.sessionId, {
-          sessionId: outcome.sessionId,
-          profileId: outcome.params.profileId,
-          address: outcome.params.address,
-          port: outcome.params.port,
-          name: outcome.params.name,
-          protocol: outcome.params.protocol,
-        }, undefined, background);
-      }
+      mountSessionTab(outcome, background);
       onConnected?.();
     },
-    [tabbed, selectSession, openTab, hasTab, push, t],
+    [tabbed, selectSession, mountSessionTab, hasTab, push, t],
   );
 
   const connectHost = useCallback(
@@ -339,7 +334,8 @@ export function Library({
   );
 
   const connectAdHoc = useCallback(
-    (protocol: ProtocolKind, address: string, port: number, label = address): void => {
+    (protocol: ProtocolKind, address: string, port: number, title?: string): void => {
+      const label = title ?? address;
       // Say what is being attempted. The session opens in another window or
       // tab, so without this the address bar goes empty and nothing at all
       // happens where the person is looking.
@@ -350,7 +346,7 @@ export function Library({
           : t("library.connectingTo", { address: label }),
       );
       if (inTauri()) {
-        void openSession({ address, port, protocol }, label);
+        void openSession({ address, port, protocol, title }, label);
         return;
       }
       // Endpoint rides along exactly as the shell sets it: an ad-hoc session
@@ -363,21 +359,21 @@ export function Library({
           profileId: null,
           address,
           port,
-          name: address,
+          name: label,
           protocol,
         });
         return;
       }
       window.location.search =
         `?sessionId=dev&address=${encodeURIComponent(address)}&port=${port}` +
-        `&name=${encodeURIComponent(address)}` +
+        `&name=${encodeURIComponent(label)}` +
         (protocol === "vnc" ? "" : `&protocol=${protocol}`);
     },
     [openSession, tabbed, openTab, push, t],
   );
 
-  // A nine-digit number is a device number, not a hostname: resolve it through
-  // the registry when one is configured, then connect to that endpoint.
+  // Resolve a nine-digit device number through the app's effective registry,
+  // then connect to the returned Boundary endpoint.
   //
   // `connectAdHoc` is a dependency, not a captured variable. It used to be
   // declared AFTER this callback with an empty dependency list, which froze
@@ -396,22 +392,13 @@ export function Library({
         push("info", t("library.lookingUpNumber", { number: digits }));
         void (async () => {
           try {
-            const registryUrl = await registry.origin();
-            if (registryUrl === "") {
-              push("danger", t("library.numberNeedsRegistry"));
-              return;
-            }
-            const record = await registry.lookupNumber(registryUrl, digits);
+            const record = await registry.lookupNumber("", digits);
             connectAdHoc("boundary", record.id, 0, digits);
           } catch (err) {
-            const reason = describeError(err);
-            const missing = registryErrorKind(err) === "notFound";
-            push(
-              "danger",
-              missing
-                ? t("library.numberNotRegistered", { number: digits })
-                : t("library.numberLookupFailed", { number: digits, reason }),
-            );
+            const kind = registryErrorKind(err);
+            if (kind === "revoked") push("danger", t("support.numberRevoked"));
+            else if (kind === "notFound") push("danger", t("library.numberNotRegistered", { number: digits }));
+            else push("danger", t("library.numberLookupFailed", { number: digits, reason: describeError(err) }));
           }
         })();
         return;
@@ -1267,7 +1254,7 @@ export function Library({
         run: () => selectTab(summary.id),
       })),
       { id: "new-host", label: t("host.new"), hint: "", run: () => setHostDialog(draftFromHost(null)) },
-      { id: "quick-connect", label: t("library.paletteConnectAddress"), hint: `${modKeyLabel}T`, run: focusQuickConnect },
+      { id: "quick-connect", label: t("library.paletteConnectAddress"), hint: quickConnectShortcutLabel(settings.quickConnectShortcut), run: focusQuickConnect },
       { id: "scan", label: t("about.scanNetwork"), hint: "", run: () => void startScan().catch((err: unknown) => push("danger", describeError(err))) },
       {
         id: "toggle-view",
@@ -1279,7 +1266,7 @@ export function Library({
       { id: "help", label: t("library.paletteHelp"), run: onOpenAbout },
       { id: "about", label: t("about.title"), run: onOpenAbout },
     ];
-    }, [summaries, selectTab, settings.libraryView, update, startScan, focusQuickConnect, onOpenPreferences, onOpenAbout, reload, push, t]);
+    }, [summaries, selectTab, settings.libraryView, settings.quickConnectShortcut, update, startScan, focusQuickConnect, onOpenPreferences, onOpenAbout, reload, push, t]);
 
 
   // Onboarding hand-off: open the add dialog pre-filled from a discovered host.
@@ -1372,7 +1359,7 @@ export function Library({
       // These listen on `window`, and in tabbed view the library stays mounted
       // behind whichever session is in front. Without this, Cmd+F would move
       // the focus into a search box nobody can see.
-      if (!inFront) return;
+      if (!inFront || e.defaultPrevented) return;
       const mod = e.metaKey || e.ctrlKey;
       // Typing in the search box or a dialog field: only the app-level
       // shortcuts below apply, "select all" belongs to the text there.
@@ -1401,13 +1388,14 @@ export function Library({
       if (mod && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setPaletteOpen((o) => !o);
-      } else if (mod && e.key.toLowerCase() === "t") {
+      } else if (mod && !e.altKey && !overlaid && (settings.quickConnectShortcut === "shift-j"
+        ? e.shiftKey && e.code === "KeyJ"
+        : !e.shiftKey && e.code === "KeyT")) {
         e.preventDefault();
-        focusQuickConnect();
+        if (!e.repeat) focusQuickConnect();
       } else if (mod && e.key.toLowerCase() === "f") {
         e.preventDefault();
-        quickConnectRef.current?.focus();
-        quickConnectRef.current?.select();
+        focusQuickMode.current?.("search");
       } else if (mod && e.key.toLowerCase() === "n") {
         e.preventDefault();
         setHostDialog(draftFromHost(null));
@@ -1415,7 +1403,7 @@ export function Library({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [inFront, focusQuickConnect, selectAll, clearSelection, isGesturing, cancelGesture]);
+  }, [inFront, settings.quickConnectShortcut, focusQuickConnect, selectAll, clearSelection, isGesturing, cancelGesture]);
 
   // The library's own Windows/Linux menu items, delivered the same way the
   // session items are. `menu:connect` and `menu:wake` act on the host selected
@@ -1743,21 +1731,28 @@ export function Library({
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <DeviceIdentityChip toolbar />
         </div>
-        <div className="flex min-w-0 flex-1 basis-[17rem]">
+        <div className="flex min-w-0 flex-1 basis-[min(100%,24rem)]">
           <QuickConnect
             hosts={hosts}
             discovered={discovered}
             recents={settings.quickConnectHistory}
             inputRef={quickConnectRef}
+            focusRef={focusQuickMode}
             onConnectHost={connectHost}
             onConnectAddress={connectAdHocResolved}
             onRemember={rememberQuickConnect}
             onSearch={setSearch}
+            shortcut={quickConnectShortcutLabel(settings.quickConnectShortcut)}
             embedded
             showSupport={false}
           />
         </div>
         <div className="ms-auto flex shrink-0 flex-wrap items-center justify-end gap-2">
+          <button type="button" className="btn-secondary inline-flex items-center gap-1.5"
+            onClick={() => setHostDialog(draftFromHost(null))}>
+            <IconPlus size={15} />
+            {t("library.addManually")}
+          </button>
           <div className="flex overflow-hidden rounded-sm border border-subtle" role="group" aria-label={t("library.viewMode")}>
             <button
               type="button"
@@ -1778,18 +1773,6 @@ export function Library({
               <IconList size={16} />
             </button>
           </div>
-          {/* The remaining window-mode choice: sessions open in their own
-              window. Tabs are still available in Preferences, not here. */}
-          <button
-            type="button"
-            aria-label={t("library.sessionsInWindows")}
-            title={t("library.sessionOwnWindow")}
-            aria-pressed={!tabbed}
-            className={classNames("rounded-sm border border-subtle p-2", !tabbed ? "bg-accent text-accent-fg" : "text-secondary hover:bg-inset")}
-            onClick={() => update({ windowMode: "windows" })}
-          >
-            <IconWindows size={16} />
-          </button>
           <button
             type="button"
             aria-label={t("library.importRdp")}
@@ -1812,7 +1795,10 @@ export function Library({
           groups={groups}
           nearbyCount={unsavedDiscovered.length}
           selection={selection}
-          onSelect={setSelection}
+          onSelect={(next) => {
+            setSelection(next);
+            if (next.kind === "nearby") startBrowse();
+          }}
           onNewGroup={() => setNamePrompt("group")}
           onOpenPreferences={onOpenPreferences}
           onGroupContextMenu={(group, x, y) => setGroupMenu({ group, x, y })}
@@ -1824,7 +1810,8 @@ export function Library({
               onAsk={() => setDeleteAsk(deletion.targets)}
             />
           }
-          footer={<HelpCenter />}
+          footer={<HelpCenter openMachine={(options, title) => openSession(options, title, undefined, true)}
+            openInvitationTab={tabbed ? mountSessionTab : undefined} />}
         />
 
         <main

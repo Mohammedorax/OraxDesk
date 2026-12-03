@@ -101,6 +101,7 @@ export interface SessionParams {
    * an older build produced still parses.
    */
   protocol: ProtocolKind;
+  handoff?: boolean;
 }
 
 /**
@@ -312,6 +313,7 @@ export function readSessionParams(): SessionParams {
     port: parseInt(q.get("port") ?? String(DEFAULT_PORT[protocol]), 10) || DEFAULT_PORT[protocol],
     name: q.get("name") ?? q.get("address") ?? "remote computer",
     protocol,
+    handoff: q.get("handoff") === "1",
   };
 }
 
@@ -661,7 +663,10 @@ export function useSession(
         acceptSshHostKeyRef.current = null;
         const boundaryPassword = temporaryPassword.current;
         temporaryPassword.current = undefined;
-        const outcome = await invoke<SessionConnectOutcome>("connect_session", {
+        const attaching = params.handoff && connectNonce === 0;
+        const outcome = attaching
+          ? await invoke<SessionConnectOutcome>("attach_session_view", { sessionId: params.sessionId, onEvent: channel })
+          : await invoke<SessionConnectOutcome>("connect_session", {
           sessionId: params.sessionId,
           profileId: params.profileId,
           address: params.address,
@@ -690,6 +695,14 @@ export function useSession(
           ),
           onEvent: channel,
         });
+        if (attaching && !cancelled) {
+          // The handoff URL is single-use. A later viewer retry follows the
+          // ordinary session-window path while keeping the same session id.
+          const viewerUrl = new URL(window.location.href);
+          viewerUrl.searchParams.delete("handoff");
+          window.history.replaceState(window.history.state, "", viewerUrl);
+          if (params.protocol !== "ssh") void safeInvoke("refresh_session", { sessionId: params.sessionId }, null);
+        }
         repromptRef.current = false;
 
         // An SSH host key needs a trust decision before anything connects,
@@ -794,7 +807,7 @@ export function useSession(
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [params.sessionId, params.profileId, params.address, params.port, connectNonce]);
+  }, [params.sessionId, params.profileId, params.address, params.port, params.handoff, connectNonce]);
 
   // ---------------------------------------------------------------- actions
 

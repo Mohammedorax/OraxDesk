@@ -45,7 +45,7 @@ export interface FilePanelProps {
   /** Display name of the remote computer, for headings and the drop overlay. */
   hostName: string;
   onClose: () => void;
-  allowFolderTransfers?: boolean;
+  transport: "boundary" | "sftp";
 }
 
 // --------------------------------------------------------------- formatting
@@ -100,12 +100,13 @@ function formatWhen(ts: number | null, lang: string): string {
 
 // ------------------------------------------------------------------- panel
 
-export function FilePanel({ files, hostName, onClose, allowFolderTransfers = true }: FilePanelProps): ReactNode {
+export function FilePanel({ files, hostName, onClose, transport }: FilePanelProps): ReactNode {
   const t = useT();
   const [focused, setFocused] = useState<Pane>("local");
   const [renaming, setRenaming] = useState<{ pane: Pane; path: string; name: string } | null>(null);
   const [creating, setCreating] = useState<{ pane: Pane; name: string } | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<{ pane: Pane; paths: string[] } | null>(null);
+  const [pasteStatus, setPasteStatus] = useState<"reading" | "empty" | "failed" | null>(null);
 
   const conn = files.conn;
   const busy = conn.state === "connecting";
@@ -134,6 +135,7 @@ export function FilePanel({ files, hostName, onClose, allowFolderTransfers = tru
 
   const activePane = focused === "local" ? files.local : files.remote;
   const canTransfer = conn.state === "connected";
+  const allowFolderTransfers = transport === "sftp";
   const hasSelectedLocalFolder = !allowFolderTransfers && files.local.entries.some(
     (entry) => entry.isDir && files.local.selected.includes(entry.path),
   );
@@ -156,6 +158,13 @@ export function FilePanel({ files, hostName, onClose, allowFolderTransfers = tru
     await files.download(files.remote.selected, dir);
   }, [canDownload, files]);
 
+  const pasteFiles = async (): Promise<void> => {
+    if (!canTransfer || !files.remote.path || pasteStatus === "reading") return;
+    setPasteStatus("reading");
+    const result = await files.uploadFromClipboard();
+    setPasteStatus(result === "submitted" ? null : result);
+  };
+
   return (
     <div
       className="fade-in absolute inset-0 z-30 flex flex-col bg-scrim"
@@ -174,9 +183,9 @@ export function FilePanel({ files, hostName, onClose, allowFolderTransfers = tru
           </h2>
           <div className="flex items-center gap-2">
             {conn.state === "connected" ? (
-              <span className="text-2xs text-tertiary">
-                {conn.username}@{conn.host} · SFTP
-              </span>
+              <bdi dir="ltr" className="text-2xs text-tertiary">
+                {transport === "boundary" ? "Boundary" : `${conn.username}@${conn.host} · SFTP`}
+              </bdi>
             ) : null}
             <button
               type="button"
@@ -216,6 +225,11 @@ export function FilePanel({ files, hostName, onClose, allowFolderTransfers = tru
             {conn.message}
           </div>
         ) : null}
+        {pasteStatus === "empty" || pasteStatus === "failed" ? (
+          <p role="status" className="border-b border-subtle px-4 py-2 text-sm text-secondary">
+            {t(pasteStatus === "empty" ? "files.clipboardEmpty" : "files.clipboardFailed")}
+          </p>
+        ) : null}
 
         {/* -------------------------------------------------------- panes */}
         <div className="flex min-h-0 flex-1">
@@ -251,6 +265,15 @@ export function FilePanel({ files, hostName, onClose, allowFolderTransfers = tru
             <button
               type="button"
               className="btn-secondary w-full px-2 py-1.5 text-xs"
+              disabled={!canTransfer || !files.remote.path || pasteStatus === "reading"}
+              title={t("files.pasteTitle")}
+              onClick={() => void pasteFiles()}
+            >
+              {t("files.paste")}
+            </button>
+            <button
+              type="button"
+              className="btn-secondary w-full px-2 py-1.5 text-xs"
               disabled={!canDownload}
               title={t("files.downloadTitle")}
               onClick={() => void doDownload()}
@@ -273,6 +296,7 @@ export function FilePanel({ files, hostName, onClose, allowFolderTransfers = tru
             setRenaming={setRenaming}
             onRequestDelete={(paths) => setConfirmDelete({ pane: "remote", paths })}
             disabled={conn.state !== "connected"}
+            onPasteFiles={canTransfer && files.remote.path ? pasteFiles : undefined}
           />
         </div>
 
@@ -384,6 +408,7 @@ export function FilePanel({ files, hostName, onClose, allowFolderTransfers = tru
 // -------------------------------------------------------------------- pane
 
 interface FilePaneProps {
+  onPasteFiles?: () => Promise<void>;
   pane: Pane;
   title: string;
   state: PaneState;
@@ -406,6 +431,7 @@ function FilePane({
   onFocus,
   setRenaming,
   onRequestDelete,
+  onPasteFiles,
 }: FilePaneProps): ReactNode {
   const t = useT();
   const lang = useLang();
@@ -458,6 +484,11 @@ function FilePane({
   const onKeyDown = useCallback(
     (e: React.KeyboardEvent): void => {
       const mod = e.metaKey || e.ctrlKey;
+      if (onPasteFiles && mod && !e.altKey && !e.shiftKey && e.code === "KeyV") {
+        e.preventDefault();
+        if (!e.repeat) void onPasteFiles();
+        return;
+      }
       if (mod && e.key.toLowerCase() === "a") {
         e.preventDefault();
         files.setSelection(pane, visible.map((v) => v.path));
@@ -504,7 +535,7 @@ function FilePane({
           break;
       }
     },
-    [cursor, files, onRequestDelete, open, pane, setRenaming, state.selected, visible],
+    [cursor, files, onPasteFiles, onRequestDelete, open, pane, setRenaming, state.selected, visible],
   );
 
   const crumbs = breadcrumbs(state.path);
@@ -675,7 +706,11 @@ function SortButton({
 
 // ------------------------------------------------------------------ queue
 
-export function TransferQueue({ files }: { files: FilesApi }): ReactNode {
+type TransferQueueFiles = Pick<FilesApi,
+  "active" | "transfers" | "conn" | "cancel" | "retry" | "retryAs" | "skipConflict" | "clearFinished"
+>;
+
+export function TransferQueue({ files }: { files: TransferQueueFiles }): ReactNode {
   const t = useT();
   const [resolveConflict, setResolveConflict] = useState<Transfer | null>(null);
   const running = files.active;
@@ -795,8 +830,11 @@ function TransferRow({
   canSaveAs: boolean;
 }): ReactNode {
   const t = useT();
-  const pct =
-    transfer.total > 0 ? Math.min(100, Math.round((transfer.transferred / transfer.total) * 100)) : 0;
+  const hasTotal = transfer.total > 0;
+  const completed = transfer.state === "completed";
+  const pct = completed ? 100 : hasTotal
+    ? Math.max(0, Math.min(99, Math.floor((transfer.transferred / transfer.total) * 100)))
+    : 0;
   const running = transfer.state === "running";
   const tone =
     transfer.state === "failed"
@@ -815,22 +853,30 @@ function TransferRow({
       <span className="min-w-0 flex-1 basis-24">
         <span dir="auto" className="block break-words text-secondary">{transfer.name}</span>
         <span className="mt-0.5 block h-1 overflow-hidden rounded-pill bg-inset"
-          role={running && transfer.total > 0 ? "progressbar" : undefined}
+          role={running ? "progressbar" : undefined}
           aria-label={running ? transfer.name : undefined}
-          aria-valuenow={running && transfer.total > 0 ? pct : undefined}>
+          aria-valuenow={running && hasTotal ? pct : undefined}>
           <span
             className={classNames("block h-full", tone)}
-            style={{ width: `${isActiveTransfer(transfer) ? pct : 100}%` }}
+            style={{ width: `${pct}%` }}
           />
         </span>
       </span>
       <span className="tabular-nums text-tertiary">
-        {running ? `${pct}% · ${formatBytes(transfer.transferred)}` : stateLabel(t, transfer)}
+        {running ? (
+          <bdi dir="ltr">
+            {hasTotal
+              ? `${pct}% · ${formatBytes(transfer.transferred)} / ${formatBytes(transfer.total)}`
+              : formatBytes(transfer.transferred)}
+          </bdi>
+        ) : completed ? (
+          <>{t("files.done")} · <bdi dir="ltr">100% · {formatBytes(transfer.total)}</bdi></>
+        ) : stateLabel(t, transfer)}
       </span>
-      <span className="tabular-nums text-tertiary">{running ? formatRate(transfer.bytesPerSec) : ""}</span>
-      <span className="tabular-nums text-tertiary">
+      <bdi dir="ltr" className="tabular-nums text-tertiary">{running ? formatRate(transfer.bytesPerSec) : ""}</bdi>
+      <bdi dir="ltr" className="tabular-nums text-tertiary">
         {running ? formatEta(transfer.transferred, transfer.total, transfer.bytesPerSec) : ""}
-      </span>
+      </bdi>
       {isActiveTransfer(transfer) ? (
         <button
           type="button"
@@ -892,8 +938,6 @@ function stateLabel(t: Translate, transfer: Transfer): string {
   switch (transfer.state) {
     case "queued":
       return t("files.queued");
-    case "completed":
-      return t("files.done", { size: formatBytes(transfer.total) });
     case "cancelled":
       return t("files.cancelled");
     case "failed":

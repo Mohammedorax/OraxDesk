@@ -16,6 +16,9 @@ it("finds individual settings or falls back to an exact section name", () => {
     { tab: "Session", label: t("prefs.autoHideToolbar") },
   ]);
   expect(findPreferences("Appearance", t)).toEqual([{ tab: "Appearance", label: t("prefs.tabAppearance") }]);
+  expect(findPreferences("compact library", t)).toEqual([
+    { tab: "Appearance", label: t("prefs.compactDensity") },
+  ]);
   expect(findPreferences("    ", t)).toEqual([]);
   expect(findPreferences("no such settings xyz", t)).toEqual([]);
 });

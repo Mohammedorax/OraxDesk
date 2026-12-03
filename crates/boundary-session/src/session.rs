@@ -206,10 +206,17 @@ impl Session {
             p.generation += 1;
         });
     }
-    pub fn send_clipboard(&self, text: String) {
+    pub async fn send_clipboard(&self, text: String) -> Result<()> {
         if self.grants().clipboard {
-            let _ = self.input.try_send(DesktopCommand::Clipboard(text));
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                self.input.send(DesktopCommand::Clipboard(text)),
+            )
+            .await
+            .context("Clipboard input queue stalled")?
+            .map_err(|_| anyhow::anyhow!("Clipboard input queue closed"))?;
         }
+        Ok(())
     }
 
     pub fn set_screen_quality(&self, quality: ScreenQuality) {
@@ -780,8 +787,16 @@ where
                     quality_tx.send_replace(Some(quality));
                 }
                 Message::Clipboard(text) if separate_grants => {
-                    if grants.borrow().clipboard {
-                        let _ = input_tx.try_send((0, DesktopCommand::Clipboard(text)));
+                    let clipboard_allowed = grants.borrow().clipboard;
+                    if clipboard_allowed {
+                        // Queue the clipboard before reading the following paste keys.
+                        tokio::time::timeout(
+                            Duration::from_secs(2),
+                            input_tx.send((0, DesktopCommand::Clipboard(text))),
+                        )
+                        .await
+                        .context("Clipboard desktop queue stalled")?
+                        .map_err(|_| anyhow::anyhow!("Clipboard desktop queue closed"))?;
                     }
                 }
                 Message::Input(input) => {
@@ -941,7 +956,6 @@ impl DesktopMedia {
     fn set_clipboard(&mut self, desktop: &mut dyn Desktop, text: String) {
         if self.clipboard_enabled
             && self.grants.borrow().clipboard
-            && self.clipboard.as_ref() != Some(&text)
             && desktop.set_clipboard(text.clone())
         {
             self.clipboard = Some(text);
@@ -958,6 +972,212 @@ impl DesktopMedia {
             self.clipboard = Some(text.clone());
             self.clipboard_tx.send_replace(Some(text));
         }
+    }
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::*;
+    use crate::Key;
+    use std::sync::Mutex;
+
+    struct TestDesktop(String);
+
+    impl Desktop for TestDesktop {
+        fn capture(&mut self) -> Result<Frame> {
+            unreachable!("clipboard test does not capture the desktop")
+        }
+
+        fn input(&mut self, _: Input) -> Result<()> {
+            Ok(())
+        }
+
+        fn release(&mut self) {}
+
+        fn clipboard(&mut self) -> Option<String> {
+            Some(self.0.clone())
+        }
+
+        fn set_clipboard(&mut self, text: String) -> bool {
+            self.0 = text;
+            true
+        }
+    }
+
+    #[test]
+    fn repeated_paste_restores_the_text_after_an_unobserved_local_copy() {
+        let (grants, _) = watch::channel(Grants {
+            clipboard: true,
+            ..Grants::default()
+        });
+        let mut media = DesktopMedia {
+            grants,
+            clipboard_tx: watch::channel(None).0,
+            audio_tx: mpsc::channel(1).0,
+            events: mpsc::channel(1).0,
+            separate_grants: true,
+            clipboard_enabled: true,
+            audio_enabled: false,
+            clipboard: Some("helper text".into()),
+        };
+        let mut desktop = TestDesktop("new local text".into());
+
+        media.set_clipboard(&mut desktop, "helper text".into());
+        assert_eq!(desktop.0, "helper text");
+
+        media.grants.send_modify(|grants| grants.clipboard = false);
+        media.set_clipboard(&mut desktop, "not granted".into());
+        assert_eq!(desktop.0, "helper text");
+    }
+
+    struct PasteObserver {
+        clipboard: Arc<Mutex<String>>,
+        pasted: mpsc::UnboundedSender<String>,
+        control_down: bool,
+    }
+
+    impl Desktop for PasteObserver {
+        fn capture(&mut self) -> Result<Frame> {
+            Ok(Frame {
+                width: 1,
+                height: 1,
+                rgba: vec![0, 0, 0, 255],
+            })
+        }
+
+        fn input(&mut self, input: Input) -> Result<()> {
+            match input {
+                Input::Key {
+                    key: Key::Control,
+                    down,
+                } => self.control_down = down,
+                Input::Key {
+                    key: Key::Letter('v'),
+                    down: true,
+                } if self.control_down => {
+                    self.pasted.send(self.clipboard.lock().unwrap().clone())?;
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+
+        fn release(&mut self) {
+            self.control_down = false;
+        }
+
+        fn clipboard(&mut self) -> Option<String> {
+            Some(self.clipboard.lock().unwrap().clone())
+        }
+
+        fn set_clipboard(&mut self, text: String) -> bool {
+            *self.clipboard.lock().unwrap() = text;
+            true
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clipboard_precedes_paste_over_a_live_boundary_connection() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let network = HostOptions {
+                relay: false,
+                bind_ip: Some("127.0.0.1".parse()?),
+                ..Default::default()
+            };
+            let desktop_clipboard = Arc::new(Mutex::new("نص سابق على الجهاز المستقبِل".into()));
+            let (pasted, mut observations) = mpsc::unbounded_channel();
+            let mut host = host(network.clone(), {
+                let clipboard = desktop_clipboard.clone();
+                move || {
+                    Ok(Box::new(PasteObserver {
+                        clipboard,
+                        pasted,
+                        control_down: false,
+                    }))
+                }
+            });
+            let ticket = loop {
+                match host
+                    .events
+                    .recv()
+                    .await
+                    .context("Host closed before invitation")?
+                {
+                    Event::Invitation(ticket) => break ticket,
+                    Event::Finished(error) => bail!("Host ended before invitation: {error:?}"),
+                    _ => {}
+                }
+            };
+            let helper = viewer_with_tools(ticket, "Clipboard test".into(), network, None);
+            loop {
+                match host
+                    .events
+                    .recv()
+                    .await
+                    .context("Host closed before approval")?
+                {
+                    Event::Approval {
+                        answer,
+                        separate_grants,
+                        ..
+                    } => {
+                        ensure!(separate_grants, "Helper did not negotiate clipboard grants");
+                        host.set_grants(Grants {
+                            clipboard: true,
+                            ..Default::default()
+                        });
+                        answer
+                            .send(Approval::Control)
+                            .map_err(|_| anyhow!("Helper disconnected"))?;
+                        break;
+                    }
+                    Event::Finished(error) => bail!("Host ended before approval: {error:?}"),
+                    _ => {}
+                }
+            }
+            let mut grants = helper.tools.subscribe();
+            grants.wait_for(|state| state.clipboard).await?;
+            let press_paste = |session: &Session| -> Result<()> {
+                for (key, down) in [
+                    (Key::Control, true),
+                    (Key::Letter('v'), true),
+                    (Key::Letter('v'), false),
+                    (Key::Control, false),
+                ] {
+                    session.input(Input::Key { key, down })?;
+                }
+                Ok(())
+            };
+
+            let local_text = "نص عربي\nBoundary clipboard ✓";
+            for paste in 1..=2 {
+                helper.send_clipboard(local_text.into()).await?;
+                press_paste(&helper)?;
+                let observed = observations
+                    .recv()
+                    .await
+                    .context("Receiving desktop stopped")?;
+                assert_eq!(
+                    observed, local_text,
+                    "paste {paste} used an outdated clipboard"
+                );
+                *desktop_clipboard.lock().unwrap() = "نسخة محلية جديدة".into();
+            }
+
+            host.set_grants(Grants::default());
+            grants.wait_for(|state| !state.clipboard).await?;
+            helper
+                .send_clipboard("Text without permission".into())
+                .await?;
+            press_paste(&helper)?;
+            assert_eq!(
+                observations.recv().await.as_deref(),
+                Some("نسخة محلية جديدة")
+            );
+            Ok(())
+        })
+        .await
+        .context("Loopback clipboard test timed out")?
     }
 }
 

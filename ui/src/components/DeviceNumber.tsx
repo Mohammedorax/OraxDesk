@@ -36,7 +36,7 @@ export function groupDigits(value: string): string {
   return value.replace(/(\d{3})(?=\d)/g, "$1 ");
 }
 
-export function DeviceNumber({ machineId }: { machineId: string }): ReactNode {
+export function DeviceNumber({ machineId, showNumber = true }: { machineId: string; showNumber?: boolean }): ReactNode {
   const { t } = useI18n();
   const [number, setNumber] = useState("");
   const [registration, setRegistration] = useState<
@@ -172,7 +172,7 @@ export function DeviceNumber({ machineId }: { machineId: string }): ReactNode {
 
   return (
     <div className="mt-2 rounded border border-subtle bg-inset/40 p-3">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      {showNumber && <div className="flex flex-wrap items-center justify-between gap-3">
         <span className="flex items-center gap-2 text-xs text-tertiary">
           <span
             aria-hidden="true"
@@ -226,8 +226,8 @@ export function DeviceNumber({ machineId }: { machineId: string }): ReactNode {
             {copied ? t("device.copied") : ""}
           </span>
         </div>
-      </div>
-      <p className="mt-1 text-xs text-secondary">{t("device.numberHint")}</p>
+      </div>}
+      {showNumber && <p className="mt-1 text-xs text-secondary">{t("device.numberHint")}</p>}
       <label className="mt-2 flex items-start gap-2 text-xs text-secondary">
         <input
           type="checkbox"

@@ -107,14 +107,16 @@ function isNotRegistered(error: unknown): boolean {
 export async function checkDeviceStatus(number: string): Promise<DeviceStatus> {
   if (!inTauri()) return "unchecked";
   try {
-    const origin = await registry.origin();
     const [view, record] = await Promise.all([
       safeInvoke<SupportView | null>("support_state", undefined, null),
-      registry.lookupNumber(origin, number),
+      registry.lookupNumber("", number),
     ]);
     if (record.revoked_at !== null) return "revoked";
     return view?.unattended.reachable === true ? "published" : "no-address";
   } catch (err) {
+    // The native lookup refuses revoked devices before returning a record.
+    const message = err instanceof Error ? err.message : String(err ?? "");
+    if (message.trim() === `device ${number} has been revoked`) return "revoked";
     return isNotRegistered(err) ? "not-registered" : "unknown";
   }
 }

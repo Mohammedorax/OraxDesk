@@ -1,10 +1,12 @@
 /** Preferences: sidebar-tabbed, every setting with a one-line description (PRD/11 §3.4). */
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { LanguageSwitch } from "../components/LanguageSwitch";
+import { IconSearch } from "../components/icons";
 import { UnlockVaultPrompt } from "../components/UnlockVaultPrompt";
 import { credentialBackendKey } from "../lib/credentials";
 import { AgentSettings } from "../components/AgentConnect";
 import { useSettings, type LocalCursor, type ThemeChoice } from "../state/SettingsContext";
+import { quickConnectShortcutLabel, toolbarShortcutLabel } from "../lib/connectionShortcuts";
 import { support, useSupport } from "../lib/support";
 import { ProxyCheck } from "../components/ProxyCheck";
 import { RegistryCheck } from "../components/RegistryCheck";
@@ -52,9 +54,6 @@ const TABS = [
   "General", "Appearance", "Connections", "Network", "Session", "Input", "Clipboard", "Security", "Agents", "Other",
 ] as const;
 type Tab = (typeof TABS)[number];
-
-/** Fixed order: the arrow keys walk this list, not whatever the DOM holds. */
-const THEME_CHOICES: readonly ThemeChoice[] = ["system", "light", "dark"];
 
 /**
  * The name of each tab, in the app's language.
@@ -264,11 +263,10 @@ export function Preferences({
   // and the live line the toggle below is about.
   const { plane } = useAgentActivity();
   const t = useT();
-  const lang = useLang();
-
-  const themeRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const tabs = tabsFor();
-  const windowsStartup = inTauri() && /Windows/i.test(navigator.userAgent);
+  const receiving = useSupport()?.unattended;
+  const windowsStartup = inTauri() && /Windows/i.test(navigator.userAgent) &&
+    receiving?.autostartAvailable !== false;
   const results = query.trim() ? findPreferences(query, t, windowsStartup) : [];
 
   useEffect(() => {
@@ -278,7 +276,8 @@ export function Preferences({
     if (!destination) return;
     const row = Array.from(section.querySelectorAll<HTMLElement>("[data-pref-label]"))
       .find((element) => element.dataset.prefLabel === destination);
-    const control = row?.querySelector<HTMLElement>('input:not(:disabled), select, button[tabindex="0"], button:not(:disabled)');
+    const control = row?.querySelector<HTMLElement>('button[tabindex="0"]:not(:disabled)') ??
+      row?.querySelector<HTMLElement>('input:not(:disabled), select:not(:disabled), button:not(:disabled)');
     (control && !control.matches(":disabled") ? control : section).focus();
     row?.scrollIntoView?.({ block: "nearest" });
   }, [destination, query, tab]);
@@ -302,12 +301,13 @@ export function Preferences({
   return (
     <>
       {!vaultPrompt && (
-      <Dialog title={t("prefs.title")} width={800} onClose={onClose} initialFocusSelector="#prefs-search">
-        <div className="mb-4 flex flex-wrap items-end gap-2">
-          <label className="min-w-0 flex-1 text-sm font-medium">
-            {t("prefs.search")}
-            <input id="prefs-search" type="search" className="field mt-1" value={query}
-              placeholder={t("prefs.searchPlaceholder")}
+      <Dialog title={t("prefs.title")} width={940} onClose={onClose} initialFocusSelector="#prefs-search"
+        headerContent={(
+          <label className="relative block w-full">
+            <span className="sr-only">{t("prefs.search")}</span>
+            <IconSearch size={16} className="pointer-events-none absolute start-2.5 top-1/2 -translate-y-1/2 text-tertiary" />
+            <input id="prefs-search" type="search" className="field preferences-search" value={query}
+              placeholder={t("prefs.search")}
               onChange={(event) => { setQuery(event.target.value); setDestination(null); }}
               onKeyDown={(event) => {
                 if (event.key === "Enter" && results[0]) {
@@ -316,7 +316,7 @@ export function Preferences({
                 }
               }} />
           </label>
-        </div>
+        )}>
         {query.trim() ? (
           <div className="max-h-[50dvh] space-y-2 overflow-y-auto">
             <p role="status" className="text-xs text-secondary">
@@ -326,7 +326,7 @@ export function Preferences({
               <ul className="space-y-1">
                 {results.map(({ tab: section, label }) => (
                   <li key={section + label}>
-                    <button type="button" className="w-full rounded-md border border-subtle px-3 py-2 text-start hover:bg-inset"
+                    <button type="button" className="w-full rounded-md border border-subtle px-3 py-2 text-start hover:border-strong hover:bg-inset"
                       onClick={() => openResult(section, label)}>
                       <span className="block text-sm font-medium">{label}</span>
                       <span className="text-xs text-secondary">{t(TAB_LABELS[section])}</span>
@@ -338,40 +338,44 @@ export function Preferences({
           </div>
         ) : (
         <div className="flex min-h-0 flex-col gap-3 min-[640px]:flex-row">
-        <nav className="flex shrink-0 flex-wrap gap-1 min-[640px]:w-36 min-[640px]:flex-col min-[640px]:border-e min-[640px]:pe-2" aria-label={t("prefs.sectionsAria")}>
+        <nav className="shrink-0 min-[640px]:w-40 min-[640px]:self-start" aria-label={t("prefs.sectionsAria")}>
+          <div className="min-[480px]:hidden">
+            <Select aria-label={t("prefs.sectionsAria")} value={tab} onChange={(event) => {
+              const next = tabs.find((id) => id === event.target.value);
+              if (next) { setTab(next); setDestination(null); }
+            }}>
+              {tabs.map((id) => <option key={id} value={id}>{t(TAB_LABELS[id])}</option>)}
+            </Select>
+          </div>
+          <div className="hidden flex-wrap gap-1 rounded-lg border border-subtle bg-inset p-1.5 min-[480px]:flex min-[640px]:flex-col">
           {tabs.map((id) => (
             <button
               key={id}
               type="button"
               aria-current={tab === id ? "true" : undefined}
               className={classNames(
-                "min-h-8 rounded-sm px-2.5 py-1.5 text-start text-sm",
-                tab === id ? "bg-accent/15 font-medium text-primary" : "text-secondary hover:bg-inset",
+                "min-h-8 rounded-md border px-2.5 py-1.5 text-start text-sm",
+                tab === id ? "border-accent/30 bg-accent/10 font-medium text-primary" : "border-transparent text-secondary hover:bg-surface",
               )}
               onClick={() => { setTab(id); setDestination(null); }}
             >
               {t(TAB_LABELS[id])}
             </button>
           ))}
+          </div>
         </nav>
         <div ref={panel} tabIndex={-1} role="region" aria-label={t(TAB_LABELS[tab])}
-          className="max-h-[50dvh] min-w-0 flex-1 space-y-5 overflow-y-auto p-2 outline-none">
+          className="max-h-[50dvh] min-w-0 flex-1 space-y-3 overflow-y-auto p-2 outline-none">
             <h3 className="text-base font-semibold">{t(TAB_LABELS[tab])}</h3>
             {tab === "General" ? (
               <>
-                <Toggle
-                  label={t("prefs.compactDensity")}
-                  description={t("prefs.compactDensityHint")}
-                  value={settings.compact}
-                  onChange={(v) => update({ compact: v })}
-                />
                 {/*
                   The brand and the About entry point, which used to lead the
                   library's top bar. The label is the same sentence the old
                   button carried, so nothing is reworded on the way in, and
                   the About dialog itself is opened by App.tsx, unchanged.
                 */}
-                <div className="flex items-center gap-3 border-t border-subtle pt-5">
+                <div data-pref-label={t("library.aboutAndHelp")} className="flex flex-wrap items-center gap-3 rounded-md border border-subtle p-3">
                   <img
                     src="/brand/icon-64.png"
                     alt=""
@@ -396,50 +400,72 @@ export function Preferences({
             ) : null}
             {tab === "Appearance" ? (
               <>
-                <div>
-                  <p className="text-sm font-medium text-primary">{t("prefs.theme")}</p>
-                  <p className="mb-2 text-xs text-tertiary">{t("prefs.themeHint")}</p>
-                  <div className="flex flex-wrap gap-2" role="radiogroup" aria-label={t("prefs.theme")}>
-                    {THEME_CHOICES.map((choice, i) => (
-                      <button
-                        key={choice}
-                        ref={(el) => {
-                          themeRefs.current[i] = el;
-                        }}
-                        type="button"
-                        role="radio"
-                        aria-checked={settings.theme === choice}
-                        tabIndex={settings.theme === choice ? 0 : -1}
-                        className={classNames(
-                          "rounded-md border px-4 py-2 text-sm capitalize",
-                          settings.theme === choice
-                            ? "border-accent bg-accent/10 font-medium text-primary"
-                            : "border-subtle text-secondary hover:border-strong",
-                        )}
-                        onClick={() => update({ theme: choice })}
-                        onKeyDown={(e) => {
-                          const next = radioMove(
-                            e.key,
-                            i,
-                            THEME_CHOICES.length,
-                            lang === "ar" ? "rtl" : "ltr",
-                          );
-                          if (next === null) return;
-                          e.preventDefault();
-                          update({ theme: THEME_CHOICES[next] });
-                          themeRefs.current[next]?.focus();
-                        }}
-                      >
-                        {choice === "system"
-                          ? t("prefs.themeSystem")
-                          : choice === "light"
-                            ? t("prefs.themeLight")
-                            : t("prefs.themeDark")}
-                      </button>
-                    ))}
-                  </div>
-                </div>
+                <Choice<ThemeChoice>
+                  label={t("prefs.theme")}
+                  description={t("prefs.themeHint")}
+                  value={settings.theme}
+                  options={[["system", t("prefs.themeSystem")], ["light", t("prefs.themeLight")], ["dark", t("prefs.themeDark")]]}
+                  onChange={(theme) => update({ theme })}
+                />
                 <LanguageSwitch />
+                <Toggle
+                  label={t("prefs.compactDensity")}
+                  description={t("prefs.compactDensityHint")}
+                  value={settings.compact}
+                  onChange={(v) => update({ compact: v })}
+                />
+                <SectionHeading>{t("prefs.sessionImage")}</SectionHeading>
+                <Choice
+                  label={t("host.scaling")}
+                  description={t("prefs.scalingHint")}
+                  value={viewDefaults.scalingMode}
+                  options={
+                    [
+                      ["aspect-fit", t("host.scalingAspectFit")],
+                      ["fit", t("host.scalingFit")],
+                      ["actual", t("host.scalingActual")],
+                      ["remote-resize", t("host.scalingRemoteResize")],
+                    ] as [ScalingMode, string][]
+                  }
+                  onChange={(scalingMode) => setViewDefaults({ scalingMode })}
+                />
+                <Choice
+                  label={t("host.quality")}
+                  description={t("prefs.qualityHint")}
+                  value={viewDefaults.quality}
+                  options={
+                    [
+                      ["auto", t("host.auto")],
+                      ["high", t("prefs.qualityHigh")],
+                      ["medium", t("prefs.qualityMedium")],
+                      ["low", t("prefs.qualityLow")],
+                      ["bw", t("host.qualityBw")],
+                    ] as [QualityPreset, string][]
+                  }
+                  onChange={(quality) => setViewDefaults({ quality })}
+                />
+                {viewDefaults.quality === "bw" ? (
+                  <Choice
+                    label={t("session.grayLevels")}
+                    description={t("prefs.grayLevelsHint")}
+                    value={String(viewDefaults.bwLevels)}
+                    options={[
+                      ["256", "256"],
+                      ["16", "16"],
+                      ["8", "8"],
+                      ["4", "4"],
+                      ["2", "2"],
+                      ["1", t("session.oneBit")],
+                    ]}
+                    onChange={(v) => setViewDefaults({ bwLevels: Number(v) })}
+                  />
+                ) : null}
+                <Toggle
+                  label={t("prefs.sharpenOnStop")}
+                  description={t("prefs.sharpenOnStopHint")}
+                  value={losslessRefresh}
+                  onChange={setLosslessRefresh}
+                />
               </>
             ) : null}
             {tab === "Connections" ? (
@@ -464,12 +490,6 @@ export function Preferences({
                   value={multipleSessions}
                   onChange={setMultipleSessions}
                 />
-                <Toggle
-                  label={t("prefs.sharpenOnStop")}
-                  description={t("prefs.sharpenOnStopHint")}
-                  value={losslessRefresh}
-                  onChange={setLosslessRefresh}
-                />
                 {/*
                   Defaults for new Remote Desktop hosts, not a switch that
                   reaches into existing ones. There is deliberately nothing
@@ -478,8 +498,8 @@ export function Preferences({
                   one bad server quietly lower the bar for every other one.
                 */}
                 <SectionHeading>{t("prefs.rdpDefaults")}</SectionHeading>
-                <label className="block">
-                  <span className="text-sm text-primary">{t("prefs.resolutionForNew")}</span>
+                <label data-pref-label={t("prefs.resolutionForNew")} className="preference-row block">
+                  <span className="text-sm font-medium text-primary">{t("prefs.resolutionForNew")}</span>
                   <span className="mt-0.5 block text-xs text-tertiary">
                     {t("prefs.resolutionForNewHint")}
                   </span>
@@ -548,51 +568,6 @@ export function Preferences({
                   </p>
                 </div>
 
-                <Choice
-                  label={t("host.scaling")}
-                  description={t("prefs.scalingHint")}
-                  value={viewDefaults.scalingMode}
-                  options={
-                    [
-                      ["aspect-fit", t("host.scalingAspectFit")],
-                      ["fit", t("host.scalingFit")],
-                      ["actual", t("host.scalingActual")],
-                      ["remote-resize", t("host.scalingRemoteResize")],
-                    ] as [ScalingMode, string][]
-                  }
-                  onChange={(scalingMode) => setViewDefaults({ scalingMode })}
-                />
-                <Choice
-                  label={t("host.quality")}
-                  description={t("prefs.qualityHint")}
-                  value={viewDefaults.quality}
-                  options={
-                    [
-                      ["auto", t("host.auto")],
-                      ["high", t("prefs.qualityHigh")],
-                      ["medium", t("prefs.qualityMedium")],
-                      ["low", t("prefs.qualityLow")],
-                      ["bw", t("host.qualityBw")],
-                    ] as [QualityPreset, string][]
-                  }
-                  onChange={(quality) => setViewDefaults({ quality })}
-                />
-                {viewDefaults.quality === "bw" ? (
-                  <Choice
-                    label={t("session.grayLevels")}
-                    description={t("prefs.grayLevelsHint")}
-                    value={String(viewDefaults.bwLevels)}
-                    options={[
-                      ["256", "256"],
-                      ["16", "16"],
-                      ["8", "8"],
-                      ["4", "4"],
-                      ["2", "2"],
-                      ["1", t("session.oneBit")],
-                    ]}
-                    onChange={(v) => setViewDefaults({ bwLevels: Number(v) })}
-                  />
-                ) : null}
                 <Toggle
                   label={t("prefs.viewOnly")}
                   description={t("prefs.viewOnlyHint")}
@@ -615,6 +590,18 @@ export function Preferences({
             ) : null}
             {tab === "Input" ? (
               <>
+                <Choice
+                  label={t("prefs.quickConnectShortcut")}
+                  value={settings.quickConnectShortcut}
+                  options={[["t", quickConnectShortcutLabel("t")], ["shift-j", quickConnectShortcutLabel("shift-j")]]}
+                  onChange={(quickConnectShortcut) => update({ quickConnectShortcut })}
+                />
+                <Choice
+                  label={t("prefs.sessionToolbarShortcut")}
+                  value={settings.sessionToolbarShortcut}
+                  options={[["shift-m", toolbarShortcutLabel("shift-m")], ["shift-b", toolbarShortcutLabel("shift-b")]]}
+                  onChange={(sessionToolbarShortcut) => update({ sessionToolbarShortcut })}
+                />
                 <Toggle
                   label={t("prefs.matchScroll")}
                   description={t("prefs.matchScrollHint")}
@@ -756,7 +743,7 @@ export function Preferences({
             */}
             {tab === "Other" && (
               <>
-                {windowsStartup && <WindowsStartup />}
+                {windowsStartup && <WindowsStartup enabled={receiving?.autostart} />}
                 <Toggle
                   label={t("prefs.showRunbooks")}
                   description={t("prefs.showRunbooksHint")}
@@ -833,7 +820,7 @@ function Choice<T extends string>({
   onChange,
 }: {
   label: string;
-  description: string;
+  description?: string;
   value: T;
   options: [T, string][];
   onChange: (value: T) => void;
@@ -841,10 +828,10 @@ function Choice<T extends string>({
   const lang = useLang();
   const refs = useRef<Array<HTMLButtonElement | null>>([]);
   return (
-    <div data-pref-label={label}>
+    <div data-pref-label={label} className="preference-row">
       <p className="text-sm font-medium text-primary">{label}</p>
-      <p className="mb-2 text-xs text-tertiary">{description}</p>
-      <div className="flex flex-wrap gap-2" role="radiogroup" aria-label={label}>
+      {description && <p className="text-xs text-tertiary">{description}</p>}
+      <div className="mt-2 flex flex-wrap gap-2" role="radiogroup" aria-label={label}>
         {options.map(([key, text], i) => (
           <button
             key={key}
@@ -855,12 +842,7 @@ function Choice<T extends string>({
             role="radio"
             aria-checked={value === key}
             tabIndex={value === key ? 0 : -1}
-            className={classNames(
-              "rounded-md border px-3.5 py-1.5 text-sm",
-              value === key
-                ? "border-accent bg-accent/10 font-medium text-primary"
-                : "border-subtle text-secondary hover:border-strong",
-            )}
+            className="preference-option"
             onClick={() => onChange(key)}
             onKeyDown={(e) => {
               const next = radioMove(e.key, i, options.length, lang === "ar" ? "rtl" : "ltr");
@@ -881,15 +863,15 @@ function Choice<T extends string>({
 /** A quiet divider heading for a group of related toggles. */
 function SectionHeading({ children }: { children: ReactNode }): ReactNode {
   return (
-    <p className="border-t border-subtle pt-4 text-2xs font-semibold uppercase tracking-wider text-tertiary">
+    <p data-pref-label={typeof children === "string" ? children : undefined}
+      className="border-t border-subtle pt-4 text-2xs font-semibold uppercase tracking-wider text-tertiary">
       {children}
     </p>
   );
 }
 
-function WindowsStartup() {
+function WindowsStartup({ enabled }: { enabled?: boolean }) {
   const t = useT();
-  const view = useSupport();
   const [pending, setPending] = useState(false);
   const [failed, setFailed] = useState(false);
 
@@ -910,8 +892,8 @@ function WindowsStartup() {
       <Toggle
         label={t("prefs.windowsStartup")}
         description={t("prefs.windowsStartupHint")}
-        value={view?.unattended.autostart ?? false}
-        disabled={!view || pending}
+        value={enabled ?? false}
+        disabled={enabled === undefined || pending}
         onChange={(enabled) => void change(enabled)}
       />
       {failed && <p role="alert" className="mt-2 text-xs text-secondary">{t("prefs.windowsStartupError")}</p>}
@@ -933,8 +915,8 @@ function Toggle({
   disabled?: boolean;
 }): ReactNode {
   return (
-    <label data-pref-label={label} className="flex items-start justify-between gap-6">
-      <span>
+    <label data-pref-label={label} className="preference-row flex items-center justify-between gap-3">
+      <span className="min-w-0">
         <span className="block text-sm font-medium text-primary">{label}</span>
         <span className="block text-xs text-tertiary">{description}</span>
       </span>
@@ -945,20 +927,15 @@ function Toggle({
         aria-label={label}
         disabled={disabled}
         className={classNames(
-          // p-0 matters: a <button> carries default padding, and the knob below
-          // is positioned from its *static* position, that padding was pushing
-          // the dot past the right edge of the track.
-          "relative mt-0.5 box-border h-5 w-9 shrink-0 rounded-pill p-0 transition-colors disabled:cursor-not-allowed disabled:opacity-50",
-          value ? "bg-accent" : "bg-inset border border-subtle",
+          "relative h-6 w-10 shrink-0 rounded-pill border p-0 transition-colors motion-reduce:transition-none disabled:cursor-not-allowed disabled:opacity-50",
+          value ? "border-accent bg-accent" : "border-strong bg-inset",
         )}
         onClick={() => onChange(!value)}
       >
         <span
           className={classNames(
-            // Anchored with an explicit left/top so the knob can never depend
-            // on inherited padding or the border the "off" state adds.
-            "absolute start-0.5 top-1/2 h-4 w-4 -translate-y-1/2 rounded-full bg-white shadow transition-transform",
-            value ? "translate-x-4" : "translate-x-0",
+            "absolute top-1/2 size-[1.125rem] -translate-y-1/2 rounded-full shadow transition-[inset-inline-start] motion-reduce:transition-none",
+            value ? "start-[1.125rem] bg-accent-fg" : "start-0.5 bg-secondary",
           )}
         />
       </button>

@@ -4,7 +4,7 @@ use anyhow::{anyhow, bail, ensure, Result};
 use boundary_session::{
     tools::{Client, Reply, Request},
     unattended::{self, SecretKey},
-    Button, Event, HostOptions, Input, Invitation, Key, Session,
+    Button, Event, Frame, HostOptions, Input, Invitation, Key, Session,
 };
 use parking_lot::Mutex;
 use remote_core::options::QualityPreset;
@@ -694,13 +694,7 @@ async fn drive(
                 let frame = session.frames.borrow_and_update().clone();
                 if let Some(frame) = frame {
                     frames_received += 1;
-                    let current = (frame.width as u16, frame.height as u16);
-                    if size != current {
-                        size = current;
-                        emit(events, SessionEvent::DesktopResize { width: size.0, height: size.1 }).await?;
-                    }
-                    let rect = Rect { x: 0, y: 0, width: size.0, height: size.1 };
-                    emit(events, SessionEvent::FramebufferUpdate { rects: vec![DecodedRect { rect, payload: RectPayload::Rgba(frame.rgba.clone().into()) }], damage: rect }).await?;
+                    present_frame(events, &mut size, &frame).await?;
                 }
             },
             command = commands.recv() => match command {
@@ -714,7 +708,13 @@ async fn drive(
                 Some(command @ (ClientCommand::Pointer { .. } | ClientCommand::Key { .. })) if allowed && !view_only => {
                     for event in input.translate(command, size) { session.input(event)?; }
                 }
-                Some(ClientCommand::ClipboardText(text)) => session.send_clipboard(text),
+                Some(ClientCommand::ClipboardText(text)) => session.send_clipboard(text).await?,
+                Some(ClientCommand::Refresh) if connected_at.is_some() => {
+                    let current = session.frames.borrow().clone();
+                    if let Some(frame) = current {
+                        present_frame(events, &mut size, &frame).await?;
+                    }
+                }
                 Some(ClientCommand::SetQuality(preset)) => {
                     *quality = preset;
                     set_screen_quality(session, preset);
@@ -737,6 +737,43 @@ async fn drive(
             }
         }
     }
+}
+
+async fn present_frame(
+    events: &mpsc::Sender<SessionEvent>,
+    size: &mut (u16, u16),
+    frame: &Frame,
+) -> Result<()> {
+    let current = (frame.width as u16, frame.height as u16);
+    if *size != current {
+        *size = current;
+        emit(
+            events,
+            SessionEvent::DesktopResize {
+                width: size.0,
+                height: size.1,
+            },
+        )
+        .await?;
+    }
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: size.0,
+        height: size.1,
+    };
+    emit(
+        events,
+        SessionEvent::FramebufferUpdate {
+            rects: vec![DecodedRect {
+                rect,
+                payload: RectPayload::Rgba(frame.rgba.clone().into()),
+            }],
+            damage: rect,
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 fn set_screen_quality(session: &Session, preset: QualityPreset) {
