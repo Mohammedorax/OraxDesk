@@ -16,6 +16,10 @@ on:
         description: Publish automatically after all platform builds pass
         type: boolean
         default: true
+      allow_unsigned_windows:
+        description: Allow packaging without Authenticode when a publisher certificate is unavailable
+        type: boolean
+        default: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -105,6 +109,7 @@ jobs:
     # Code sign Windows binaries on release tags.
     environment: ${{ github.ref_type == 'tag' && 'windows-signing' || '' }}
     env:
+      ALLOW_UNSIGNED_WINDOWS: ${{ inputs.allow_unsigned_windows }}
       CERTUM_CONFIGURED: ${{ github.ref_type == 'tag' && secrets.CERTUM_USERNAME != '' && secrets.CERTUM_TOTP_SECRET != '' }}
     strategy:
       fail-fast: false
@@ -112,9 +117,9 @@ jobs:
         include: ${{ fromJSON(needs.draft.outputs.targets) }}
 
     steps:
-      # A release tag ships a signed Windows build or nothing.
+      # A release tag requires Authenticode unless the operator opted out.
       - name: Require Windows signing for a release
-        if: runner.os == 'Windows' && github.ref_type == 'tag' && env.CERTUM_CONFIGURED != 'true'
+        if: runner.os == 'Windows' && github.ref_type == 'tag' && env.CERTUM_CONFIGURED != 'true' && !inputs.allow_unsigned_windows
         shell: bash
         run: |
           echo "::error::Windows signing is not configured, and a release must be signed."
@@ -607,12 +612,11 @@ jobs:
         shell: pwsh
         run: |
           if ($env:CERTUM_CONFIGURED -ne 'true') {
-            # A release tag never ships unsigned.
-            if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:ALLOW_UNSIGNED_WINDOWS -ne 'true') {
               Write-Host "::error::Windows signing is not configured, and a release must be signed."
               exit 1
             }
-            Write-Host "Not a release tag, so the Windows build is unsigned on purpose."
+            Write-Host "No Authenticode certificate was configured for this build."
             exit 0
           }
           # The bundler signs the app exe as it packs each installer and
