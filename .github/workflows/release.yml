@@ -138,7 +138,7 @@ jobs:
             libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf \
             libssl-dev libdbus-1-dev pkg-config libasound2-dev \
             libclang-dev libpipewire-0.3-dev libspa-0.2-dev libxdo-dev libxkbcommon-dev libgbm-dev \
-            libfuse2t64 rpm
+            libfuse2t64 rpm rpm2cpio cpio
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -420,9 +420,7 @@ jobs:
           # bundle directory sitting there makes shasum complain and skip it.
           rm -rf "dist/OraxDesk Support.app"
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            gh release upload "${GITHUB_REF_NAME}" \
-              "OraxDesk-Support-macOS.zip" \
-              "SHA256SUMS-OraxDesk-Support-macOS.txt" --clobber
+            gh release upload "${GITHUB_REF_NAME}" OraxDesk-Support-macOS.zip --clobber
           fi
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -464,7 +462,7 @@ jobs:
           (cd support && 7z a -tzip ../OraxDesk-Support-Windows.zip "OraxDesk Support.exe")
           sha256sum OraxDesk-Support-Windows.zip | tee SHA256SUMS-OraxDesk-Support-Windows.txt
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            gh release upload "${GITHUB_REF_NAME}" OraxDesk-Support-Windows.zip SHA256SUMS-OraxDesk-Support-Windows.txt --clobber
+            gh release upload "${GITHUB_REF_NAME}" OraxDesk-Support-Windows.zip --clobber
           fi
 
       - name: Upload the Windows OraxDesk Support artifact
@@ -593,9 +591,14 @@ jobs:
           dpkg-deb --extract "${deb[0]}" "$linux_root"
           test -x "$linux_root/usr/bin/deskvncviewer"
           "$linux_root/usr/bin/dvv" version
-          rpm -qpl "${rpm[0]}" > "$linux_root/rpm-contents"
-          grep -Eq '/deskvncviewer$' "$linux_root/rpm-contents"
-          grep -Eq '/dvv$' "$linux_root/rpm-contents"
+          rpm_package="$PWD/${rpm[0]}"
+          rpm_root="$(mktemp -d)"
+          (
+            cd "$rpm_root"
+            rpm2cpio "$rpm_package" | cpio -id --quiet --no-absolute-filenames
+            test -x usr/bin/deskvncviewer
+            usr/bin/dvv version
+          )
           image="$PWD/${appimage[0]}"
           chmod +x "$image"
           cd "$linux_root"
@@ -705,7 +708,7 @@ jobs:
           tar -C support -czf OraxDesk-Support-Linux-x86_64.tar.gz deskvnc-support
           sha256sum OraxDesk-Support-Linux-x86_64.tar.gz | tee SHA256SUMS-OraxDesk-Support-Linux.txt
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            gh release upload "${GITHUB_REF_NAME}" OraxDesk-Support-Linux-x86_64.tar.gz SHA256SUMS-OraxDesk-Support-Linux.txt --clobber
+            gh release upload "${GITHUB_REF_NAME}" OraxDesk-Support-Linux-x86_64.tar.gz --clobber
           fi
 
       - uses: actions/upload-artifact@v4

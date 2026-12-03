@@ -102,18 +102,20 @@ export function Sidebar({
 
   return (
     <>
-    <div className="flex w-56 shrink-0 flex-col border-e border-subtle bg-surface/60">
+    <div className="flex min-h-0 w-[clamp(8rem,40vw,14rem)] shrink-0 flex-col border-e border-subtle bg-surface/60">
     <nav
       className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto px-2.5 py-3"
       aria-label={translate("common.librarySections")}
     >
-      <SidebarRow
-        icon={<IconZap size={16} />}
-        label={translate("common.nearby")}
-        count={nearbyCount}
-        active={selection.kind === "nearby"}
-        onClick={() => onSelect({ kind: "nearby" })}
-      />
+      {(settings.showNearby || nearbyCount > 0) && (
+        <SidebarRow
+          icon={<IconZap size={16} />}
+          label={translate("common.nearby")}
+          count={nearbyCount}
+          active={selection.kind === "nearby"}
+          onClick={() => onSelect({ kind: "nearby" })}
+        />
+      )}
       {/* Also the "take these out of their group" target: dropping a
           selection on the unfiltered list is the natural way to say it. */}
       <SidebarRow
@@ -163,17 +165,10 @@ export function Sidebar({
         )}
       </Section>
 
-      {/* Tags are managed in the host editor and the selection menu; the
-          sidebar no longer carries a second, competing tag list. */}
-
-      {/*
-        The quiet corner: the two places a person goes to configure rather than
-        to connect. Agent settings used to be a third row here, opening a
-        dialog from the library; that put the switch for the plane in front of
-        the machines and duplicated a settings page. It lives in
-        Preferences → AI now, which is the only way in.
-      */}
-      <div className="mt-auto pt-2">
+    </nav>
+    {/* Keep settings and support reachable when the groups take more room than the window. */}
+    <div className="shrink-0 border-t border-subtle">
+      <div className="space-y-1 px-2.5 py-2">
         {settings.showRunbooks && <SidebarRow
           icon={<IconTerminal size={16} />}
           label={translate("common.runbooks")}
@@ -188,18 +183,12 @@ export function Sidebar({
         />
         {actions ? <div className="mt-1 flex items-center gap-2 px-2">{actions}</div> : null}
       </div>
-    </nav>
-    {/*
-      The support footer stays OUTSIDE the scrolling section list. With many
-      expanded groups (or a short window) the rows scroll, but Help and the
-      inbox remain reachable without hunting for them — the reason they were
-      moved off the toolbar in the first place.
-    */}
     {footer ? (
-      <div className="flex shrink-0 flex-col gap-2 border-t border-subtle bg-surface/60 px-2.5 py-2 [&>button]:w-full [&>button]:justify-center">
+      <div className="flex flex-col gap-2 border-t border-subtle px-2.5 py-2 [&>button]:w-full [&>button]:justify-center">
         {footer}
       </div>
     ) : null}
+    </div>
     </div>
     {settings.showRunbooks && runbooksOpen ? <RunbooksDialog onClose={() => setRunbooksOpen(false)} /> : null}
     </>

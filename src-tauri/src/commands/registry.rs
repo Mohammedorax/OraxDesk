@@ -28,6 +28,7 @@ use crate::state::AppState;
 
 /// The setting the registry origin is stored under.
 const REGISTRY_ORIGIN_KEY: &str = "registry_origin";
+static REGISTRY_ORIGIN_WRITE: parking_lot::Mutex<()> = parking_lot::const_mutex(());
 
 /// The registry this build talks to when the person has not chosen another
 /// one and the environment has not fixed one for the deployment.
@@ -160,20 +161,28 @@ pub fn configured_url() -> Option<String> {
 /// The environment wins, because a deployment that fixes it for everybody
 /// should not have it overridden by a setting made on one machine. Otherwise
 /// it is the stored one, and the webview cannot move it.
-async fn stored_origin(state: &AppState) -> Result<Option<String>, String> {
+fn read_origin(store: &vnc_store::Store) -> vnc_store::Result<Option<String>> {
     if let Some(url) = configured_url() {
         return Ok(Some(url));
     }
-    let store = state.store.clone();
-    let stored = super::blocking(move || store.get_setting(REGISTRY_ORIGIN_KEY))
-        .await
-        .map(|value| {
-            value
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-        })
-        .map_err(|error| error.to_string())?;
+    let stored = store
+        .get_setting(REGISTRY_ORIGIN_KEY)?
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
     Ok(stored.or_else(|| Some(DEFAULT_REGISTRY_URL.to_string())))
+}
+
+async fn stored_origin(state: &AppState) -> Result<Option<String>, String> {
+    let store = state.store.clone();
+    super::blocking(move || read_origin(&store)).await
+}
+
+pub(super) fn initialize_helper_directory(state: &AppState) {
+    let _write = REGISTRY_ORIGIN_WRITE.lock();
+    match read_origin(&state.store) {
+        Ok(url) => state.protocols.boundary.set_directory(url),
+        Err(error) => tracing::warn!(%error, "could not initialize the Boundary address directory"),
+    }
 }
 
 /// The origin this computer talks to, for a caller that only needs the URL.
@@ -195,9 +204,8 @@ pub async fn helper_directory_url(state: &AppState) -> Option<String> {
 
 /// The origin a command is allowed to use.
 ///
-/// The named origin must be the one the app has, and it must be named at
-/// all: a call that says nothing is refused rather than quietly sent
-/// somewhere the app did not choose.
+/// An empty name uses the effective origin chosen by the app. An explicit
+/// URL must match that origin.
 async fn origin(state: &AppState, named: &str) -> Result<String, String> {
     let chosen = stored_origin(state).await?;
     let Some(chosen) = chosen else {
@@ -225,28 +233,21 @@ pub async fn registry_set_origin(state: State<'_, AppState>, url: String) -> Res
         return Err("the registry origin is fixed by this deployment".into());
     }
     let url = url.trim().to_string();
-    if url.is_empty() {
-        let store = state.store.clone();
-        let result = super::blocking(move || store.set_setting(REGISTRY_ORIGIN_KEY, ""))
-            .await
-            .map_err(|error| error.to_string());
-        // Clear the address directory too, so saved-machine lookups do not
-        // keep querying a registry this computer no longer uses.
-        state.protocols.boundary.set_directory(None);
-        return result;
-    }
-    // Validated the same way every other origin is, so a stored origin is
-    // one the client can actually use.
-    Client::new(&url).map_err(|error| error.to_string())?;
+    let directory = if url.is_empty() {
+        DEFAULT_REGISTRY_URL.to_string()
+    } else {
+        Client::new(&url).map_err(|error| error.to_string())?;
+        url.clone()
+    };
     let store = state.store.clone();
-    let stored = url.clone();
-    let result = super::blocking(move || store.set_setting(REGISTRY_ORIGIN_KEY, &stored))
-        .await
-        .map_err(|error| error.to_string());
-    // The number is resolved here, so the address is looked up here: both
-    // halves of a by-number connection must read the same directory.
-    state.protocols.boundary.set_directory(Some(url));
-    result
+    let boundary = state.protocols.boundary.clone();
+    super::blocking(move || {
+        let _write = REGISTRY_ORIGIN_WRITE.lock();
+        store.set_setting(REGISTRY_ORIGIN_KEY, &url)?;
+        boundary.set_directory(Some(directory));
+        Ok::<_, vnc_store::Error>(())
+    })
+    .await
 }
 
 /// Resolve a code through a known registry origin. Used by the connect path so

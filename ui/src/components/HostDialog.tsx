@@ -294,6 +294,7 @@ export function HostDialog({
   existingHosts,
   onSave,
   onClose,
+  withinHelpCenter = false,
 }: {
   draft: HostDraft;
   groups: HostGroup[];
@@ -301,6 +302,7 @@ export function HostDialog({
   existingHosts: HostProfile[];
   onSave: (draft: HostDraft) => void | Promise<void>;
   onClose: () => void;
+  withinHelpCenter?: boolean;
 }): ReactNode {
   const t = useT();
   const lang = useLang();
@@ -547,7 +549,7 @@ export function HostDialog({
 
   return (
     <Dialog
-      title={d.isNew ? t("host.new") : t("host.edit")}
+      title={t(withinHelpCenter ? "helpCenter.title" : d.isNew ? "host.new" : "host.edit")}
       onClose={() => {
         if (!saving) onClose();
       }}
@@ -560,6 +562,7 @@ export function HostDialog({
           submit();
         }}
       >
+        {withinHelpCenter && <h3 className="text-sm font-semibold text-primary">{t("library.addManually")}</h3>}
         {duplicate ? (
           <div className="rounded-md border border-warning/40 bg-warning-subtle p-3 text-xs text-warning" role="status">
             <p>{t("host.duplicateWarning", { name: duplicate.friendlyName })}</p>
@@ -637,7 +640,7 @@ export function HostDialog({
           </div>
         </Field>
 
-        <div className={isBoundary ? "grid grid-cols-1 gap-3" : "grid grid-cols-[1fr_120px] gap-3"}>
+        <div className={isBoundary ? "grid gap-3" : "grid gap-3 min-[480px]:grid-cols-[minmax(0,1fr)_8rem]"}>
           <Field
             label={isBoundary ? t("host.computerId") : t("host.address")}
             required
@@ -1157,7 +1160,10 @@ export function HostDialog({
           </details>
         ) : null}
 
-        <div className="flex justify-end gap-2.5 pt-1">
+        <div className={classNames(
+          "flex justify-end gap-2.5",
+          withinHelpCenter ? "sticky bottom-0 z-10 -mx-5 -mb-5 flex-wrap border-t border-subtle bg-surface px-5 py-3" : "pt-1",
+        )}>
           {/*
             What is wrong, in words, when there is something wrong. The
             button used to be grey with no reason at all, and the reasons that
@@ -1170,10 +1176,10 @@ export function HostDialog({
             </p>
           ) : null}
           <button type="button" className="btn-secondary" onClick={onClose} disabled={saving}>
-            {t("host.cancel")}
+            {t(withinHelpCenter ? "helpCenter.back" : "host.cancel")}
           </button>
           <button type="submit" className="btn-primary" disabled={saving}>
-            {saving ? t("host.saving") : d.isNew ? t("host.add") : t("host.saveChanges")}
+            {t(saving ? "host.saving" : withinHelpCenter ? "helpCenter.add" : d.isNew ? "host.add" : "host.saveChanges")}
           </button>
         </div>
       </form>

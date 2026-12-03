@@ -12,19 +12,15 @@ export function LanguageSwitch(): ReactNode {
       type="button"
       aria-pressed={lang === value}
       onClick={() => setLang(value)}
-      className={`px-3 py-1.5 text-sm ${
-        lang === value
-          ? "bg-accent text-accent-fg"
-          : "border border-subtle text-primary hover:bg-inset"
-      }`}
+      className="preference-option"
     >
       {label}
     </button>
   );
   return (
-    <div data-pref-label={t("app.language")} className="flex flex-wrap items-center justify-between gap-3 border-t border-subtle pt-4">
-      <span className="text-sm text-secondary">{t("app.language")}</span>
-      <div role="group" aria-label={t("app.language")} className="flex overflow-hidden rounded">
+    <div data-pref-label={t("app.language")} className="preference-row flex flex-wrap items-center justify-between gap-2">
+      <span className="text-sm font-medium text-primary">{t("app.language")}</span>
+      <div role="group" aria-label={t("app.language")} className="flex flex-wrap gap-2">
         {option("ar", t("app.arabic"))}
         {option("en", t("app.english"))}
       </div>

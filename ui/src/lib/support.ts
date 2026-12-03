@@ -8,6 +8,7 @@
  * Rust when the main window starts.
  */
 import { useEffect, useState } from "react";
+import type { MessageKey } from "./i18n";
 import { mustInvoke, safeInvoke, safeListen } from "./tauri";
 
 /**
@@ -84,16 +85,32 @@ export interface SupportView {
     reachable: boolean;
     machineId: string;
     autostart: boolean;
+    autostartAvailable?: boolean;
     helpers: PairedHelper[];
     hasPassword: boolean;
     minPassword: number;
     message: string;
     error: boolean;
+    failureReason?: "receiver-busy" | "no-display";
     /** Every helper connected unattended right now. */
     active: { id: number; name: string; control: boolean; tools: boolean; grants: BoundaryGrants; activity: string[]; clipboardTooLong?: boolean }[];
     /** A helper that is not paired asking to come in by this computer's ID. */
     ask: { name: string; peer: string; tools: boolean; separateGrants: boolean } | null;
   };
+}
+
+export function unattendedIssue(
+  state: SupportView["unattended"] | undefined,
+): { label: MessageKey; detail: MessageKey; recoverable: boolean } | null {
+  if (!state?.error) return null;
+  switch (state.failureReason) {
+    case "receiver-busy":
+      return { label: "device.receivingElsewhere", detail: "device.receivingElsewhereHint", recoverable: true };
+    case "no-display":
+      return { label: "device.receivingUnavailable", detail: "device.receivingNoDisplay", recoverable: false };
+    default:
+      return { label: "device.receivingUnavailable", detail: "device.receivingErrorHint", recoverable: false };
+  }
 }
 
 export const SUPPORT_EVENT = "support://state";
@@ -195,18 +212,17 @@ export function rememberedRegistryUrl(): string {
  * the field; the commands check against the app's, so a compromised webview
  * cannot point the signed calls somewhere else.
  *
- * It returns a promise because the app's copy has to be stored BEFORE the
- * call that uses it, and a fire-and-forget would be a race.
+ * Store the native setting before updating the webview cache so rejected
+ * overrides never appear to have been applied.
  */
-export function rememberRegistryUrl(url: string): Promise<void> {
+export async function rememberRegistryUrl(url: string): Promise<void> {
+  const target = url.trim();
+  await setRegistryOrigin(target);
   try {
-    localStorage.setItem(REGISTRY_URL_KEY, url.trim());
+    localStorage.setItem(REGISTRY_URL_KEY, target);
   } catch {
-    // Blocked storage: the setting lasts until OraxDesk quits.
+    // The app already saved the setting.
   }
-  return setRegistryOrigin(url.trim())
-    .then(() => undefined)
-    .catch(() => undefined);
 }
 
 export interface RegistryHealth {

@@ -25,11 +25,11 @@ import { SupportOverlay } from "./components/SupportOverlay";
 import { ToastShelf } from "./components/primitives";
 import { panes } from "./lib/layout";
 import { tNow, useT } from "./lib/i18n";
-import { inTauri, openAboutLink, safeListen } from "./lib/tauri";
+import { inTauri, mustInvoke, openAboutLink, safeListen } from "./lib/tauri";
 import { syncSessionMenu } from "./lib/menuSync";
 import { PREF_HIDE_TOOLBAR, readToolbarHidden, writeBoolPref } from "./lib/prefs";
 import { installContextMenuSuppressor } from "./lib/contextMenu";
-import { checkDailyUpdate } from "./lib/updater";
+import { checkDailyUpdate, UPDATE_RETRY_MS } from "./lib/updater";
 import { useSessionMenuVisibility } from "./hooks/useSessionMenuVisibility";
 
 const Library = lazy(() =>
@@ -183,6 +183,7 @@ function MainShell(): ReactNode {
     activeId,
     activeTab,
     close,
+    removeSessionPane,
     closePane,
     select,
     selectRelative,
@@ -196,6 +197,19 @@ function MainShell(): ReactNode {
     cycleFocus,
     evenOut,
   } = useTabs();
+  const undocking = useRef(new Set<string>());
+  const undock = useCallback(async (sessionId: string, title: string) => {
+    if (undocking.current.has(sessionId)) return;
+    undocking.current.add(sessionId);
+    try {
+      await mustInvoke("undock_session", { sessionId, title });
+      removeSessionPane(sessionId);
+    } catch {
+      push("warning", t("session.undockFailed"));
+    } finally {
+      undocking.current.delete(sessionId);
+    }
+  }, [push, removeSessionPane, t]);
   useSessionMenuVisibility(activeId !== null);
   useEffect(() => {
     if (!inTauri()) return;
@@ -213,14 +227,16 @@ function MainShell(): ReactNode {
       }).catch(() => undefined);
     };
     const start = window.setTimeout(() => { started = true; check(); }, 3000);
-    const timer = window.setInterval(check, 60 * 60 * 1000);
+    const timer = window.setInterval(check, UPDATE_RETRY_MS);
     const resume = () => { if (started) check(); };
     window.addEventListener("focus", resume);
+    window.addEventListener("online", resume);
     return () => {
       active = false;
       window.clearTimeout(start);
       window.clearInterval(timer);
       window.removeEventListener("focus", resume);
+      window.removeEventListener("online", resume);
     };
   }, [push]);
   const { driving } = useAgentActivity();
@@ -520,6 +536,7 @@ function MainShell(): ReactNode {
             activeId={activeId}
             onSelect={select}
             onClose={close}
+            onUndock={inTauri() ? undock : undefined}
             onSelectRelative={selectRelative}
             drivenTabIds={drivenTabIds}
           />

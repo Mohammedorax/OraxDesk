@@ -882,11 +882,10 @@ fn forward_events(
     sessions: Arc<Mutex<HashMap<String, SessionEntry>>>,
     creds_ctx: CredentialSaveCtx,
     session_id: String,
-    window_label: String,
+    view: Arc<Mutex<crate::session_view::SessionView>>,
     endpoint: SessionEndpoint,
     facts: Arc<Mutex<crate::state::SessionFacts>>,
     mut rx: mpsc::Receiver<SessionEvent>,
-    channel: Channel<InvokeResponseBody>,
 ) {
     tauri::async_runtime::spawn(async move {
         // Two facts this task remembers across events, because the pure
@@ -905,11 +904,6 @@ fn forward_events(
         // farewell — or worse, take out a REPLACEMENT that registered the
         // same id in the meantime.
         let mut retired = false;
-        // Set once the frame channel has actually FAILED to send (dead
-        // webview), not when its queue merely backed up: from then on encoding
-        // frames is work for a reader that no longer exists. See the
-        // FramebufferUpdate arm below.
-        let mut frame_channel_dead = false;
         loop {
             let Some(event) = rx.recv().await else {
                 // The session task has ended and dropped its sender.
@@ -1060,9 +1054,8 @@ fn forward_events(
                 let now = (packet.sample_rate, packet.channels);
                 if audio_format != Some(now) {
                     audio_format = Some(now);
-                    let _ = app.emit_to(
-                        &window_label,
-                        "session://event",
+                    view.lock().emit(
+                        &app,
                         serde_json::json!({
                             "sessionId": session_id,
                             "type": "audio-format",
@@ -1122,13 +1115,14 @@ fn forward_events(
                     // stop encoding for it — while the decode and the agent
                     // feed above keep running, because the agent plane is not
                     // the webview and must not stop perceiving.
-                    if !frame_channel_dead {
+                    let mut view = view.lock();
+                    if !view.frame_channel_dead {
                         match framing::send_frame(rects, &damage, |bytes| {
-                            channel.send(InvokeResponseBody::Raw(bytes))
+                            view.channel.send(InvokeResponseBody::Raw(bytes))
                         }) {
                             Err(e) => {
                                 tracing::warn!(session = %session_id, "frame channel send failed: {e}");
-                                frame_channel_dead = true;
+                                view.frame_channel_dead = true;
                             }
                             Ok(len) if protocol_trace_enabled() => {
                                 tracing::info!(bytes = len, "frame -> webview");
@@ -1140,7 +1134,7 @@ fn forward_events(
                 SessionEvent::CursorUpdate(shape) => {
                     // Binary too (msg_type 2), cursor pixels are RGBA blobs.
                     let bytes = framing::encode_cursor(&shape);
-                    if let Err(e) = channel.send(InvokeResponseBody::Raw(bytes)) {
+                    if let Err(e) = view.lock().send_cursor(bytes) {
                         tracing::warn!(session = %session_id, "cursor channel send failed: {e}");
                     }
                 }
@@ -1153,8 +1147,7 @@ fn forward_events(
                 SessionEvent::Protocol(ProtocolEvent::Ssh(
                     remote_core::events::SshEvent::Output(data),
                 )) => {
-                    let bytes = framing::encode_pty(framing::PTY_STREAM_OUTPUT, &data);
-                    if let Err(e) = channel.send(InvokeResponseBody::Raw(bytes)) {
+                    if let Err(e) = view.lock().send_pty(framing::PTY_STREAM_OUTPUT, &data) {
                         tracing::warn!(session = %session_id, "pty channel send failed: {e}");
                     }
                 }
@@ -1168,8 +1161,7 @@ fn forward_events(
                 SessionEvent::Protocol(ProtocolEvent::Ssh(
                     remote_core::events::SshEvent::ResetTerminal(data),
                 )) => {
-                    let bytes = framing::encode_pty(framing::PTY_STREAM_RESET, &data);
-                    if let Err(e) = channel.send(InvokeResponseBody::Raw(bytes)) {
+                    if let Err(e) = view.lock().send_pty(framing::PTY_STREAM_RESET, &data) {
                         tracing::warn!(session = %session_id, "pty reset send failed: {e}");
                     }
                 }
@@ -1190,13 +1182,13 @@ fn forward_events(
                 }
                 other => {
                     if let Some(payload) = event_json(&session_id, &other) {
-                        let _ = app.emit_to(&window_label, "session://event", payload);
+                        view.lock().emit(&app, payload);
                     }
                 }
             }
             if terminal && !retired {
                 retired = true;
-                retire_session(&app, &sessions, &creds_ctx, &session_id, &window_label);
+                retire_session(&app, &sessions, &creds_ctx, &session_id);
             }
         }
         // A driver that ended WITHOUT a terminal state (a panic took the
@@ -1204,7 +1196,7 @@ fn forward_events(
         // used: the event stream draining. Everything below is skipped when
         // the terminal state already did it.
         if !retired {
-            retire_session(&app, &sessions, &creds_ctx, &session_id, &window_label);
+            retire_session(&app, &sessions, &creds_ctx, &session_id);
         }
     });
 }
@@ -1236,12 +1228,23 @@ fn retire_session(
     sessions: &Arc<Mutex<HashMap<String, SessionEntry>>>,
     creds_ctx: &CredentialSaveCtx,
     session_id: &str,
-    window_label: &str,
 ) {
+    let retired = sessions.lock().get(session_id).map(|entry| {
+        // A driver can exit without a terminal event. Fence handoffs before
+        // announcing retirement, even if the last protocol state was live.
+        let mut facts = entry.facts.lock();
+        if matches!(facts.state, SessionState::Connected) {
+            facts.state = SessionState::Idle;
+        }
+        if let Some(view) = &entry.view {
+            view.lock().cancel_handoff();
+        }
+        (entry.window_label.clone(), entry.started_at)
+    });
     // No more input can be queued for this session, so its ordering gate
     // goes with it; a call numbered for a dead session is admitted and
     // then fails on the missing channel, which is the right answer.
-    input_orders().lock().remove(session_id);
+    input_orders().lock().retain(|(id, _), _| id != session_id);
 
     // Any credential the user asked to remember but that never reached
     // `Connected` dies here, unwritten.
@@ -1254,10 +1257,6 @@ fn retire_session(
     if let Some(app_state) = app.try_state::<AppState>() {
         app_state.pending_prompts.lock().remove(session_id);
     }
-    let started_at = sessions
-        .lock()
-        .get(session_id)
-        .map(|entry| entry.started_at);
     // An attachment must not outlive the session it attached to: the id
     // would otherwise still read as agent driven in a pane, and a later
     // session that happened to reuse it would inherit somebody else's
@@ -1269,18 +1268,21 @@ fn retire_session(
             serde_json::json!({ "type": "detached", "sessionId": session_id }),
         );
     }
-    let duration_s = started_at
-        .map(|started| started.elapsed().as_secs())
+    let duration_s = retired
+        .as_ref()
+        .map(|(_, started_at)| started_at.elapsed().as_secs())
         .unwrap_or(0);
-    let _ = app.emit_to(
-        window_label,
-        "session://event",
-        serde_json::json!({
-            "sessionId": session_id,
-            "type": "ended",
-            "durationS": duration_s,
-        }),
-    );
+    if let Some((window_label, _)) = retired {
+        let _ = app.emit_to(
+            &window_label,
+            "session://event",
+            serde_json::json!({
+                "sessionId": session_id,
+                "type": "ended",
+                "durationS": duration_s,
+            }),
+        );
+    }
     let _ = app.emit(
         SESSIONS_EVENT,
         serde_json::json!({ "type": "ended", "sessionId": session_id }),
@@ -1529,7 +1531,7 @@ pub async fn connect_session(
     // exists" whenever it was pressed before the previous session had finished
     // unwinding, which is essentially always: the UI shows the terminal state
     // the moment it asks for the disconnect.
-    reap_existing_session(&state, &id).await?;
+    reap_existing_session(&state, &id, window.label()).await?;
 
     // The profile is read once, up front, because the protocol comes out of
     // it and the protocol decides the shape of everything below.
@@ -1896,6 +1898,10 @@ pub async fn connect_session(
         .map_err(|e| e.to_string())?;
 
     let window_label = window.label().to_string();
+    let view = Arc::new(Mutex::new(crate::session_view::SessionView::new(
+        window_label.clone(),
+        on_event,
+    )));
     let facts = Arc::new(Mutex::new(crate::state::SessionFacts {
         audio_muted: audio_muted == Some(true),
         ..Default::default()
@@ -1913,6 +1919,7 @@ pub async fn connect_session(
             thumbnails: Default::default(),
             last_pointer_mask: Arc::new(std::sync::atomic::AtomicI32::new(-1)),
             facts: facts.clone(),
+            view: Some(view.clone()),
         },
     );
     // The window has stopped "opening", from here the registry entry above is
@@ -1942,7 +1949,7 @@ pub async fn connect_session(
             prompts: state.pending_prompts.clone(),
         },
         id.clone(),
-        window_label,
+        view,
         SessionEndpoint {
             profile_id,
             address,
@@ -1951,7 +1958,6 @@ pub async fn connect_session(
         },
         facts,
         event_rx,
-        on_event,
     );
     Ok(SessionConnectOutcome::Started { session_id: id })
 }
@@ -2062,12 +2068,19 @@ const REAP_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 /// `exec` task still holding a sender clone for the length of a remote
 /// command (`timeout + 15 s`) no longer expires this budget under a
 /// Reconnect click. Ok(()) means the slot is free.
-async fn reap_existing_session(state: &AppState, id: &str) -> Result<(), String> {
+async fn reap_existing_session(
+    state: &AppState,
+    id: &str,
+    window_label: &str,
+) -> Result<(), String> {
     {
         let sessions = state.sessions.lock();
         let Some(entry) = sessions.get(id) else {
             return Ok(());
         };
+        if entry.window_label != window_label {
+            return Err("session belongs to a different viewer".into());
+        }
         tracing::info!(session = %id, "replacing a previous session with the same id");
         entry.handle.shutdown();
     }
@@ -2086,7 +2099,7 @@ async fn reap_existing_session(state: &AppState, id: &str) -> Result<(), String>
 
 /// Ask a session to close cleanly (RFB-level close, then task shutdown).
 ///
-/// `try_send` first, and a forced shutdown after a short grace: a command
+/// `try_reserve` first, and a forced shutdown after a short grace: a command
 /// channel that is FULL (input queued faster than the loop drains it, or a
 /// loop parked in a blocking call) would otherwise hold this command open
 /// indefinitely, and the caller — a tab closing, a window going away — has
@@ -2099,25 +2112,35 @@ pub async fn disconnect_session(
     session_id: String,
 ) -> Result<(), String> {
     let sender = state.command_sender(&session_id, window.label())?;
-    match sender.try_send(ClientCommand::Disconnect) {
-        Ok(()) => return Ok(()),
-        Err(tokio::sync::mpsc::error::TrySendError::Full(command)) => {
+    let permit = match sender.try_reserve() {
+        Ok(permit) => Some(permit),
+        Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {
             // Full, not gone. Give the loop a moment to make room, then stop
             // waiting on it: the entry is reaped either way.
             // A timeout, a closed channel and a refused send all end the same
             // way here: stop waiting and let the reaping below decide. Only a
             // delivered command returns early.
-            if let Ok(Ok(())) =
-                tokio::time::timeout(std::time::Duration::from_millis(250), sender.send(command))
-                    .await
-            {
-                return Ok(());
-            }
+            tokio::time::timeout(std::time::Duration::from_millis(250), sender.reserve())
+                .await
+                .ok()
+                .and_then(Result::ok)
         }
         // Closed: the command loop is already gone, force-cancel below.
-        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => None,
+    };
+    if let Some(permit) = permit {
+        return commit_viewer_command(
+            &state,
+            &session_id,
+            window.label(),
+            &sender,
+            permit,
+            ClientCommand::Disconnect,
+        );
     }
-    if let Some(entry) = state.sessions.lock().get(&session_id) {
+    if let Some(entry) = state.sessions.lock().get(&session_id).filter(|entry| {
+        entry.window_label == window.label() && entry.handle.commands.same_channel(&sender)
+    }) {
         entry.handle.shutdown();
     }
     Ok(())
@@ -2306,11 +2329,12 @@ impl InputOrder {
     }
 }
 
-/// Per-session gates, by session id. Created on a session's first numbered
-/// call and removed when the session is reaped, alongside its other state.
-fn input_orders() -> &'static Mutex<HashMap<String, Arc<InputOrder>>> {
-    static ORDERS: std::sync::OnceLock<Mutex<HashMap<String, Arc<InputOrder>>>> =
-        std::sync::OnceLock::new();
+/// Each viewer starts its sequence at one. The gates for both viewers are
+/// removed when the session is reaped.
+type InputOrders = Mutex<HashMap<(String, String), Arc<InputOrder>>>;
+
+fn input_orders() -> &'static InputOrders {
+    static ORDERS: std::sync::OnceLock<InputOrders> = std::sync::OnceLock::new();
     ORDERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -2473,11 +2497,12 @@ pub async fn send_input(
     // deliberately not in this set: the webview sends it on blur and on
     // sequence gaps, which say nothing about who is driving.
     let human_took_over = human_took_over(&commands);
+    let (sender, last_pointer_mask) = state.command_channel(&session_id, window.label())?;
 
     let order = seq.map(|_| {
         input_orders()
             .lock()
-            .entry(session_id.clone())
+            .entry((session_id.clone(), window.label().to_string()))
             .or_insert_with(|| Arc::new(InputOrder::new()))
             .clone()
     });
@@ -2536,20 +2561,7 @@ pub async fn send_input(
         _ => None,
     };
 
-    let (sender, last_pointer_mask) = match state.command_channel(&session_id, window.label()) {
-        Ok(channel) => channel,
-        Err(error) => {
-            // The session is gone, so the order that was just created for it
-            // is never cleaned up by the session's own teardown. It is
-            // removed here, or every input sent to a session that had
-            // already gone leaves an entry behind for the life of the
-            // process.
-            if seq.is_some() {
-                input_orders().lock().remove(&session_id);
-            }
-            return Err(error);
-        }
-    };
+    state.command_sender(&session_id, window.label())?;
     if human_took_over {
         // `revoke` answers `None` when nothing is attached to this session, so
         // the ordinary human-driven session pays one map lookup per batch and
@@ -2569,18 +2581,30 @@ pub async fn send_input(
         } else {
             false
         };
-        if motion_only {
+        let permit = if motion_only {
             // Pure motion repeating the last-seen button mask: stale, safe to
             // shed under backpressure instead of blocking the invoke.
-            if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) = sender.try_send(command)
-            {
-                return Err("session is no longer running".into());
+            match sender.try_reserve() {
+                Ok(permit) => permit,
+                Err(tokio::sync::mpsc::error::TrySendError::Full(())) => continue,
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => {
+                    return Err("session is no longer running".into());
+                }
             }
-        } else if sender.send(command).await.is_err() {
-            // Key events, and pointer events that change the button mask, must
-            // never be lost: this awaits room in the queue instead.
-            return Err("session is no longer running".into());
-        }
+        } else {
+            sender
+                .reserve()
+                .await
+                .map_err(|_| "session is no longer running")?
+        };
+        commit_viewer_command(
+            &state,
+            &session_id,
+            window.label(),
+            &sender,
+            permit,
+            command,
+        )?;
     }
     Ok(())
 }
@@ -3572,6 +3596,7 @@ pub async fn open_session_window(
         name: &name,
         protocol: kind,
         focus: !quiet,
+        handoff: false,
     };
     state.note_opening_window(&id, key, windows::session_label(&id), boundary_password);
     if let Err(e) = windows::open_session_window(&app, &params, &name) {
@@ -3584,6 +3609,173 @@ pub async fn open_session_window(
         target: SessionTarget::Window,
         params: None,
     })
+}
+
+/// Open a hidden viewer. The tab keeps ownership unless the new webview
+/// subscribes and attaches before the deadline.
+#[tauri::command]
+pub async fn undock_session(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    session_id: String,
+    title: String,
+) -> Result<(), String> {
+    validate_session_id(&session_id)?;
+    let target = windows::session_label(&session_id);
+    if window.label() != windows::MAIN_WINDOW_LABEL || app.get_webview_window(&target).is_some() {
+        return Err("session cannot be moved from this window".into());
+    }
+    let (profile_id, address, port, protocol, view, ready, terminal_ready) = {
+        let sessions = state.sessions.lock();
+        let entry = sessions
+            .get(&session_id)
+            .filter(|entry| entry.window_label == window.label())
+            .ok_or("session is no longer available")?;
+        let protocol = entry.protocol();
+        if !matches!(entry.facts.lock().state, SessionState::Connected) {
+            return Err("only connected sessions can be moved".into());
+        }
+        let view = entry.view.as_ref().ok_or("session has no viewer")?;
+        let mut guard = view.lock();
+        if guard.handoff.is_some() {
+            return Err("session is already being moved".into());
+        }
+        let terminal_ready = if protocol == vnc_core::ProtocolKind::Ssh {
+            Some(
+                guard
+                    .begin_terminal_checkpoint()
+                    .map_err(|err| err.to_string())?,
+            )
+        } else {
+            None
+        };
+        let (signal, ready) = tokio::sync::oneshot::channel();
+        guard.handoff = Some(signal);
+        (
+            entry.profile_id.clone(),
+            entry.address.clone(),
+            entry.port,
+            protocol,
+            view.clone(),
+            ready,
+            terminal_ready,
+        )
+    };
+    if let Some(terminal_ready) = terminal_ready {
+        if !matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), terminal_ready).await,
+            Ok(Ok(()))
+        ) {
+            view.lock().cancel_handoff();
+            return Err("terminal checkpoint was not received".into());
+        }
+    }
+    let params = windows::SessionWindowParams {
+        session_id: &session_id,
+        profile_id: profile_id.as_deref(),
+        address: &address,
+        port,
+        name: &title,
+        protocol,
+        focus: false,
+        handoff: true,
+    };
+    let detached = match windows::open_session_window(&app, &params, &title) {
+        Ok(detached) => detached,
+        Err(error) => {
+            view.lock().cancel_handoff();
+            return Err(error.to_string());
+        }
+    };
+    if !matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(15), ready).await,
+        Ok(Ok(()))
+    ) {
+        // Recheck under the same lock as attach: a successful attachment at
+        // the deadline wins, and therefore must not be closed by timeout.
+        let mut view = view.lock();
+        if view.label != target {
+            view.cancel_handoff();
+            drop(view);
+            let _ = detached.destroy();
+            return Err("the new viewer did not attach".into());
+        }
+    }
+    windows::focus_session_window(&app, &target);
+    Ok(())
+}
+
+/// The destination already has its event listener and binary channel ready.
+#[tauri::command]
+pub async fn attach_session_view(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    session_id: String,
+    on_event: Channel<InvokeResponseBody>,
+) -> Result<SessionConnectOutcome, String> {
+    validate_session_id(&session_id)?;
+    let target = windows::session_label(&session_id);
+    if window.label() != target {
+        return Err("invalid session viewer".into());
+    }
+    let mut sessions = state.sessions.lock();
+    let entry = sessions
+        .get_mut(&session_id)
+        .filter(|entry| entry.window_label == windows::MAIN_WINDOW_LABEL)
+        .ok_or("session is no longer available")?;
+    let mut facts = entry.facts.lock();
+    if !matches!(facts.state, SessionState::Connected) {
+        return Err("session is no longer connected".into());
+    }
+    let view = entry.view.as_ref().ok_or("session has no viewer")?;
+    let mut view = view.lock();
+    if view.handoff.is_none() {
+        return Err("no viewer handoff is pending".into());
+    }
+    let sender = entry.handle.commands.clone();
+    if entry.protocol() == vnc_core::ProtocolKind::Ssh {
+        if let Err(error) = view.restore_terminal(&on_event) {
+            view.cancel_handoff();
+            return Err(error);
+        }
+    } else {
+        sender
+            .try_reserve()
+            .map_err(|_| "session is busy")?
+            .send(ClientCommand::ReleaseAllKeys);
+    }
+    let signal = view.handoff.take().ok_or("viewer handoff expired")?;
+    facts.presentation_visible = true;
+    entry.last_pointer_mask = Arc::new(std::sync::atomic::AtomicI32::new(-1));
+    entry.window_label.clone_from(&target);
+    view.adopt(&app, target, on_event);
+    let _ = signal.send(());
+    Ok(SessionConnectOutcome::Started { session_id })
+}
+
+/// Complete the capture requested over the source viewer's PTY channel.
+#[tauri::command]
+pub fn submit_terminal_checkpoint(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    session_id: String,
+    checkpoint_id: String,
+    cols: u16,
+    rows: u16,
+    content: String,
+) -> Result<(), String> {
+    let sessions = state.sessions.lock();
+    let view = sessions
+        .get(&session_id)
+        .filter(|entry| entry.window_label == window.label())
+        .and_then(|entry| entry.view.as_ref())
+        .ok_or("session is no longer available")?;
+    let result = view
+        .lock()
+        .checkpoint_terminal(&checkpoint_id, cols, rows, content);
+    result
 }
 
 /// Give up a session id that was claimed but never connected.
@@ -3629,17 +3821,38 @@ pub async fn fullscreen_session(
     windows::set_fullscreen_on_monitor(&window, monitor_index, fullscreen)
 }
 
-async fn send_command(
+pub(crate) async fn send_command(
     state: &AppState,
     session_id: &str,
     window_label: &str,
     command: ClientCommand,
 ) -> Result<(), String> {
     let sender = state.command_sender(session_id, window_label)?;
-    sender
-        .send(command)
+    let permit = sender
+        .reserve()
         .await
-        .map_err(|_| "session is no longer running".to_string())
+        .map_err(|_| "session is no longer running".to_string())?;
+    commit_viewer_command(state, session_id, window_label, &sender, permit, command)
+}
+
+/// Reserving can wait for the driver. Recheck the owner when the command is
+/// committed, while holding the same lock that moves the view.
+fn commit_viewer_command(
+    state: &AppState,
+    session_id: &str,
+    window_label: &str,
+    sender: &mpsc::Sender<ClientCommand>,
+    permit: mpsc::Permit<'_, ClientCommand>,
+    command: ClientCommand,
+) -> Result<(), String> {
+    let sessions = state.sessions.lock();
+    if !sessions.get(session_id).is_some_and(|entry| {
+        entry.window_label == window_label && entry.handle.commands.same_channel(sender)
+    }) {
+        return Err(format!("unknown session: {session_id}"));
+    }
+    permit.send(command);
+    Ok(())
 }
 
 /// Forget every trusted key pin for an endpoint.

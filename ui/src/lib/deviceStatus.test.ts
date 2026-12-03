@@ -1,6 +1,14 @@
-import { describe, expect, it } from "vitest";
-import { DEVICE_STATUSES, DEVICE_TONE_CLASS, deviceStatusLook } from "./deviceStatus";
+import { describe, expect, it, vi } from "vitest";
+import { DEVICE_STATUSES, DEVICE_TONE_CLASS, checkDeviceStatus, deviceStatusLook } from "./deviceStatus";
 import { translatorFor } from "./i18n";
+
+const lookupNumber = vi.hoisted(() => vi.fn());
+vi.mock("./tauri", async (original) => ({
+  ...(await original<typeof import("./tauri")>()), inTauri: () => true, safeInvoke: async () => null,
+}));
+vi.mock("./support", async (original) => ({
+  ...(await original<typeof import("./support")>()), registry: { lookupNumber },
+}));
 
 /**
  * The identity card is one of the few places the app makes a claim about a
@@ -37,5 +45,15 @@ describe("the identity card's status", () => {
     for (const status of DEVICE_STATUSES) {
       expect(en(deviceStatusLook(status).labelKey).toLowerCase()).not.toMatch(/online|offline/);
     }
+  });
+
+  it.each([
+    ["device 123456789 has been revoked", "revoked"],
+    ["404 not_found", "not-registered"],
+    ["connection timed out", "unknown"],
+  ])("distinguishes the native registry error %s using the configured default", async (error, status) => {
+    lookupNumber.mockRejectedValueOnce(error);
+    await expect(checkDeviceStatus("123456789")).resolves.toBe(status);
+    expect(lookupNumber).toHaveBeenLastCalledWith("", "123456789");
   });
 });

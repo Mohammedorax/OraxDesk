@@ -6,6 +6,8 @@ import { useT, type MessageKey } from "../lib/i18n";
 import { openAboutLink, safeInvoke, writeClipboard } from "../lib/tauri";
 import { classNames, fullscreenHint, modKeyLabel } from "../lib/util";
 import { useToasts } from "../state/ToastContext";
+import { useSettings } from "../state/SettingsContext";
+import { quickConnectShortcutLabel, toolbarShortcutLabel } from "../lib/connectionShortcuts";
 import { canCheckUpdates, checkForUpdate } from "../lib/updater";
 
 export const AUTHOR_NAME = "psmux";
@@ -116,6 +118,7 @@ export function About({ onClose, allowUpdateCheck = false }: {
   allowUpdateCheck?: boolean;
 }): ReactNode {
   const t = useT();
+  const { settings } = useSettings();
   const { push } = useToasts();
   const [tab, setTab] = useState<Tab>("About");
   const info = useAboutInfo();
@@ -336,7 +339,8 @@ export function About({ onClose, allowUpdateCheck = false }: {
               {SHORTCUTS.map(([keys, what]) => (
                 <div key={keys} className="flex items-baseline gap-2">
                   <dt className="shrink-0 rounded-sm bg-inset px-1.5 py-0.5 font-mono text-xs text-primary">
-                    {keys}
+                    {what === "about.shortcut.quickConnect" ? quickConnectShortcutLabel(settings.quickConnectShortcut)
+                      : what === "about.shortcut.toolbar" ? toolbarShortcutLabel(settings.sessionToolbarShortcut) : keys}
                   </dt>
                   <dd className="text-secondary">{t(what)}</dd>
                 </div>

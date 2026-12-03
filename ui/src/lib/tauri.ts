@@ -434,7 +434,7 @@ export async function openExternal(url: string): Promise<void> {
  *
  * Kept beside `openAboutLink` rather than in the screen so the browser-dev
  * fallback and the packaged path name the same place. The Rust side has the
- * same two constants (`menu.rs`), which is what the command opens: the
+ * same destinations, which is what the command opens: the
  * webview names a target, never a URL.
  */
 export const CONTACT_URL = "https://github.com/psmux";
@@ -446,7 +446,7 @@ export const PROJECT_URL = "https://github.com/Mohammedorax/OraxDesk";
  * The opener plugin is scoped (in the capabilities) to the macOS settings
  * pane, so `openExternal` cannot open an https URL from inside the packaged
  * app, which is why the About buttons used to do nothing at all. The shell
- * owns the two URLs and the caller names which one, so this adds no
+ * owns the URLs and the caller names which one, so this adds no
  * "open anything" surface.
  */
 export function openAboutLink(target: "project" | "contact" | "releases"): Promise<void> {
@@ -649,6 +649,10 @@ export function filesUpload(
   destinationName?: string,
 ): Promise<string[]> {
   return mustInvoke<string[]>("files_upload", { sessionId, localPaths, remoteDir, resumeTransferId, destinationName });
+}
+
+export function filesClipboardPaths(sessionId: string): Promise<string[]> {
+  return mustInvoke<string[]>("files_clipboard_paths", { sessionId });
 }
 
 export function filesDownload(

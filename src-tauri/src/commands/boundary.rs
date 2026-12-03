@@ -36,14 +36,7 @@ pub fn install(app: &AppHandle, data_dir: &std::path::Path) {
     // default one), so the address is looked for in the same directory —
     // otherwise a machine that published only there is registered and
     // unreachable at once.
-    let directory_app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let Some(state) = directory_app.try_state::<AppState>() else {
-            return;
-        };
-        let url = crate::commands::registry::helper_directory_url(&state).await;
-        state.protocols.boundary.set_directory(url);
-    });
+    super::registry::initialize_helper_directory(&state);
 }
 
 /// Paired-computer saves run one at a time.
@@ -99,6 +92,7 @@ pub async fn connect_boundary(
     invitation: String,
     helper_name: String,
     code_service: Option<String>,
+    as_tab: Option<bool>,
 ) -> Result<super::session::SessionWindowOutcome, String> {
     let invitation = if invitation.trim().starts_with("boundary1:") {
         invitation
@@ -141,7 +135,7 @@ pub async fn connect_boundary(
         Some("Boundary support".into()),
         Some("boundary".into()),
         Some(true),
-        Some(false),
+        as_tab,
         None,
         None,
     )

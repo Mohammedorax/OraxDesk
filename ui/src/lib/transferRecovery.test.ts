@@ -28,6 +28,14 @@ describe("transfer recovery", () => {
     expect(readRecovery(key)).toEqual([]);
   });
 
+  it("restores quick transfers for the same authenticated peer without crossing profiles", () => {
+    const key = recoveryKey(null, "peer-one");
+    updateRecovery(key, undefined, record);
+    expect(readRecovery(recoveryKey(null, "peer-one"))).toEqual([record]);
+    expect(readRecovery(recoveryKey(null, "peer-two"))).toEqual([]);
+    expect(readRecovery(recoveryKey("saved-machine", "peer-one"))).toEqual([]);
+  });
+
   it("automatically retries an interruption once on a fresh authorized connection", () => {
     expect(canAutoResume(true, 3, 4, undefined, false, true)).toBe(true);
     expect(canAutoResume(true, 3, 3, undefined, false, true)).toBe(false);

@@ -44,6 +44,10 @@ const AUTOSTART: autostart::Entry = autostart::Entry {
     file: "deskvnc",
 };
 
+pub(crate) fn owns_autostart(app: &AppHandle) -> bool {
+    app.config().identifier == "com.deskvncviewer.desktop"
+}
+
 pub(crate) fn migrate_autostart() {
     let _ = autostart::migrate(AUTOSTART, "DeskVNC");
 }
@@ -170,7 +174,9 @@ struct Model {
     reachable: bool,
     message: String,
     message_error: bool,
+    failure_reason: Option<UnattendedFailure>,
     autostart: bool,
+    autostart_available: bool,
     last_start: Option<Instant>,
 }
 
@@ -236,13 +242,22 @@ struct UnattendedView {
     reachable: bool,
     machine_id: String,
     autostart: bool,
+    autostart_available: bool,
     helpers: Vec<unattended::Helper>,
     has_password: bool,
     min_password: usize,
     message: String,
     error: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure_reason: Option<UnattendedFailure>,
     active: Vec<ActiveView>,
     ask: Option<PendingView>,
+}
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum UnattendedFailure {
+    ReceiverBusy,
+    NoDisplay,
 }
 #[derive(Serialize)]
 struct ActiveView {
@@ -263,7 +278,7 @@ fn keep(activity: &mut Vec<String>, line: String) {
 }
 
 impl Model {
-    fn new() -> Self {
+    fn new(autostart_available: bool) -> Self {
         let (displays, status, error) = match boundary_platform::displays() {
             Ok(displays) => (displays, "Ready".to_string(), false),
             Err(error) => (vec![], format!("Could not list displays: {error:#}"), true),
@@ -313,7 +328,9 @@ impl Model {
             reachable: false,
             message: String::new(),
             message_error: false,
-            autostart: autostart::enabled(AUTOSTART),
+            failure_reason: None,
+            autostart: autostart_available && autostart::enabled(AUTOSTART),
+            autostart_available,
             last_start: None,
         };
         match load_unattended() {
@@ -331,10 +348,12 @@ impl Model {
     fn fail(&mut self, message: String) {
         self.message = message;
         self.message_error = true;
+        self.failure_reason = None;
     }
     fn say(&mut self, message: impl Into<String>) {
         self.message = message.into();
         self.message_error = false;
+        self.failure_reason = None;
     }
 
     // ---- attended ----
@@ -547,12 +566,14 @@ impl Model {
         // The primary display: nobody is there to pick another.
         let Some(display) = self.displays.first().map(|d| d.id) else {
             self.fail("No display found to share unattended".into());
+            self.failure_reason = Some(UnattendedFailure::NoDisplay);
             return;
         };
         match boundary_provision::platform::claim_unattended() {
             Ok(Some(claim)) => self.claim = Some(claim),
             Ok(None) => {
                 self.fail("OraxDesk Support on this computer is already answering unattended connections. OraxDesk takes over when it quits".into());
+                self.failure_reason = Some(UnattendedFailure::ReceiverBusy);
                 return;
             }
             Err(error) => {
@@ -716,10 +737,12 @@ impl Model {
                         self.message =
                             "Unattended access is on. Paired helpers can connect any time".into();
                         self.message_error = false;
+                        self.failure_reason = None;
                     }
                     Notice::Status(status) => {
                         self.message = status;
                         self.message_error = false;
+                        self.failure_reason = None;
                     }
                     Notice::Connected {
                         name,
@@ -765,6 +788,7 @@ impl Model {
                     Notice::Refused { name, reason, .. } => {
                         self.message = format!("Turned away {name}: {reason}");
                         self.message_error = false;
+                        self.failure_reason = None;
                     }
                     Notice::Finished(result) => finished = Some(result),
                 }
@@ -873,11 +897,13 @@ impl Model {
                 reachable: self.reachable,
                 machine_id: self.machine.clone(),
                 autostart: self.autostart,
+                autostart_available: self.autostart_available,
                 helpers: self.access.helpers.clone(),
                 has_password: self.access.has_password(),
                 min_password: MIN_PASSWORD,
                 message: self.message.clone(),
                 error: self.message_error,
+                failure_reason: self.failure_reason,
                 active: self
                     .active
                     .iter()
@@ -960,7 +986,7 @@ impl Support {
 /// switched it on, starts on the first poll.
 pub fn install(app: &AppHandle) {
     let support = Arc::new(Support {
-        model: Mutex::new(Model::new()),
+        model: Mutex::new(Model::new(owns_autostart(app))),
         sent: Mutex::new(serde_json::Value::Null),
     });
     app.manage(support.clone());
@@ -1237,6 +1263,9 @@ pub async fn support_set_autostart(
     support: Shared<'_>,
     enabled: bool,
 ) -> Result<(), String> {
+    if !owns_autostart(&app) {
+        return Err("Startup is only managed by the primary OraxDesk installation".into());
+    }
     // The registry write is a child process and a wait for it, so it runs off
     // the runtime's worker and OUTSIDE the model lock. The lock is what the
     // support view is rebuilt under, every 150 ms, so holding it across a
@@ -1448,7 +1477,7 @@ mod tests {
     #[ignore]
     async fn a_helper_is_approved_runs_a_command_and_is_stopped() {
         use boundary_session::tools::{Reply, Request};
-        let mut model = Model::new();
+        let mut model = Model::new(false);
         // Loopback only: no relay, no code service, nothing leaves this
         // computer. `options` does not validate, so loopback is allowed here.
         model.network = Profile::Private {

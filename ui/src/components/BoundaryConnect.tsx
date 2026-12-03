@@ -1,15 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import { BoundaryProviderSetup } from "./BoundaryProviderSetup";
 import { Dialog } from "./primitives";
-import { mustInvoke, openSessionWindow, readClipboard, safeListen, type OpenSessionOptions } from "../lib/tauri";
+import { mustInvoke, openSessionWindow, readClipboard, safeListen, type OpenSessionOptions, type SessionWindowOutcome } from "../lib/tauri";
 import { rememberRegistryUrl, rememberedRegistryUrl, registry } from "../lib/support";
 import { diagnose } from "../lib/diagnose";
 import { isLocalOffline } from "../hooks/useLocalOffline";
 import {
   helpCodeFromText,
   classifyBoundaryTarget,
+  deviceNumberFromHelpTarget,
   isLegacyInvitation,
-  normalizeDeviceNumber,
   registryErrorKind,
 } from "../lib/help";
 import { describeError } from "../lib/util";
@@ -73,22 +73,26 @@ function rememberedName(fallback: string): string {
   }
 }
 
+export interface BoundaryConnectProps {
+  variant?: "toolbar" | "hero";
+  acceptDeepLinks?: boolean;
+  autoOpen?: boolean;
+  onClosed?: () => void;
+  openMachine?: (options: OpenSessionOptions, title: string) => Promise<unknown>;
+  openInvitationTab?: (outcome: SessionWindowOutcome) => void;
+  /** Render only the form, for the unified help screen. No button, no dialog. */
+  embedded?: boolean;
+}
+
 export function BoundaryConnect({
   variant = "toolbar",
   acceptDeepLinks = true,
   autoOpen = false,
   onClosed,
   openMachine = openSessionWindow,
+  openInvitationTab,
   embedded = false,
-}: {
-  variant?: "toolbar" | "hero";
-  acceptDeepLinks?: boolean;
-  autoOpen?: boolean;
-  onClosed?: () => void;
-  openMachine?: (options: OpenSessionOptions, title: string) => Promise<unknown>;
-  /** Render only the form, for the unified help screen. No button, no dialog. */
-  embedded?: boolean;
-} = {}) {
+}: BoundaryConnectProps = {}) {
   const { t } = useI18n();
   const { hosts, saveHost } = useHosts();
   const [open, setOpen] = useState(autoOpen);
@@ -107,17 +111,17 @@ export function BoundaryConnect({
   const submitting = useRef(false);
   const registryEdited = useRef(false);
   const mode = classifyBoundaryTarget(target);
-  const number = normalizeDeviceNumber(target);
+  const number = deviceNumberFromHelpTarget(target);
   const needsRegistry = number !== null || (mode === "invite" && !isLegacyInvitation(target));
 
   useEffect(() => {
-    if (!open) return;
+    if (!open && !embedded) return;
     let alive = true;
     void registry.origin().then((url) => {
       if (alive && url && !registryEdited.current) setRegistryUrl(url);
     }).catch(() => undefined);
     return () => { alive = false; };
-  }, [open]);
+  }, [embedded, open]);
 
   useEffect(() => {
     if (!acceptDeepLinks) return;
@@ -156,11 +160,9 @@ export function BoundaryConnect({
 
   async function submit() {
     if (submitting.current || !mode) return;
-    const url = registryUrl.trim();
-    if (needsRegistry && !url) {
-      setError(t("support.numberNeedsRegistry"));
-      return;
-    }
+    // An empty URL asks the native command to use the effective registry.
+    // The preview field can still be loading when the person submits.
+    const url = registryEdited.current ? registryUrl.trim() : "";
     if (mode === "machine" && usePassword && !password) {
       setError(t("support.enterSessionPassword"));
       return;
@@ -175,17 +177,19 @@ export function BoundaryConnect({
       } catch {
         // The current connection does not depend on local storage.
       }
-      if (needsRegistry) await rememberRegistryUrl(url);
+      if (needsRegistry && url) await rememberRegistryUrl(url);
       if (mode === "invite") {
         let invitation = target.trim();
         if (!isLegacyInvitation(invitation)) {
           invitation = await registry.resolveCode(url, helpCodeFromText(invitation));
         }
-        await mustInvoke("connect_boundary", {
+        const outcome = await mustInvoke<SessionWindowOutcome>("connect_boundary", {
           invitation,
           helperName,
           codeService: codeService.trim() || null,
+          asTab: openInvitationTab !== undefined,
         });
+        if (outcome?.target === "tab") openInvitationTab?.(outcome);
       } else {
         const address = number === null ? target.trim().toLowerCase() : (await registry.lookupNumber(url, number)).id;
         const title = machineName.trim() || number || t("support.defaultMachineName");
@@ -204,6 +208,7 @@ export function BoundaryConnect({
     } catch (err) {
       const kind = registryErrorKind(err);
       if (kind === "clock") setError(t("support.hostClock"));
+      else if (kind === "revoked") setError(t("support.numberRevoked"));
       else if (kind === "notFound") setError(t(mode === "machine" ? "support.numberNotRegistered" : "support.codeInvalid"));
       else if (kind === "network") {
         const diagnosis = diagnose(describeError(err));
@@ -265,7 +270,7 @@ export function BoundaryConnect({
                   )}
                 </div>
               )}
-              <details className="rounded-md border border-subtle px-3 py-2 text-sm" open={advancedOpen || (needsRegistry && !registryUrl.trim())} onToggle={(e) => setAdvancedOpen(e.currentTarget.open)}>
+              <details className="rounded-md border border-subtle px-3 py-2 text-sm" open={advancedOpen} onToggle={(e) => setAdvancedOpen(e.currentTarget.open)}>
                 <summary className="cursor-pointer text-secondary">{t("support.advanced")}</summary>
                 <div className="mt-3 grid gap-3">
                   <label>{t("support.registryUrl")}

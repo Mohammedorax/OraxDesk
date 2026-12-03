@@ -32,9 +32,11 @@
 // A local build is always for the host, and the host triple is what `rustc`
 // reports.
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import { copyFileSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -65,21 +67,42 @@ if (triple.includes("apple-darwin") && existsSync(universal)) {
   process.exit(0);
 }
 
+// CI stages a debug build before invoking the workspace checks directly.
+const profile = process.argv.includes("--debug") ? "debug" : "release";
+
 // The host sidecar is ALWAYS refreshed. A sidecar that was already staged used
 // to be left alone, and that shipped a stale binary: the file stayed from the
 // previous release while `target/release/dvv` was rebuilt, so the installer
 // carried last version's sidecar next to this version's app. The build is
 // incremental, so refreshing costs nothing when the sidecar is already current.
-const source = join(root, "target", "release", `dvv${extension}`);
-execFileSync("cargo", ["build", "--release", "-p", "dvv"], {
+const args = ["build", "--locked", "-p", "dvv", "--bin", "dvv", "--message-format=json-render-diagnostics"];
+if (profile === "release") args.push("--release");
+const build = spawn("cargo", args, {
   cwd: root,
-  stdio: "inherit",
+  stdio: ["ignore", "pipe", "inherit"],
 });
-if (!existsSync(source)) {
-  throw new Error(
-    `the sidecar was not built: ${source} does not exist.\n` +
-      `Run "cargo build --release -p dvv" and try again.`,
-  );
+const output = createInterface({ input: build.stdout });
+let source;
+const [[exitCode, signal]] = await Promise.all([
+  once(build, "close"),
+  (async () => {
+    for await (const line of output) {
+      if (!line.startsWith("{")) {
+        console.log(line);
+        continue;
+      }
+      const artifact = JSON.parse(line);
+      if (artifact.reason === "compiler-artifact" && artifact.target.name === "dvv" && artifact.executable) {
+        source = artifact.executable;
+      }
+    }
+  })(),
+]);
+if (exitCode !== 0) {
+  throw new Error(`dvv build failed (${signal ?? exitCode})`);
+}
+if (!source || !existsSync(source)) {
+  throw new Error("Cargo did not produce a dvv executable for staging.");
 }
 mkdirSync(dirname(staged), { recursive: true });
 copyFileSync(source, staged);

@@ -1,24 +1,24 @@
+import { normalizeArabicSearch } from "./util";
 import type { MessageKey, Translate } from "./i18n";
 
 const INDEX = {
-  General: ["prefs.tabGeneral", "library.livePreviews", "prefs.compactDensity", "library.aboutAndHelp"],
-  Appearance: ["prefs.tabAppearance", "prefs.theme", "app.language"],
+  Appearance: ["prefs.tabAppearance", "prefs.theme", "app.language", "prefs.compactDensity", "prefs.sessionImage",
+    "host.scaling", "host.quality", "prefs.sharpenOnStop"],
   Connections: ["prefs.tabConnections", "prefs.tabsInOneWindow", "prefs.multipleTabs", "prefs.multipleWindows",
-    "prefs.sharpenOnStop", "prefs.rdpDefaults", "prefs.resolutionForNew", "prefs.playRemoteSound", "prefs.shareClipboardRdp"],
+    "prefs.rdpDefaults", "prefs.resolutionForNew", "prefs.playRemoteSound", "prefs.shareClipboardRdp"],
   Session: ["prefs.tabSession", "prefs.hideToolbar", "prefs.autoHideToolbar", "session.lockZoom", "session.panByEdges",
-    "host.scaling", "host.quality", "prefs.viewOnly", "session.alwaysFresh", "session.passShortcuts"],
-  Input: ["prefs.tabInput", "prefs.matchScroll", "prefs.matchKeyboard", "prefs.typeDictation",
+    "prefs.viewOnly", "session.alwaysFresh", "session.passShortcuts"],
+  Input: ["prefs.tabInput", "prefs.quickConnectShortcut", "prefs.sessionToolbarShortcut", "prefs.matchScroll", "prefs.matchKeyboard", "prefs.typeDictation",
     "prefs.typeLocalPaste", "session.showRemotePointer", "session.myPointer"],
   Clipboard: ["prefs.tabClipboard", "prefs.clipboardSync", "prefs.clipboardOnFocus", "prefs.clipboardOnPaste"],
   Security: ["prefs.tabSecurity", "prefs.credentialStorage"],
-  Network: ["prefs.tabNetwork", "prefs.deepNames", "prefs.probeRdp", "prefs.socks5", "prefs.registryCheckTitle"],
+  Network: ["prefs.tabNetwork", "prefs.showNearby", "prefs.discoverNearby", "prefs.deepNames", "prefs.probeRdp", "prefs.socks5", "prefs.registryCheckTitle"],
   Agents: ["prefs.tabAgents", "prefs.hideAgentCounts"],
-  Other: ["prefs.tabOther", "prefs.showRunbooks", "prefs.showSessionMenu"],
+  Other: ["prefs.tabOther", "prefs.showRunbooks", "prefs.showSessionMenu", "library.aboutAndHelp"],
 } as const satisfies Record<string, readonly MessageKey[]>;
 
 function normalize(text: string) {
-  return text.toLowerCase().normalize("NFKD").replace(/\p{M}|ـ/gu, "")
-    .replace(/[أإآٱ]/g, "ا").replace(/ى/g, "ي").replace(/ة/g, "ه");
+  return normalizeArabicSearch(text.toLowerCase()).normalize("NFKD").replace(/\p{M}/gu, "");
 }
 
 export function findPreferences(query: string, t: Translate, windowsStartup = false) {

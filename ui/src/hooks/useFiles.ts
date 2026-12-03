@@ -13,6 +13,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   filesCancel,
+  filesClipboardPaths,
   filesConnect,
   filesDisconnect,
   filesDownload,
@@ -114,6 +115,8 @@ export interface FilesApi {
   setSort: (pane: Pane, key: SortKey) => void;
   setShowHidden: (pane: Pane, show: boolean) => void;
   upload: (localPaths: string[], remoteDir?: string) => Promise<boolean>;
+  readClipboardFiles: () => Promise<string[] | null>;
+  uploadFromClipboard: () => Promise<"empty" | "submitted" | "failed">;
   download: (remotePaths: string[], localDir?: string) => Promise<boolean>;
   mkdir: (pane: Pane, name: string) => Promise<void>;
   rename: (pane: Pane, from: string, newName: string) => Promise<void>;
@@ -413,7 +416,7 @@ export function useFiles(sessionId: string, enabled: boolean, boundary = false, 
         if (version !== connectionVersion.current) return;
         switch (outcome.status) {
           case "connected":
-            currentRecoveryKey.current = boundary && profileId && outcome.peer
+            currentRecoveryKey.current = boundary && outcome.peer
               ? recoveryKey(profileId, outcome.peer) : null;
             if (currentRecoveryKey.current && !loadedRecoveryKeys.current.has(currentRecoveryKey.current)) {
               const key = currentRecoveryKey.current;
@@ -584,6 +587,28 @@ export function useFiles(sessionId: string, enabled: boolean, boundary = false, 
     },
     [sessionId, remote.path, boundary, remember],
   );
+
+  const readClipboardFiles = useCallback(async (): Promise<string[] | null> => {
+    if (!connectedRef.current) return null;
+    const version = connectionVersion.current;
+    try {
+      const paths = await filesClipboardPaths(sessionId);
+      return connectedRef.current && version === connectionVersion.current ? paths : null;
+    } catch (err) {
+      if (connectedRef.current && version === connectionVersion.current) {
+        setRemote((pane) => ({ ...pane, error: describe(err) }));
+      }
+      return null;
+    }
+  }, [sessionId]);
+
+  const uploadFromClipboard = useCallback(async (): Promise<"empty" | "submitted" | "failed"> => {
+    if (!remote.path) return "failed";
+    const paths = await readClipboardFiles();
+    if (paths === null) return "failed";
+    if (paths.length === 0) return "empty";
+    return await upload(paths) ? "submitted" : "failed";
+  }, [readClipboardFiles, remote.path, upload]);
 
   const download = useCallback(
     async (remotePaths: string[], localDir?: string, retryId?: string, newName?: string): Promise<boolean> => {
@@ -781,6 +806,8 @@ export function useFiles(sessionId: string, enabled: boolean, boundary = false, 
     setSort,
     setShowHidden,
     upload,
+    readClipboardFiles,
+    uploadFromClipboard,
     download,
     mkdir,
     rename,
@@ -847,7 +874,7 @@ export function applyEvent(prev: Transfer[], ev: FilesEventPayload): Transfer[] 
       next = { ...row, transferred: ev.transferred, total: ev.total, bytesPerSec: ev.bytesPerSec, state: "running" };
       break;
     case "completed":
-      next = { ...row, state: "completed", transferred: row.total, endedAt: Date.now() };
+      next = { ...row, state: "completed", transferred: row.total || row.transferred, endedAt: Date.now() };
       break;
     case "failed":
       next = { ...row, state: "failed", error: ev.error, endedAt: Date.now() };

@@ -359,6 +359,38 @@ textarea,
   color: var(--text-tertiary);
 }
 
+.field.preferences-search {
+  min-height: 40px;
+  padding-inline-start: 34px;
+}
+
+.preference-row {
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+}
+
+.preference-option {
+  min-height: 32px;
+  padding: 4px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.preference-option:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-inset);
+}
+
+.preference-option:is([aria-checked="true"], [aria-pressed="true"]) {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-surface));
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
 /* Native <select> chrome (macOS bezel, system chevron) clashes with the rest of
    the controls, so we strip it and draw our own chevron in <Select>. The element
    stays a real <select>, which keeps keyboard + AT behaviour untouched. */

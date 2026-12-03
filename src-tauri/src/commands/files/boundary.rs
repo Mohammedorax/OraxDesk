@@ -543,6 +543,9 @@ async fn upload(
         .or_else(|| local.file_name().and_then(|name| name.to_str()))
         .context("Invalid file name")?;
     let target = path::join_remote(remote_dir, name)?;
+    progress
+        .start(name.to_string(), size, Direction::Upload)
+        .await;
     let digest = if client.supports_file_integrity() {
         let digest = hash_local(&mut source, size, progress).await?;
         source.seek(std::io::SeekFrom::Start(0)).await?;
@@ -557,7 +560,6 @@ async fn upload(
                 client,
                 resume_id,
                 &target,
-                name,
                 &mut source,
                 SourceVersion {
                     size,
@@ -573,9 +575,6 @@ async fn upload(
         }
     }
     let staging = path::join_remote(remote_dir, &format!(".oraxdesk-{}.part", progress.id))?;
-    progress
-        .start(name.to_string(), size, Direction::Upload)
-        .await;
     progress.checkpoint(false).await;
     if resume_id != progress.id {
         progress.restarted().await;
@@ -662,7 +661,6 @@ async fn upload_resumable(
     client: &Client,
     id: &str,
     target: &str,
-    name: &str,
     source: &mut tokio::fs::File,
     original: SourceVersion,
     digest: Option<&str>,
@@ -708,9 +706,6 @@ async fn upload_resumable(
                 "The saved upload differs from its source. Start a new upload."
             );
         }
-        progress
-            .start(name.into(), original.size, Direction::Upload)
-            .await;
         progress.checkpoint(true).await;
         if offset == 0 && id != progress.id {
             progress.restarted().await;
@@ -1154,11 +1149,11 @@ mod tests {
             }
             fn release(&mut self) {}
         }
-        tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             let source_dir = tempfile::tempdir()?;
             let destination = tempfile::tempdir()?;
             let path = source_dir.path().join("source.bin");
-            let content = [vec![17; CHUNK], vec![41; CHUNK], vec![93; 19]].concat();
+            let content = [vec![17; CHUNK], vec![41; CHUNK * 31], vec![93; 19]].concat();
             std::fs::write(&path, &content)?;
             let source = remote_path(path.to_string_lossy().into_owned());
             let key = unattended::SecretKey::generate();
@@ -1204,7 +1199,7 @@ mod tests {
             seed(RENAMED, false, Some("source (1).bin")).await?;
             drop(store);
             let upload_source = destination.path().join("upload.bin");
-            let upload_data = b"verified upload";
+            let upload_data = content.as_slice();
             std::fs::write(&upload_source, upload_data)?;
             let upload_target = source_dir.path().join("upload.bin");
             let alternate_name = "upload (1).bin";
@@ -1250,7 +1245,7 @@ mod tests {
                 .map_err(anyhow::Error::msg);
             let resume = checkpoint(READY)?;
             let changed = checkpoint(CHANGED)?;
-            let (tx, mut rx) = mpsc::channel(32);
+            let (tx, mut rx) = mpsc::channel(256);
             let cancel = CancellationToken::new();
             let mut progress = Progress { tx: &tx, cancel: &cancel, id: "00000000-0000-4000-8000-000000000005", throttle: ProgressThrottle::new(8), keep_checkpoints: &keep_checkpoints };
             let damaged = download(&client, &source, destination.path(), checkpoint(TAMPERED)?, &mut progress)
@@ -1265,6 +1260,10 @@ mod tests {
             ));
             assert!(matches!(rx.try_recv(), Ok(TransferEvent::Started { .. })));
             assert!(matches!(rx.try_recv(), Ok(TransferEvent::Progress { transferred, .. }) if transferred == CHUNK as u64));
+            assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|event| matches!(
+                event, TransferEvent::Progress { transferred, total, .. }
+                    if transferred == content.len() as u64 && total == transferred
+            )));
             download(&client, &source, destination.path(), checkpoint(READY)?, &mut progress).await?;
             assert_eq!(std::fs::read(&target)?, content);
             let alternate = store.prepare(&client, "new-window", &source, destination.path(), Some(RENAMED), Some("source (1).bin"))

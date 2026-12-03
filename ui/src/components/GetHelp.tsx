@@ -10,6 +10,7 @@ import {
   setCodeService,
   shortId,
   support,
+  unattendedIssue,
   useSupport,
   type NetworkProfile,
   type SupportView,
@@ -80,7 +81,13 @@ export function GetHelp({ variant = "toolbar" }: { variant?: "toolbar" | "hero" 
 }
 
 /** The shared help body, embedded in the unified help screen. */
-export function GetHelpBody({ view }: { view: SupportView }): ReactNode {
+export function GetHelpBody({
+  view,
+  showDeviceNumber = true,
+}: {
+  view: SupportView;
+  showDeviceNumber?: boolean;
+}): ReactNode {
   const { t } = useI18n();
   const [error, setError] = useState("");
   const run = (action: () => Promise<unknown>) => {
@@ -95,7 +102,9 @@ export function GetHelpBody({ view }: { view: SupportView }): ReactNode {
       */}
       <p className="-mt-1 text-sm text-secondary">{t("gethelp.intro")}</p>
       <section className="rounded-lg border border-subtle bg-surface p-4">
-        {view.connected ? <Sharing view={view} run={run} /> : <Share view={view} run={run} />}
+        {view.connected ? <Sharing view={view} run={run} /> : (
+          <Share view={view} run={run} showDeviceNumber={showDeviceNumber} />
+        )}
       </section>
       {error ? <p role="alert" className="text-sm text-danger">{error}</p> : null}
       <StatusLine view={view} />
@@ -178,7 +187,13 @@ function DisplayPicker({ view, run }: { view: SupportView; run: Run }): ReactNod
 }
 
 /** Before anyone is connected: the code, or the button that makes one. */
-function Share({ view, run }: { view: SupportView; run: Run }): ReactNode {
+function Share({
+  view, run, showDeviceNumber,
+}: {
+  view: SupportView;
+  run: Run;
+  showDeviceNumber: boolean;
+}): ReactNode {
   const { t } = useI18n();
   const label = view.codesAvailable ? t("gethelp.getCode") : t("gethelp.createInvitation");
   const groupedCode = view.code ? view.code.replace(/(\d{4})(?=\d)/g, "$1 ") : "";
@@ -264,7 +279,9 @@ function Share({ view, run }: { view: SupportView; run: Run }): ReactNode {
           })}
         </p>
       </div>
-      {view.unattended.machineId ? <DeviceNumber machineId={view.unattended.machineId} /> : null}
+      {view.unattended.machineId ? (
+        <DeviceNumber machineId={view.unattended.machineId} showNumber={showDeviceNumber} />
+      ) : null}
       {body}
       {view.sharing ? (
         <div>
@@ -281,11 +298,14 @@ function Share({ view, run }: { view: SupportView; run: Run }): ReactNode {
 function UnattendedSummary({ view }: { view: SupportView }): ReactNode {
   const { t } = useI18n();
   const u = view.unattended;
+  const issue = unattendedIssue(u);
   return (
     <div className="mt-2 border-t border-subtle pt-3 text-sm">
       <p>
         {t("gethelp.unattended")}:{" "}
-        {u.enabled ? (
+        {issue ? (
+          <span className={issue.recoverable ? "text-warning" : "text-danger"}>{t(issue.label)}</span>
+        ) : u.enabled ? (
           <span className="text-success">{u.reachable ? t("gethelp.on") : t("gethelp.starting")}</span>
         ) : (
           <span className="text-secondary">{t("gethelp.offInSettings")}</span>
@@ -448,6 +468,7 @@ function ScreenSettings({ view, run }: { view: SupportView; run: Run }): ReactNo
 function UnattendedSettings({ view, run }: { view: SupportView; run: Run }): ReactNode {
   const { t } = useI18n();
   const u = view.unattended;
+  const issue = unattendedIssue(u);
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
   const [local, setLocal] = useState("");
@@ -486,10 +507,10 @@ function UnattendedSettings({ view, run }: { view: SupportView; run: Run }): Rea
           <p className="mt-1 text-xs text-secondary">{t("gethelp.helperEntersId")}</p>
         </div>
       ) : null}
-      <label className="flex items-center gap-2">
+      {u.autostartAvailable !== false && <label className="flex items-center gap-2">
         <input type="checkbox" checked={u.autostart} onChange={(event) => run(() => support.setAutostart(event.target.checked))} />
         {t("gethelp.autostart")}
-      </label>
+      </label>}
       <p className="mt-2 text-xs text-secondary">{t("gethelp.paired")}</p>
       {u.helpers.length === 0 ? (
         <p className="text-xs text-secondary">{t("gethelp.noPairedYet")}</p>
@@ -559,7 +580,13 @@ function UnattendedSettings({ view, run }: { view: SupportView; run: Run }): Rea
         ) : null}
       </div>
       {local ? <p className="text-danger">{local}</p> : null}
-      {u.message ? <p className={u.error ? "text-danger" : "text-success"}>{u.message}</p> : null}
+      {issue && <p className={issue.recoverable ? "text-warning" : "text-danger"}>{t(issue.detail)}</p>}
+      {u.message && !u.failureReason && (
+        <details className="text-xs text-secondary">
+          <summary className="cursor-pointer">{t("overlay.technicalDetails")}</summary>
+          <p className="mt-1 break-words" dir="auto">{u.message}</p>
+        </details>
+      )}
     </section>
   );
 }

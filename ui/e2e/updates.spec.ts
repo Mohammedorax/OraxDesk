@@ -3,7 +3,7 @@ import { expect, test, type Page } from "@playwright/test";
 async function openApp(page: Page, baseURL: string | undefined, failures: number, language = "en") {
   await page.route("http://tauri.localhost/**", async (route) => {
     const request = new URL(route.request().url());
-    const response = await route.fetch({ url: new URL(request.pathname + request.search, baseURL).href });
+    const response = await route.fetch({ url: new URL(request.pathname + request.search, baseURL).href, maxRetries: 2 });
     await route.fulfill({ response });
   });
   await page.addInitScript(({ failures, language }) => {
@@ -49,6 +49,7 @@ test("a failed daily check leaves a same-day manual retry available", async ({ p
   await expect.poll(readCalls).toHaveLength(1);
 
   await page.getByRole("button", { name: "Preferences", exact: true }).click();
+  await page.getByRole("button", { name: "Other settings", exact: true }).click();
   await page.getByRole("button", { name: "About and help", exact: true }).click();
   const about = page.getByRole("dialog", { name: "About OraxDesk" });
   const check = about.getByRole("button", { name: "Check for updates" });

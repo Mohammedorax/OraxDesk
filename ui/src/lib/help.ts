@@ -6,7 +6,7 @@
  * on what a code looks like.
  */
 
-export type RegistryErrorKind = "clock" | "network" | "notFound" | "other";
+export type RegistryErrorKind = "clock" | "network" | "notFound" | "revoked" | "other";
 
 /** A full invitation is the old, long form and is never treated as a code. */
 export function isLegacyInvitation(text: string): boolean {
@@ -57,15 +57,15 @@ export function looksLikeHelpCode(text: string): boolean {
   return /^[0-9A-Za-z_-]{6,32}$/.test(helpCodeFromText(text));
 }
 
+/** Extract the number from a typed number or the help link that shares it. */
+export function deviceNumberFromHelpTarget(text: string): string | null {
+  const value = text.trim();
+  return normalizeDeviceNumber(/^oraxdesk:\/\//i.test(value) ? helpCodeFromText(value) : value);
+}
+
 export function classifyBoundaryTarget(text: string): "machine" | "invite" | null {
   const value = text.trim();
-  if (isDeviceNumber(value) || /^[0-9a-f]{64}$/i.test(value)) return "machine";
-  // A shared `oraxdesk://join/250739098` link carries a DEVICE NUMBER, not a
-  // short help code. Sending it to resolve_code made a perfectly good shared
-  // link fail as an unknown code.
-  if (/^oraxdesk:\/\//i.test(value) && isDeviceNumber(helpCodeFromText(value))) {
-    return "machine";
-  }
+  if (deviceNumberFromHelpTarget(value) || /^[0-9a-f]{64}$/i.test(value)) return "machine";
   return isLegacyInvitation(value) || looksLikeHelpCode(value) ? "invite" : null;
 }
 
@@ -83,6 +83,7 @@ export function helpLink(code: string): string {
  */
 export function registryErrorKind(error: unknown): RegistryErrorKind {
   const text = error instanceof Error ? error.message : String(error ?? "");
+  if (/\bdevice \d{9} has been revoked\b/i.test(text)) return "revoked";
   if (
     /timestamp|clock|outside the allowed window|time (?:skew|sync)|invalid invitation expiry|no longer valid here|date and time/i.test(
       text,

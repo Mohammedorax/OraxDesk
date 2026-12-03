@@ -420,6 +420,8 @@ where
         .map_err(|_| anyhow!("Nobody is listening for notices"))?;
     let mut throttle = Throttle::default();
     let seats = Arc::new(tokio::sync::Semaphore::new(MAX_HELPERS));
+    let pending = Arc::new(tokio::sync::Semaphore::new(MAX_HELPERS));
+    let approval_prompt = Arc::new(tokio::sync::Mutex::new(()));
     let resumable_uploads = Arc::new(crate::tools::ResumableUploads::default());
     let mut cleanup = tokio::time::interval(Duration::from_secs(60));
     loop {
@@ -464,68 +466,109 @@ where
             Ok(access) => authorize(&access, &peer, password.as_deref(), &mut throttle).await,
             Err(error) => Decision::Refuse(format!("{error:#}")),
         };
-        let decision = match decision {
-            Decision::Ask if login => Decision::Refuse(
-                "Nobody has signed in on that computer, so nobody can approve you. Ask to be paired, or use its unattended password".into(),
-            ),
-            Decision::Ask => {
-                if separate_grants && wire::write(&mut send, &Message::Pending).await.is_err() {
+        let pending_approval = if !login && decision == Decision::Ask {
+            match pending.clone().try_acquire_owned() {
+                Ok(slot) => Some(slot),
+                Err(_) => {
+                    let reason =
+                        "Too many helpers are waiting for approval. Try again shortly".to_string();
+                    refuse(connection, send, reason.clone());
+                    let _ = notices.send(Notice::Refused { name, peer, reason }).await;
                     continue;
                 }
-                ask(notices, access_path, &name, &peer, tools, separate_grants).await
-            },
-            other => other,
-        };
-        let tools = tools && !login;
-        let (control, grants) = match decision {
-            Decision::Grant(control, tools) => (control, tools),
-            Decision::Ask => unreachable!("answered above"),
-            Decision::Refuse(reason) => {
-                refuse(connection, send, reason.clone());
-                let _ = notices.send(Notice::Refused { name, peer, reason }).await;
-                continue;
             }
+        } else {
+            None
         };
-        let Ok(seat) = seats.clone().try_acquire_owned() else {
-            let reason = format!(
-                "That computer already has {MAX_HELPERS} helpers connected. Try again when one leaves"
-            );
-            refuse(connection, send, reason.clone());
-            let _ = notices.send(Notice::Refused { name, peer, reason }).await;
-            continue;
-        };
-        let (session, mut worker) = session::channels();
-        if !login {
-            worker.resumable_uploads = Some(resumable_uploads.clone());
-        }
-        worker
-            .tools_tx
-            .send_replace(if tools { grants } else { Grants::default() });
+        let access_path = access_path.to_owned();
         let desktop = desktop.clone();
-        // The session ends when whoever holds it lets go, or when this
-        // listener stops: either cancels the same token.
-        let ended = session.cancel_token();
-        notices
-            .send(Notice::Connected {
-                name: name.clone(),
-                peer: peer.clone(),
-                control,
-                session,
-            })
-            .await
-            .map_err(|_| anyhow!("Nobody is listening for notices"))?;
-        // Each helper is served on its own, so a second one is answered while
-        // the first is still in, instead of finding the computer silent.
         let stop = stop.clone();
         let notices = notices.clone();
+        let seats = seats.clone();
+        let approval_prompt = approval_prompt.clone();
+        let resumable_uploads = resumable_uploads.clone();
         tokio::spawn(async move {
-            let _seat = seat;
+            let decision = match decision {
+                Decision::Ask if login => Decision::Refuse(
+                    "Nobody has signed in on that computer, so nobody can approve you. Ask to be paired, or use its unattended password".into(),
+                ),
+                Decision::Ask => {
+                    let deadline = tokio::time::Instant::now() + ASK_TIMEOUT;
+                    if separate_grants && wire::write(&mut send, &Message::Pending).await.is_err() {
+                        return;
+                    }
+                    // A human answers one prompt at a time. Waiting here leaves
+                    // the listener free to admit helpers who already have access.
+                    let turn = tokio::select! {
+                        _ = stop.cancelled() => return,
+                        _ = connection.closed() => return,
+                        turn = tokio::time::timeout_at(deadline, approval_prompt.lock()) => turn,
+                    };
+                    match turn {
+                        Ok(_turn) => tokio::select! {
+                            _ = stop.cancelled() => return,
+                            _ = connection.closed() => return,
+                            answer = tokio::time::timeout_at(
+                                deadline,
+                                ask(&notices, &access_path, &name, &peer, tools, separate_grants),
+                            ) => match answer {
+                                Ok(decision) => decision,
+                                Err(_) => Decision::Refuse("Nobody answered at that computer within a minute. Ask the person there to approve you, or to pair you".into()),
+                            },
+                        },
+                        Err(_) => Decision::Refuse("Too many helpers are waiting for approval. Try again shortly".into()),
+                    }
+                }
+                other => other,
+            };
+            drop(pending_approval);
+            let tools = tools && !login;
+            let (control, grants) = match decision {
+                Decision::Grant(control, grants) => (control, grants),
+                Decision::Ask => unreachable!("answered above"),
+                Decision::Refuse(reason) => {
+                    refuse(connection, send, reason.clone());
+                    let _ = notices.send(Notice::Refused { name, peer, reason }).await;
+                    return;
+                }
+            };
+            let Ok(seat) = seats.try_acquire_owned() else {
+                let reason = format!(
+                    "That computer already has {MAX_HELPERS} helpers connected. Try again when one leaves"
+                );
+                refuse(connection, send, reason.clone());
+                let _ = notices.send(Notice::Refused { name, peer, reason }).await;
+                return;
+            };
+            let (session, mut worker) = session::channels();
+            if !login {
+                worker.resumable_uploads = Some(resumable_uploads);
+            }
+            worker
+                .tools_tx
+                .send_replace(if tools { grants } else { Grants::default() });
+            // The session ends when whoever holds it lets go, or when this listener stops.
+            let ended = session.cancel_token();
+            if notices
+                .send(Notice::Connected {
+                    name: name.clone(),
+                    peer: peer.clone(),
+                    control,
+                    session,
+                })
+                .await
+                .is_err()
+            {
+                connection.close(0u8.into(), b"Session ended");
+                return;
+            }
             let result = tokio::select! {
                 _ = stop.cancelled() => Ok(()),
                 _ = ended.cancelled() => Ok(()),
                 result = session::serve(&mut worker, &connection, send, recv, peer, control, tools, jpeg, separate_grants, move || desktop()) => result,
             };
             connection.close(0u8.into(), b"Session ended");
+            drop(seat);
             // Whoever holds the session hears that it ended, so a banner
             // saying the helper is in does not outlive the helper.
             let reason = result.as_ref().err().map(|error| format!("{error:#}"));
@@ -545,7 +588,7 @@ where
 }
 
 /// How many helpers may be connected unattended at once.
-pub const MAX_HELPERS: usize = 8;
+pub const MAX_HELPERS: usize = 10;
 
 /// Tell a helper why it was turned away, and close once it has heard.
 ///
@@ -599,10 +642,8 @@ async fn ask(
     {
         return Decision::Refuse("Nobody is at that computer to approve you".into());
     }
-    let asked = match tokio::time::timeout(ASK_TIMEOUT, reply).await {
-        Ok(Ok(asked)) => asked,
-        Ok(Err(_)) => return Decision::Refuse("The person at that computer did not answer".into()),
-        Err(_) => return Decision::Refuse("Nobody answered at that computer within a minute. Ask the person there to approve you, or to pair you".into()),
+    let Ok(asked) = reply.await else {
+        return Decision::Refuse("The person at that computer did not answer".into());
     };
     let control = match asked.approval {
         Approval::Deny => {

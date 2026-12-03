@@ -71,9 +71,31 @@ export interface FuzzyResult {
   positions: number[];
 }
 
+const ARABIC_SEARCH_VARIANTS: Record<string, string> = { أ: "ا", إ: "ا", آ: "ا", ٱ: "ا", ى: "ي", ة: "ه" };
+const ARABIC_SEARCH_MARKS = /[\u0610-\u061A\u0640\u064B-\u065F\u0670\u06D6-\u06ED]/;
+
+const ARABIC_SEARCH_MARKS_ALL = new RegExp(ARABIC_SEARCH_MARKS, "g");
+const ARABIC_BLOCK = /[\u0600-\u06FF]/;
+
+export function normalizeArabicSearch(text: string): string {
+  return text.replace(ARABIC_SEARCH_MARKS_ALL, "").replace(/[أإآٱىة]/g, (c) => ARABIC_SEARCH_VARIANTS[c]);
+}
+
+/** Match normalized library names and addresses without allocating highlight positions. */
+export function matchesNormalizedSearch(query: string, text: string): boolean {
+  let offset = 0;
+  for (let i = 0; i < query.length; i++) {
+    const position = text.indexOf(query[i], offset);
+    if (position < 0) return false;
+    offset = position + 1;
+  }
+  return true;
+}
+
 /** Simple subsequence fuzzy matcher; higher score = better. Null if no match. */
 export function fuzzyMatch(query: string, haystack: string): FuzzyResult | null {
-  const q = query.toLowerCase();
+  const arabicQuery = ARABIC_BLOCK.test(query);
+  const q = (arabicQuery ? normalizeArabicSearch(query) : query).toLowerCase();
   const h = haystack.toLowerCase();
   if (q.length === 0) return { score: 0, positions: [] };
   let qi = 0;
@@ -81,7 +103,15 @@ export function fuzzyMatch(query: string, haystack: string): FuzzyResult | null 
   let streak = 0;
   const positions: number[] = [];
   for (let hi = 0; hi < h.length && qi < q.length; hi++) {
-    if (h[hi] === q[qi]) {
+    const character = h[hi];
+    // Keep offsets into the original label for result highlighting.
+    const code = h.charCodeAt(hi);
+    let letter = character;
+    if (arabicQuery && code >= 0x0600 && code <= 0x06ff) {
+      if (ARABIC_SEARCH_MARKS.test(character)) continue;
+      letter = ARABIC_SEARCH_VARIANTS[character] ?? character;
+    }
+    if (letter === q[qi]) {
       positions.push(hi);
       streak += 1;
       score += 1 + streak * 2;

@@ -54,6 +54,15 @@ export function QuickFilePanel({ files, host, onClose, onManage, paused = false 
             onClick={() => void action(async () => { setPaths(await pickLocalFiles()); })}>
             {t("session.selectFiles")}
           </button>
+          <button type="button" className="btn-secondary min-h-9" disabled={!destination || busy}
+            onClick={() => void action(async () => {
+              const copied = await files.readClipboardFiles();
+              if (copied === null) setError(t("session.fileSelectionFailed"));
+              else if (copied.length === 0) setError(t("files.clipboardEmpty"));
+              else setPaths(copied);
+            })}>
+            {t("session.selectCopiedFiles")}
+          </button>
           <button type="button" className="btn-secondary min-h-9" onClick={onManage}>{t("session.manageFiles")}</button>
         </div>
         {paths.length > 0 && (

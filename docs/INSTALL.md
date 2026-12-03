@@ -62,7 +62,7 @@ Windows SmartScreen may warn when an installer has no Authenticode publisher
 signature. The OraxDesk updater checks its own signatures against the key bundled
 with the app.
 
-Compare the SHA-256 checksum with the release manifest when the asset is listed.
+Compare the SHA-256 checksum with the digest shown for the installer on GitHub Releases.
 
 ```powershell
 Get-FileHash -Algorithm SHA256 .\OraxDesk_<version>_x64-setup.exe
@@ -98,7 +98,7 @@ encrypted file protected by a master password you choose.
 
 ## Verifying a download
 
-The latest release includes `SHA256SUMS.txt` alongside the downloadable files.
+GitHub Releases lists a SHA-256 digest for each uploaded asset.
 
 ```sh
 shasum -a 256 <file>                      # macOS, Linux

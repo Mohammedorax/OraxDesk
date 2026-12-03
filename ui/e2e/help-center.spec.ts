@@ -1,0 +1,363 @@
+import { expect, test, type Page } from "@playwright/test";
+
+const number = "135790246";
+const localNumber = "975310864";
+const deviceId = "d".repeat(64);
+const defaultOrigin = "https://orax-registry.oraxhome.workers.dev";
+const customOrigin = "https://registry.example";
+
+async function installRegistryFixture(page: Page, lookupError?: string, windowMode?: "windows", lang = "en") {
+  await page.addInitScript(({ deviceId, defaultOrigin, lookupError, windowMode, localNumber, lang }) => {
+      localStorage.setItem("deskvnc.language", lang);
+      const savedHosts: unknown[] = [];
+      localStorage.setItem("deskvnc.settings.v1", JSON.stringify({ onboarded: true, windowMode }));
+      localStorage.setItem("deskvnc.pref.autoHideToolbar", "0");
+      const registryCalls: { command: string; args: Record<string, unknown> }[] = [];
+      const discoveryCalls: string[] = [];
+      let configuredOrigin = defaultOrigin;
+      let callbackId = 0;
+      const callbacks = new Map<number, (value: unknown) => void>();
+      const listeners = new Map<number, string>();
+      let showOrigin!: () => void;
+      const origin = new Promise<void>((resolve) => { showOrigin = resolve; });
+      function emitSessionEvent(payload: Record<string, unknown>) {
+        for (const [id, event] of listeners) {
+          if (event === "session://event") {
+            callbacks.get(id)?.({ event, id, payload: { ...payload, sessionId: "test-device-number" } });
+          }
+        }
+      }
+      Object.assign(window, {
+        registryCalls,
+        discoveryCalls,
+        showOrigin,
+        updateTransferGrants: ({ files, clipboard }: { files: boolean; clipboard: boolean }) => {
+          emitSessionEvent({ type: "boundary-control", control: true, files, clipboard, audio: false });
+        },
+        isTauri: true,
+        __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
+        __TAURI_INTERNALS__: {
+          metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main", windowLabel: "main" } },
+          transformCallback: (callback: (value: unknown) => void) => {
+            callbacks.set(++callbackId, callback);
+            return callbackId;
+          },
+          invoke: async (command: string, args: Record<string, unknown> = {}) => {
+            switch (command) {
+              case "registry_origin": await origin; return defaultOrigin;
+              case "registry_set_origin":
+                registryCalls.push({ command, args });
+                configuredOrigin = String(args.url);
+                return null;
+              case "registry_lookup_number":
+                registryCalls.push({ command, args: { ...args, effectiveOrigin: args.url || configuredOrigin } });
+                if (lookupError) throw lookupError;
+                return { id: deviceId };
+              case "open_session_window":
+                registryCalls.push({ command, args });
+                return {
+                  sessionId: "test-device-number",
+                  reused: false,
+                  target: args.asTab ? "tab" : "window",
+                  params: args.asTab ? {
+                    profileId: null, address: deviceId, port: 0, protocol: "boundary",
+                    name: String(args.title ?? args.address),
+                  } : undefined,
+                };
+              case "connect_session":
+                window.setTimeout(() => {
+                  emitSessionEvent({ type: "desktop-name", name: "Boundary support" });
+                  emitSessionEvent({ type: "state-changed", state: { state: "connected" } });
+                }, 0);
+                return { status: "started", sessionId: "test-device-number" };
+              case "start_discovery":
+              case "stop_discovery":
+              case "scan_network": discoveryCalls.push(command); return null;
+              case "machine_identity": return { id: deviceId, number: localNumber };
+              case "list_hosts": return savedHosts;
+              case "save_host":
+                savedHosts.push(args.profile);
+                return args.profile;
+              case "inbox_list": return [];
+              case "capture_status": return { state: "inactive" };
+              case "files_connect":
+                return { status: "connected", host: "Boundary support", username: "", home: "/test-remote", peer: deviceId };
+              case "files_local_home": return "/test-local";
+              case "files_list":
+              case "files_local_list": return [];
+              case "plugin:event|listen":
+                listeners.set(Number(args.handler), String(args.event));
+                return Number(args.handler);
+              default: return command.startsWith("list_") ? [] : null;
+            }
+          },
+        },
+      });
+  }, { deviceId, defaultOrigin, lookupError, windowMode, localNumber, lang });
+  await page.goto("/");
+  return {
+    readDiscoveryCalls: () => page.evaluate(() => (window as unknown as { discoveryCalls: string[] }).discoveryCalls),
+    readRegistrySetting: () => page.evaluate(() => localStorage.getItem("deskvnc.support.registryUrl")),
+    readCalls: () => page.evaluate(() => (window as unknown as { registryCalls: unknown[] }).registryCalls),
+  };
+}
+
+test("adds a saved device from within the Help Center", async ({ page }) => {
+  await page.setViewportSize({ width: 1120, height: 720 });
+  await installRegistryFixture(page);
+
+  const header = page.locator("#pane-library header").first();
+  const search = header.getByRole("combobox", { name: "Search hosts" });
+  await expect(search).toBeVisible();
+  await expect(header.getByRole("button", { name: "Add a device manually" })).toHaveCount(0);
+
+  await page.getByRole("button", { name: "Help & requests", exact: true }).click();
+  const help = page.getByRole("dialog", { name: "Help & requests center" });
+  await help.getByRole("button", { name: "Add a device manually" }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(1);
+  await expect(help.getByRole("heading", { name: "Add a device manually" })).toBeVisible();
+  await expect(help.getByRole("button", { name: "Add device", exact: true })).toBeInViewport();
+  await help.getByRole("button", { name: "Back to help & requests" }).click();
+  await expect(help.getByRole("textbox", { name: "Device number or invitation code" })).toBeVisible();
+
+  await help.getByRole("button", { name: "Add a device manually" }).click();
+  await help.getByPlaceholder("Living Room Mac").fill("QA Office");
+  await help.getByPlaceholder("192.168.1.42 or hostname").fill("192.168.1.42");
+  await help.getByRole("button", { name: "Add device", exact: true }).click();
+  await expect(help).toBeHidden();
+  await expect(page.getByRole("main").getByText("QA Office", { exact: true })).toBeVisible();
+  await search.fill("elsewhere");
+  await expect(page.getByRole("main").getByText("QA Office", { exact: true })).toBeHidden();
+  await search.fill("qa office");
+  await expect(page.getByRole("main").getByText("QA Office", { exact: true })).toBeVisible();
+});
+
+for (const width of [360, 1120]) {
+  test(`centers the Arabic device number and keeps search reachable at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 720 });
+    await installRegistryFixture(page, undefined, undefined, "ar");
+    const header = page.locator("#pane-library header").first();
+    const number = header.getByText("975 310 864", { exact: true });
+    await expect(number).toBeVisible();
+    await expect(number).toHaveAttribute("dir", "ltr");
+    const location = await header.evaluate((element) => {
+      const digits = element.querySelector('[dir="ltr"]')!;
+      const rect = digits.getBoundingClientRect();
+      const bar = element.getBoundingClientRect();
+      return {
+        offset: Math.abs(rect.left + rect.width / 2 - (bar.left + bar.width / 2)),
+        fontSize: parseFloat(getComputedStyle(digits).fontSize),
+        overflowing: element.scrollWidth > element.clientWidth,
+      };
+    });
+    expect(location.offset).toBeLessThanOrEqual(2);
+    expect(location.fontSize).toBeGreaterThan(22);
+    expect(location.overflowing).toBe(false);
+    expect((await page.getByRole("main").boundingBox())!.width).toBeGreaterThan(width / 2);
+    await expect(header.getByRole("combobox", { name: "البحث في الأجهزة" })).toBeInViewport();
+    await expect(header.getByRole("button", { name: "إضافة جهاز يدويًا" })).toHaveCount(0);
+    const toggle = header.getByRole("button", { name: "اتصال", description: "بدّل إلى الاتصال" });
+    await toggle.click();
+    const address = header.getByRole("combobox", { name: "العنوان الذي تريد الاتصال به" });
+    await expect(address).toBeFocused();
+    await expect(address).toHaveAttribute("dir", "ltr");
+    const inputBox = (await address.boundingBox())!;
+    const toggleBox = (await header.getByRole("button", { description: "بدّل إلى البحث" }).boundingBox())!;
+    expect(toggleBox.x + toggleBox.width).toBeLessThanOrEqual(inputBox.x);
+  });
+}
+
+test("opens an Arabic-Indic device number directly from search", async ({ page }) => {
+  const { readCalls } = await installRegistryFixture(page, undefined, undefined, "ar");
+  await page.getByRole("combobox", { name: "البحث في الأجهزة" }).fill("١٣٥ ٧٩٠ ٢٤٦");
+  const address = page.getByRole("combobox", { name: "العنوان الذي تريد الاتصال به" });
+  await expect(address).toBeFocused();
+  await address.press("Enter");
+  await expect.poll(readCalls).toContainEqual({
+    command: "registry_lookup_number",
+    args: { url: "", number, effectiveOrigin: defaultOrigin },
+  });
+  await expect(page.getByRole("tab", { name: new RegExp(number) })).toHaveAttribute("aria-selected", "true");
+});
+
+for (const { target, override, description } of [
+  { target: number, override: false, description: "the default registry" },
+  { target: number, override: true, description: "an explicit override" },
+  { target: `oraxdesk://join/${encodeURIComponent("١٣٥ ٧٩٠-٢٤٦")}`, override: false, description: "a shared device link" },
+]) {
+  test(`connects by number from a clean Help Center with ${description}`, async ({ page }) => {
+    const { readRegistrySetting, readCalls } = await installRegistryFixture(page);
+    expect(await readRegistrySetting()).toBeNull();
+    await page.getByRole("button", { name: "Help & requests", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Help & requests center" });
+    await dialog.getByRole("textbox", { name: "Device number or invitation code" }).fill(target);
+    if (override) {
+      await dialog.getByText("Advanced settings", { exact: true }).click();
+      await dialog.getByRole("textbox", { name: "Orax registry URL (optional)" }).fill(customOrigin);
+      await page.evaluate(() => (window as unknown as { showOrigin: () => void }).showOrigin());
+      await expect(dialog.getByRole("textbox", { name: "Orax registry URL (optional)" })).toHaveValue(customOrigin);
+    } else {
+      await expect(dialog.getByRole("textbox", { name: "Orax registry URL (optional)" })).toBeHidden();
+    }
+    await dialog.getByRole("button", { name: "Connect", exact: true }).click();
+    await expect.poll(readCalls).toEqual([
+      ...(override ? [{ command: "registry_set_origin", args: { url: customOrigin } }] : []),
+      { command: "registry_lookup_number", args: { url: override ? customOrigin : "", number, effectiveOrigin: override ? customOrigin : defaultOrigin } },
+      { command: "open_session_window", args: expect.objectContaining({ address: deviceId, protocol: "boundary", title: number, asTab: true }) },
+    ]);
+    expect(await readRegistrySetting()).toBe(override ? customOrigin : null);
+    await expect(dialog).toBeHidden();
+    await expect(page.getByRole("tab", { name: new RegExp(`${number}.*connected`, "i") }))
+      .toHaveAttribute("aria-selected", "true");
+    await expect(page).toHaveTitle(number);
+  });
+}
+
+test("quick connect looks up a number without waiting for the registry preview", async ({ page }) => {
+  const { readRegistrySetting, readCalls } = await installRegistryFixture(page);
+  expect(await readRegistrySetting()).toBeNull();
+  await page.getByRole("button", { name: "Connect", description: "Switch to connect", exact: true }).click();
+  const address = page.getByRole("combobox", { name: "Address to connect to" });
+  await address.fill(number);
+  await address.press("Enter");
+  await expect.poll(readCalls).toEqual([
+    { command: "registry_lookup_number", args: { url: "", number, effectiveOrigin: defaultOrigin } },
+    { command: "open_session_window", args: expect.objectContaining({ address: deviceId, protocol: "boundary", title: number, asTab: true }) },
+  ]);
+  expect(await readRegistrySetting()).toBeNull();
+  await expect(page.getByRole("tab", { name: new RegExp(number) })).toHaveAttribute("aria-selected", "true");
+});
+
+test("clipboard and file permissions update independently in a connected session", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 820 });
+  await installRegistryFixture(page);
+  await page.getByRole("button", { name: "Help & requests", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Help & requests center" });
+  await dialog.getByRole("textbox", { name: "Device number or invitation code" }).fill(number);
+  await dialog.getByRole("button", { name: "Connect", exact: true }).click();
+  const session = page.getByRole("tab", { name: new RegExp(`${number}.*connected`, "i") });
+  await expect(session).toBeVisible();
+
+  const filesDenied = page.getByRole("button", { name: "The remote computer must allow file transfers" });
+  const clipboardDenied = page.getByRole("button", { name: "The remote computer must allow clipboard sharing" });
+  const sendFile = page.getByRole("button", { name: "Send a file", exact: true });
+  const sendClipboard = page.getByRole("button", { name: "Send clipboard to remote", exact: true });
+  const setGrants = (files: boolean, clipboard: boolean) => page.evaluate((grants) => {
+    (window as unknown as { updateTransferGrants: (value: typeof grants) => void }).updateTransferGrants(grants);
+  }, { files, clipboard });
+
+  await expect(filesDenied).toBeDisabled();
+  await expect(clipboardDenied).toBeDisabled();
+  await setGrants(false, true);
+  await expect(sendClipboard).toBeEnabled();
+  await expect(filesDenied).toBeDisabled();
+  await setGrants(true, false);
+  await expect(sendFile).toBeEnabled();
+  await expect(clipboardDenied).toBeDisabled();
+  await setGrants(false, false);
+  await expect(filesDenied).toBeDisabled();
+  await expect(clipboardDenied).toBeDisabled();
+  await expect(session).toHaveAttribute("aria-selected", "true");
+});
+
+test("switches file browser panes in a narrow session and shows both when widened", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 820 });
+  await installRegistryFixture(page);
+  await page.getByRole("button", { name: "Help & requests", exact: true }).click();
+  const help = page.getByRole("dialog", { name: "Help & requests center" });
+  await help.getByRole("textbox", { name: "Device number or invitation code" }).fill(number);
+  await help.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(page.getByRole("tab", { name: new RegExp(`${number}.*connected`, "i") })).toBeVisible();
+  await page.evaluate((peer) => {
+    const id = "598ee1e8-bafb-49bf-b85b-4b61015aebaa";
+    const record = { id, resumeId: id, direction: "download", path: "/recover.bin", dir: "/test-local", savedAt: Date.now() };
+    localStorage.setItem(`deskvnc.transfer-recovery.quick.v1.${peer}`, JSON.stringify([record]));
+    localStorage.setItem(`deskvnc.transfer-recovery.quick.v1.${"b".repeat(64)}`, JSON.stringify([{ ...record, path: "/other-peer.bin" }]));
+    (window as unknown as { updateTransferGrants: (grants: { files: boolean; clipboard: boolean }) => void })
+      .updateTransferGrants({ files: true, clipboard: false });
+  }, deviceId);
+  await page.getByRole("button", { name: "Send a file", exact: true }).click();
+  await expect(page.getByText("recover.bin", { exact: true })).toBeVisible();
+  await expect(page.getByText("other-peer.bin", { exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: "File manager", exact: true }).click();
+
+  const browser = page.getByRole("dialog", { name: /^Files,/ });
+  const local = browser.getByRole("region", { name: "Local", exact: true });
+  const remote = browser.getByRole("region", { name: /^Remote,/ });
+  await expect(local).toBeVisible();
+  await expect(remote).toBeVisible();
+
+  await page.setViewportSize({ width: 480, height: 690 });
+  const panes = browser.getByRole("group", { name: "File browser panes" });
+  await expect(local).toBeVisible();
+  await expect(remote).toBeHidden();
+  await panes.getByRole("button", { name: /^Remote,/ }).click();
+  await expect(local).toBeHidden();
+  await expect(remote).toBeVisible();
+  await expect(panes.getByRole("button", { name: /^Remote,/ })).toHaveAttribute("aria-pressed", "true");
+  await expect(browser.getByRole("button", { name: "Modified", exact: true })).toHaveCount(0);
+  await expect(browser.getByRole("button", { name: "Rename (F2)" })).toBeInViewport();
+
+  await page.setViewportSize({ width: 1440, height: 820 });
+  await expect(local).toBeVisible();
+  await expect(remote).toBeVisible();
+  await expect(panes).toBeHidden();
+});
+
+test("respects the separate-window preference for a connection from the Help Center", async ({ page }) => {
+  const { readCalls } = await installRegistryFixture(page, undefined, "windows");
+  await page.getByRole("button", { name: "Help & requests", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Help & requests center" });
+  await dialog.getByRole("textbox", { name: "Device number or invitation code" }).fill(number);
+  await dialog.getByRole("button", { name: "Connect", exact: true }).click();
+
+  await expect.poll(readCalls).toContainEqual({
+    command: "open_session_window",
+    args: expect.objectContaining({ address: deviceId, protocol: "boundary", asTab: false }),
+  });
+  await expect(dialog).toBeHidden();
+  await expect(page.getByRole("tab", { name: new RegExp(number) })).toHaveCount(0);
+});
+
+test("explains a revoked device number without opening a session", async ({ page }) => {
+  const { readCalls } = await installRegistryFixture(page, `device ${number} has been revoked`);
+  await page.getByRole("button", { name: "Help & requests", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Help & requests center" });
+  await dialog.getByRole("textbox", { name: "Device number or invitation code" }).fill(number);
+  await dialog.getByRole("button", { name: "Connect", exact: true }).click();
+  const message = "This device number has been revoked. Ask the other person for their current number.";
+  await expect(dialog.getByRole("alert")).toHaveText(message);
+  await page.keyboard.press("Escape");
+
+  await page.getByRole("button", { name: "Connect", description: "Switch to connect", exact: true }).click();
+  const address = page.getByRole("combobox", { name: "Address to connect to" });
+  await address.fill(number);
+  await address.press("Enter");
+  await expect(page.getByText(message, { exact: true })).toBeVisible();
+  const lookup = { command: "registry_lookup_number", args: { url: "", number, effectiveOrigin: defaultOrigin } };
+  expect(await readCalls()).toEqual([lookup, lookup]);
+});
+
+test("keeps Nearby visibility and automatic discovery independent", async ({ page }) => {
+  const { readCalls, readDiscoveryCalls } = await installRegistryFixture(page);
+  await expect(page.getByRole("button", { name: "Nearby", exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: "Help & requests", exact: true }).click();
+  await expect(page.getByRole("dialog", { name: "Help & requests center" })).toBeVisible();
+  expect(await readCalls()).toEqual([]);
+  expect(await readDiscoveryCalls()).toEqual([]);
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Preferences", exact: true }).click();
+  const prefs = page.getByRole("dialog", { name: "Preferences" });
+  await prefs.getByRole("button", { name: "Network", exact: true }).click();
+  await prefs.getByRole("switch", { name: "Always show Nearby" }).click();
+  expect(await readDiscoveryCalls()).toEqual([]);
+  const discovery = prefs.getByRole("switch", { name: "Discover devices on the local network" });
+  await discovery.click();
+  await expect.poll(readDiscoveryCalls).toEqual(["start_discovery"]);
+  await discovery.click();
+  await expect.poll(readDiscoveryCalls).toEqual(["start_discovery", "stop_discovery"]);
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("button", { name: "Nearby", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Find computers on my network" }).click();
+  await expect.poll(readDiscoveryCalls).toEqual(["start_discovery", "stop_discovery", "scan_network"]);
+});

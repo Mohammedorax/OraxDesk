@@ -216,6 +216,10 @@ fn unattended_nanos() -> u128 {
 
 /// Wait for a helper session to end, and say how.
 async fn outcome(mut session: Session) -> Result<bool, String> {
+    connection_outcome(&mut session).await
+}
+
+async fn connection_outcome(session: &mut Session) -> Result<bool, String> {
     loop {
         match session.events.recv().await {
             Some(Event::Connected { control, .. }) => return Ok(control),
@@ -386,6 +390,29 @@ async fn a_helper_paired_in_person_comes_back_unattended_and_others_are_refused(
             match listener.notices.recv().await {
                 Some(Notice::Ask { name, answer, .. }) => {
                     assert_eq!(name, "Stranger");
+                    // A trusted helper must not wait for the outstanding prompt.
+                    let mut returning = unattended::connect_to(
+                        Ok(address.clone()),
+                        "Godwin".into(),
+                        None,
+                        helper_key.clone(),
+                        local(),
+                    );
+                    assert_eq!(
+                        timeout(Duration::from_secs(8), connection_outcome(&mut returning))
+                            .await
+                            .unwrap(),
+                        Ok(true),
+                    );
+                    let Some(Notice::Connected {
+                        session: returning_host,
+                        ..
+                    }) = listener.notices.recv().await
+                    else {
+                        panic!("paired helper did not connect while an approval was pending");
+                    };
+                    drop(returning);
+                    drop(returning_host);
                     let _ = answer.send(unattended::Asked {
                         approval: Approval::Deny,
                         tools: false,
@@ -681,6 +708,122 @@ async fn two_paired_helpers_are_in_at_the_same_time() {
     })
     .await
     .expect("timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ten_paired_helpers_share_one_host_and_a_closed_session_frees_a_seat() {
+    timeout(Duration::from_secs(60), async {
+        let dir = scratch("ten");
+        let machine_key = unattended::load_or_create_key(&dir.join("machine.key")).unwrap();
+        let access_path = dir.join("access.json");
+        let mut access = Access::default();
+        access.enabled = true;
+        let helpers: Vec<_> = (0..=10)
+            .map(|i| {
+                let name = format!("Helper {i}");
+                let key =
+                    unattended::load_or_create_key(&dir.join(format!("helper-{i}.key"))).unwrap();
+                access
+                    .trust(&key.public().to_string(), &name, i % 2 == 0)
+                    .unwrap();
+                (name, key)
+            })
+            .collect();
+        access.save(&access_path).unwrap();
+
+        let mut listener =
+            unattended::listen(local(), machine_key, access_path, || Ok(Box::new(Fake)));
+        let address = loop {
+            match listener.notices.recv().await {
+                Some(Notice::Ready { address, .. }) => break address,
+                Some(Notice::Finished(result)) => panic!("listener ended: {result:?}"),
+                _ => {}
+            }
+        };
+        let mut sessions = Vec::new();
+        for (i, (name, key)) in helpers.iter().take(10).enumerate() {
+            let mut viewer = unattended::connect_to(
+                Ok(address.clone()),
+                name.clone(),
+                None,
+                key.clone(),
+                local(),
+            );
+            assert_eq!(connection_outcome(&mut viewer).await, Ok(i % 2 == 0));
+            let Some(Notice::Connected { session, .. }) = listener.notices.recv().await else {
+                panic!("the host did not receive an independent session for {name}");
+            };
+            sessions.push((viewer, session));
+        }
+
+        let (name, key) = &helpers[10];
+        let extra = unattended::connect_to(
+            Ok(address.clone()),
+            name.clone(),
+            None,
+            key.clone(),
+            local(),
+        );
+        assert!(
+            outcome(extra)
+                .await
+                .is_err_and(|error| error.contains("10 helpers connected"))
+        );
+        assert!(matches!(
+            listener.notices.recv().await,
+            Some(Notice::Refused { .. })
+        ));
+
+        let (viewer, mut host) = sessions.swap_remove(0);
+        drop(viewer);
+        loop {
+            match host.events.recv().await {
+                Some(Event::Finished(_)) => break,
+                None => panic!("the host did not report a closed session"),
+                _ => {}
+            }
+        }
+        let new_viewer =
+            unattended::connect_to(Ok(address), name.clone(), None, key.clone(), local());
+        assert_eq!(outcome(new_viewer).await, Ok(true));
+        assert_eq!(sessions.len(), 9);
+    })
+    .await
+    .expect("timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_request_releases_an_unanswered_approval() {
+    timeout(Duration::from_secs(15), async {
+        let dir = scratch("cancelled-approval");
+        let machine = unattended::load_or_create_key(&dir.join("machine.key")).unwrap();
+        let first = unattended::load_or_create_key(&dir.join("first.key")).unwrap();
+        let second = unattended::load_or_create_key(&dir.join("second.key")).unwrap();
+        let access_path = dir.join("access.json");
+        let mut access = Access::default();
+        access.enabled = true;
+        access.save(&access_path).unwrap();
+
+        let mut listener = unattended::listen(local(), machine, access_path, || Ok(Box::new(Fake)));
+        let Some(Notice::Ready { address, .. }) = listener.notices.recv().await else {
+            panic!("listener did not start");
+        };
+        let viewer =
+            unattended::connect_to(Ok(address.clone()), "First".into(), None, first, local());
+        let Some(Notice::Ask { mut answer, .. }) = listener.notices.recv().await else {
+            panic!("first helper did not request approval");
+        };
+        let queued = unattended::connect_to(Ok(address), "Second".into(), None, second, local());
+        viewer.stop();
+        answer.closed().await;
+        let Some(Notice::Ask { name, .. }) = listener.notices.recv().await else {
+            panic!("next helper did not get a prompt after cancellation");
+        };
+        assert_eq!(name, "Second");
+        queued.stop();
+    })
+    .await
+    .expect("the cancelled request held the approval slot");
 }
 
 /// The holder hears when a helper leaves, so nothing keeps saying it is in.

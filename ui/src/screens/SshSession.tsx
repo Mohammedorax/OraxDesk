@@ -17,6 +17,7 @@ import { installTerminalClipboard } from "../lib/terminalClipboard";
 import { useCallback, useEffect, useMemo, useRef, type ReactNode } from "react";
 import type { Terminal } from "@xterm/xterm";
 import type { FitAddon } from "@xterm/addon-fit";
+import { SerializeAddon } from "@xterm/addon-serialize";
 import {
   authMethodLabel,
   readSessionParams,
@@ -56,6 +57,8 @@ const THUMBNAIL_SETTLE_MS = 1200;
  * above.
  */
 const CAPTURE_CLOSE_BUDGET_MS = 700;
+const PTY_CHECKPOINT = 2;
+const PTY_RESTORE = 3;
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
@@ -137,6 +140,10 @@ export function SshSession({
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
+  const serializerRef = useRef<SerializeAddon | null>(null);
+  const restoring = useRef(params.handoff === true);
+  const sessionIdRef = useRef(params.sessionId);
+  sessionIdRef.current = params.sessionId;
   const { push, dismiss: dismissToast } = useToasts();
 
   const bridge = useMemo<SessionBridge>(
@@ -148,7 +155,33 @@ export function SshSession({
       onDesktopResize: () => undefined,
       onCursorShape: () => undefined,
       onCursorPosition: () => undefined,
-      onPty: (_stream, bytes) => {
+      onPty: (stream, bytes) => {
+        const term = termRef.current;
+        if (!term) return;
+        if (stream === PTY_CHECKPOINT) {
+          const checkpointId = new TextDecoder().decode(bytes);
+          term.write("", () => {
+            const serializer = serializerRef.current;
+            if (termRef.current !== term || !serializer) return;
+            void safeInvoke("submit_terminal_checkpoint", {
+              sessionId: sessionIdRef.current, checkpointId,
+              cols: term.cols, rows: term.rows, content: serializer.serialize(),
+            }, null);
+          });
+          return;
+        }
+        if (stream === PTY_RESTORE) {
+          if (!restoring.current || bytes.byteLength < 4) return;
+          const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+          term.resize(data.getUint16(0, true), data.getUint16(2, true));
+          term.write(bytes.subarray(4), () => {
+            if (termRef.current !== term) return;
+            restoring.current = false;
+            fitRef.current?.fit();
+            sessionRef.current.sendTerminalResize(term.cols, term.rows);
+          });
+          return;
+        }
         // Both streams are written verbatim: stream 1 (a terminal-mode reset)
         // has to reach the terminal exactly like output to actually undo
         // whatever DEC private mode a dead link left switched on, it is only
@@ -156,7 +189,7 @@ export function SshSession({
         // the remote program said (FRAME_FORMAT.md msg_type=3). xterm decodes
         // UTF-8 itself and carries a partial sequence across writes, which is
         // exactly why the backend hands over bytes rather than a string.
-        termRef.current?.write(bytes);
+        term.write(bytes);
       },
     }),
     [],
@@ -244,20 +277,29 @@ export function SshSession({
     if (!container) return;
 
     const { term, fit, cancelWebgl } = createTerminal();
+    const serializer = new SerializeAddon();
+    term.loadAddon(serializer);
+    serializerRef.current = serializer;
     // Register the resize handler BEFORE the first fit, so the size that fit
     // measures is actually sent. Done the other way round (the original bug),
     // the opening fit fired into no handler, the ResizeObserver's later fit
     // was a no-op that changed nothing and so emitted nothing either, and the
     // only size the remote ever heard was whatever the connected-effect below
     // happened to read.
-    const dData = term.onData((d) => sessionRef.current.sendTerminalInput(new TextEncoder().encode(d)));
-    const dResize = term.onResize(({ cols, rows }) => sessionRef.current.sendTerminalResize(cols, rows));
+    const dData = term.onData((d) => {
+      if (!restoring.current) sessionRef.current.sendTerminalInput(new TextEncoder().encode(d));
+    });
+    const dResize = term.onResize(({ cols, rows }) => {
+      if (!restoring.current) sessionRef.current.sendTerminalResize(cols, rows);
+    });
     const stopClipboard = installTerminalClipboard(term, container);
     term.open(container);
     fit.fit();
     termRef.current = term;
     fitRef.current = fit;
-    const stopResizeWatch = watchTerminalResize(container, fit);
+    const stopResizeWatch = watchTerminalResize(container, {
+      fit: () => { if (!restoring.current) fit.fit(); },
+    });
 
     return () => {
       // BEFORE dispose(): a disposed terminal has no buffer to read. The
@@ -274,6 +316,7 @@ export function SshSession({
       term.dispose();
       termRef.current = null;
       fitRef.current = null;
+      serializerRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -296,7 +339,7 @@ export function SshSession({
    * that has never been told anything.
    */
   useEffect(() => {
-    if (session.state.state !== "connected") return;
+    if (session.state.state !== "connected" || restoring.current) return;
     const term = termRef.current;
     if (!term) return;
     // Measure NOW, not whatever the opening fit captured. By the time a

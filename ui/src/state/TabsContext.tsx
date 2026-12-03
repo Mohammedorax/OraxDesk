@@ -101,6 +101,7 @@ export interface TabSummary {
   state: SessionState;
   /** How many panes it is divided into. One means an ordinary tab. */
   paneCount: number;
+  undockSessionId?: string;
 }
 
 /** Where a session should be put when it finishes connecting. */
@@ -124,6 +125,7 @@ interface TabsContextValue {
   open: (id: string, params: SessionParams, target?: PaneTarget, background?: boolean) => void;
   /** Close a tab and everything in it. Every viewer unmounts, disconnecting. */
   close: (id: string) => void;
+  removeSessionPane: (sessionId: string) => void;
   /** Bring a tab (or, for null, the library) to the front. */
   select: (id: string | null) => void;
   /** Bring the tab holding this session forward and focus its pane. */
@@ -403,6 +405,15 @@ export function TabsProvider({ children }: { children: ReactNode }): ReactNode {
     },
     [close, patchTab, releaseClaim],
   );
+  const removeSessionPane = useCallback((sessionId: string): void => {
+    for (const tab of tabsRef.current) {
+      const pane = panes(tab.root).find((item) => item.sessionId === sessionId);
+      if (pane) {
+        closePane(tab.id, pane.id);
+        return;
+      }
+    }
+  }, [closePane]);
 
   const selectRelative = useCallback((delta: number): void => {
     const list = tabsRef.current;
@@ -698,6 +709,8 @@ export function TabsProvider({ children }: { children: ReactNode }): ReactNode {
           title: session?.title ?? named[0] ?? t("tabs.newPane"),
           state: session?.state ?? CONNECTING,
           paneCount: list.length,
+          undockSessionId: list.length === 1 && session?.state.state === "connected"
+            ? session.params.sessionId ?? undefined : undefined,
         };
       }),
     [tabs, sessions, t],
@@ -717,6 +730,7 @@ export function TabsProvider({ children }: { children: ReactNode }): ReactNode {
       activeTab,
       open,
       close,
+      removeSessionPane,
       select,
       selectSession,
       has,
@@ -740,7 +754,7 @@ export function TabsProvider({ children }: { children: ReactNode }): ReactNode {
       serializeActive,
     }),
     [
-      tabs, sessions, summaries, activeId, activeTab, open, close, select, selectSession,
+      tabs, sessions, summaries, activeId, activeTab, open, close, removeSessionPane, select, selectSession,
       has, selectRelative, selectIndex, closeActive, setTitle, setState, split, closePane,
       focusPane, reportArea, moveFocus, cycleFocus, adopt, resize, evenOut, toggleZoom, arrange,
       openArranged, serializeActive,

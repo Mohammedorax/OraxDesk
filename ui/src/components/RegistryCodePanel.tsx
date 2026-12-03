@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { writeClipboard } from "../lib/tauri";
 import { helpLink } from "../lib/help";
-import { rememberRegistryUrl, rememberedRegistryUrl, registry } from "../lib/support";
+import { rememberRegistryUrl, registry } from "../lib/support";
 import { useI18n } from "../lib/i18n";
 
 /**
@@ -14,7 +14,9 @@ import { useI18n } from "../lib/i18n";
  */
 export function RegistryCodePanel({ invitation }: { invitation: string }): ReactNode {
   const { t, lang } = useI18n();
-  const [url, setUrl] = useState(rememberedRegistryUrl());
+  const [url, setUrl] = useState("");
+  const [effectiveOrigin, setEffectiveOrigin] = useState<string | null>(null);
+  const urlEdited = useRef(false);
   const [code, setCode] = useState<string | null>(null);
   const [revokeToken, setRevokeToken] = useState<string | null>(null);
   const [codeOrigin, setCodeOrigin] = useState<string | null>(null);
@@ -34,7 +36,9 @@ export function RegistryCodePanel({ invitation }: { invitation: string }): React
     void registry
       .origin()
       .then((value) => {
-        if (alive && value !== "") setUrl(value);
+        if (!alive) return;
+        setEffectiveOrigin(value);
+        if (!urlEdited.current) setUrl(value);
       })
       .catch(() => undefined);
     return () => {
@@ -42,51 +46,39 @@ export function RegistryCodePanel({ invitation }: { invitation: string }): React
     };
   }, []);
 
-  // The registry's own answer about itself, so a person is told "its database
-  // is unreachable" rather than "the code could not be created".
-  //
-  // Debounced: the URL is typed, and asking the registry on every keystroke
-  // would be a request per letter for a field nobody is going to finish
-  // typing in one go.
+  // Probe the active registry without applying an address that is still being edited.
   useEffect(() => {
-    const target = url.trim();
-    if (target === "") {
-      setHealth(null);
-      return;
-    }
+    setHealth(null);
+    if (!effectiveOrigin || url.trim() !== effectiveOrigin) return;
     let alive = true;
-    const timer = window.setTimeout(() => {
-      void rememberRegistryUrl(target)
-        .then(() => (alive ? registry.health(target) : null))
-        .then((value) => {
-          if (alive && value) setHealth(value);
-        })
-        .catch(() => {
-          if (alive) setHealth(null);
-        });
-    }, 600);
+    void registry.health("").then((value) => {
+      if (alive) setHealth(value);
+    }).catch(() => undefined);
     return () => {
       alive = false;
-      window.clearTimeout(timer);
     };
-  }, [url]);
+  }, [effectiveOrigin, url]);
 
   const create = useCallback(async (): Promise<void> => {
     setBusy(true);
     setError("");
     setMessage("");
     const target = url.trim();
+    const override = urlEdited.current && target !== effectiveOrigin ? target : "";
     try {
-      await rememberRegistryUrl(target);
+      if (override) {
+        await rememberRegistryUrl(override);
+        setEffectiveOrigin(override);
+      }
       // Registering first is what puts this computer's number in the
       // registry. Without it, the number this person is about to read out
       // cannot be looked up by whoever is helping them, and the lookup
       // answers "no such device" for a computer that is right there.
-      await registry.registerDevice(target);
-      const result = await registry.createCode(target, invitation);
+      await registry.registerDevice(override);
+      const result = await registry.createCode(override, invitation);
       setCode(result.code);
       setRevokeToken(result.revoke_token);
-      setCodeOrigin(target);
+      setCodeOrigin(override || effectiveOrigin);
       // The app's language, not the browser's. The panel is read out to the
       // person being helped, and a time written in the browser's locale on
       // a machine whose system is in another language is a time nobody can
@@ -98,24 +90,24 @@ export function RegistryCodePanel({ invitation }: { invitation: string }): React
     } finally {
       setBusy(false);
     }
-  }, [invitation, lang, t, url]);
+  }, [effectiveOrigin, invitation, lang, t, url]);
 
   // One click on "Get a code" should end with a code on screen, not with a
   // second button that says "create a code". The registry URL is resolved
   // first, so this waits for the origin rather than firing at an empty URL.
   useEffect(() => {
     if (autoTried.current || code !== null || busy) return;
-    if (url.trim() === "") return;
+    if (!effectiveOrigin || urlEdited.current) return;
     autoTried.current = true;
     void create();
-  }, [busy, code, create, url]);
+  }, [busy, code, create, effectiveOrigin]);
 
   const withdraw = async () => {
     if (!revokeToken) return;
     setBusy(true);
     setError("");
     try {
-      await registry.revokeCode(codeOrigin ?? url.trim(), revokeToken);
+      await registry.revokeCode(codeOrigin ?? "", revokeToken);
       setCode(null);
       setRevokeToken(null);
       setCodeOrigin(null);
@@ -191,7 +183,7 @@ export function RegistryCodePanel({ invitation }: { invitation: string }): React
           <button
             type="button"
             className="btn-secondary mt-2 px-3 py-1 text-xs"
-            disabled={busy || url.trim() === ""}
+            disabled={busy || (urlEdited.current && url.trim() === "")}
             onClick={() => void create()}
           >
             {t("device.registerRetry")}
@@ -201,7 +193,7 @@ export function RegistryCodePanel({ invitation }: { invitation: string }): React
         <button
           type="button"
           className="btn-primary mt-2 px-3 py-1 text-xs"
-          disabled={busy || url.trim() === ""}
+          disabled={busy || (urlEdited.current && url.trim() === "")}
           onClick={() => void create()}
         >
           {t("registry.create")}
@@ -219,7 +211,11 @@ export function RegistryCodePanel({ invitation }: { invitation: string }): React
           <input
             type="url"
             value={url}
-            onChange={(event) => setUrl(event.target.value)}
+            disabled={busy}
+            onChange={(event) => {
+              urlEdited.current = true;
+              setUrl(event.target.value);
+            }}
             placeholder="https://orax-registry.example.workers.dev"
             dir="ltr"
             style={{ unicodeBidi: "isolate" }}

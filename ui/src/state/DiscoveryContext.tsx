@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -11,6 +12,7 @@ import type { DiscoveredHost, DiscoveryEventPayload, ScanProgress } from "../lib
 import { inTauri, mustInvoke, safeListen } from "../lib/tauri";
 import { MOCK_DISCOVERED, useMockData } from "../lib/mock";
 import { tNow } from "../lib/i18n";
+import { useSettings } from "./SettingsContext";
 
 interface DiscoveryContextValue {
   discovered: DiscoveredHost[];
@@ -24,6 +26,8 @@ export function DiscoveryProvider({ children }: { children: ReactNode }): ReactN
   const mock = useMockData();
   const [discovered, setDiscovered] = useState<DiscoveredHost[]>([]);
   const [scan, setScan] = useState<ScanProgress>({ running: false, done: 0, total: 0 });
+  const { settings } = useSettings();
+  const lifecycle = useRef(Promise.resolve());
 
   useEffect(() => {
     if (mock) {
@@ -31,15 +35,6 @@ export function DiscoveryProvider({ children }: { children: ReactNode }): ReactN
       return;
     }
     if (!inTauri()) return;
-    // No "run once" latch.
-    //
-    // StrictMode runs an effect, cleans it up, and runs it again on the same
-    // component instance, so a ref used as a latch means "run, then be
-    // cleaned up, and never run again": discovery was started, immediately
-    // stopped, and never started again, and the listener leaked because the
-    // cleanup ran before the listen promise had resolved. The other three
-    // contexts already use the pattern below, where the cleanup and the
-    // second run cancel out correctly.
     let unlisten: (() => void) | undefined;
     let cancelled = false;
     void safeListen<DiscoveryEventPayload>("discovery://event", (ev) => {
@@ -73,13 +68,28 @@ export function DiscoveryProvider({ children }: { children: ReactNode }): ReactN
       if (cancelled) fn();
       else unlisten = fn;
     });
-    void mustInvoke("start_discovery").catch(() => undefined);
     return () => {
       cancelled = true;
       unlisten?.();
-      void mustInvoke("stop_discovery").catch(() => undefined);
     };
   }, [mock]);
+
+  useEffect(() => {
+    if (!settings.discoverNearby || mock || !inTauri()) return;
+    let active = true;
+    let started = false;
+    lifecycle.current = lifecycle.current.then(async () => {
+      if (!active) return;
+      await mustInvoke("start_discovery");
+      started = true;
+    }).catch(() => undefined);
+    return () => {
+      active = false;
+      lifecycle.current = lifecycle.current.then(async () => {
+        if (started) await mustInvoke("stop_discovery");
+      }).catch(() => undefined);
+    };
+  }, [settings.discoverNearby, mock]);
 
   const startScan = useCallback(async (): Promise<void> => {
     if (mock) {

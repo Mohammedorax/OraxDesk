@@ -8,6 +8,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 While the version stays below 1.0, minor releases may contain breaking changes
 to stored data and to the IPC contract between the Rust core and the frontend.
 
+## [0.31.13] - 2026-12-03
+
+### Changed
+
+* The device number is centered above the library search. Add a device from Help & requests, and enter Arabic-Indic device numbers directly in search.
+* Improved the narrow file manager, transfer progress and recovery, and the timing of approval and update checks.
+
 ## [0.31.12] - 2026-12-03
 
 ### Added

@@ -13,7 +13,7 @@
  */
 import { BoundaryConnect } from "./BoundaryConnect";
 import { GetHelp } from "./GetHelp";
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useImperativeHandle, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import type { DiscoveredHost, HostProfile, ProtocolKind } from "../lib/types";
 import { DEFAULT_PORT, PROTOCOLS, hostProtocol, protocolLabel, protocolName } from "../lib/types";
 import {
@@ -24,7 +24,9 @@ import {
   parseConnectTarget,
   presetProtocol,
 } from "../lib/address";
+import { isDeviceNumber } from "../lib/help";
 import { classNames, fuzzyMatch, modKeyLabel } from "../lib/util";
+import { quickConnectShortcutLabel } from "../lib/connectionShortcuts";
 import { useI18n, type MessageKey } from "../lib/i18n";
 import { enterAction, modeToggle, type QuickMode } from "../lib/quickConnect";
 import { IconArrowRight, IconClock, IconMonitor, IconSearch, IconZap } from "./icons";
@@ -46,7 +48,7 @@ function looksLikeAddress(value: string): boolean {
   const text = value.trim();
   return (
     /^[0-9a-fA-F]{64}$/.test(text) ||
-    /^\d{9}$/.test(text.replace(/[\s.-]/g, "")) ||
+    isDeviceNumber(text) ||
     /[:/@]/.test(text) ||
     /^(vnc|rdp|ssh):\/\//i.test(text)
   );
@@ -104,10 +106,12 @@ export function QuickConnect({
   discovered,
   recents,
   inputRef,
+  focusRef,
   onConnectHost,
   onConnectAddress,
   onRemember,
   onSearch,
+  shortcut = quickConnectShortcutLabel("t"),
   embedded = false,
   showSupport = true,
 }: {
@@ -116,11 +120,13 @@ export function QuickConnect({
   /** Previously quick-connected addresses, most recent first. */
   recents: string[];
   inputRef: React.RefObject<HTMLInputElement | null>;
+  focusRef?: Ref<(mode: QuickMode) => void>;
   onConnectHost: (host: HostProfile) => void;
   onConnectAddress: (protocol: ProtocolKind, address: string, port: number) => void;
   onRemember: (address: string) => void;
   /** In search mode this feeds the Library filter. */
   onSearch?: (value: string) => void;
+  shortcut?: string;
   /** The header draws the field without its own border and padding. */
   embedded?: boolean;
   /** The sidebar owns the support actions when the field is in the header. */
@@ -137,6 +143,12 @@ export function QuickConnect({
   const listRef = useRef<HTMLDivElement>(null);
   const searchMode = mode === "search";
   const toggle = modeToggle(mode);
+  useImperativeHandle(focusRef, () => (nextMode: QuickMode) => {
+    setMode(nextMode);
+    setOpen(true);
+    inputRef.current?.focus();
+    inputRef.current?.select();
+  }, [inputRef]);
 
   // Typing ALWAYS filters the Library, in both modes: the mode decides what
   // Enter does, never whether this field is a search box. Flipping to connect
@@ -448,91 +460,88 @@ export function QuickConnect({
 
   return (
     <div className={classNames(
-      embedded ? "flex min-w-0 flex-1 items-center gap-2" : "flex items-center gap-2 border-b border-subtle bg-surface/40 px-4 py-2",
+      embedded ? "flex min-w-0 flex-1 flex-wrap items-center gap-2" : "flex items-center gap-2 border-b border-subtle bg-surface/40 px-4 py-2",
       showError && "flex-wrap",
     )}>
       {showSupport ? <BoundaryConnect /> : null}
       {showSupport ? <GetHelp /> : null}
-      <div className={embedded ? "relative min-w-36 flex-1 md:max-w-xl" : "relative min-w-[17rem] flex-1 md:max-w-xl"}>
-        {searchMode ? (
-          <IconSearch
-            size={15}
-            className="pointer-events-none absolute start-2.5 top-1/2 -translate-y-1/2 text-tertiary"
-          />
-        ) : (
-          <IconMonitor
-            size={15}
-            className="pointer-events-none absolute start-2.5 top-1/2 -translate-y-1/2 text-tertiary"
-          />
-        )}
-        <input
-          ref={inputRef}
-          className={searchMode ? "field !pe-20 !ps-8" : "field mono !pe-20 !ps-8"}
-          placeholder={
-            searchMode
-              ? t("library.searchPlaceholder", { chord: modKeyLabel })
-              : t("quick.placeholder", { key: modKeyLabel })
-          }
-          aria-label={searchMode ? t("library.searchAria") : t("quick.label")}
-          spellCheck={false}
-          autoComplete="off"
-          // An address is not a sentence, and the layout is right-to-left by
-          // default in this app: without this, the bidi algorithm reorders
-          // the parts of `192.168.1.20:1` and `rdp://frontdesk`, and the
-          // text ends up somewhere other than where it was typed.
-          dir={searchMode ? undefined : "ltr"}
-          style={searchMode ? undefined : { unicodeBidi: "isolate" }}
-          role="combobox"
-          aria-expanded={showList}
-          aria-controls={showList ? "quick-connect-list" : undefined}
-          aria-autocomplete="list"
-          /*
-            The option the arrow keys have reached.
+      <div className={embedded ? "relative min-w-40 flex-1" : "relative min-w-[17rem] flex-1 md:max-w-xl"}>
+        <div className="flex min-w-0 items-center gap-2 rounded-md border border-subtle bg-inset px-2.5 focus-within:border-accent">
+          {searchMode ? (
+            <IconSearch size={16} className="shrink-0 text-tertiary" aria-hidden="true" />
+          ) : (
+            <IconMonitor size={16} className="shrink-0 text-tertiary" aria-hidden="true" />
+          )}
+          <input
+            ref={inputRef}
+            className={classNames("min-h-10 min-w-0 flex-1 bg-transparent text-sm text-primary placeholder:text-tertiary", !searchMode && "mono")}
+            placeholder={
+              searchMode
+                ? t("library.searchPlaceholder", { chord: modKeyLabel })
+                : t("quick.placeholder", { shortcut })
+            }
+            aria-label={searchMode ? t("library.searchAria") : t("quick.label")}
+            spellCheck={false}
+            autoComplete="off"
+            // An address is not a sentence, and the layout is right-to-left by
+            // default in this app: without this, the bidi algorithm reorders
+            // the parts of `192.168.1.20:1` and `rdp://frontdesk`, and the
+            // text ends up somewhere other than where it was typed.
+            dir={searchMode ? undefined : "ltr"}
+            style={searchMode ? undefined : { unicodeBidi: "isolate" }}
+            role="combobox"
+            aria-expanded={showList}
+            aria-controls={showList ? "quick-connect-list" : undefined}
+            aria-autocomplete="list"
+            /*
+              The option the arrow keys have reached.
 
-            The combobox pattern keeps the DOM focus in the text field and
-            points at the active option with `aria-activedescendant`, so a
-            screen reader says which row is highlighted. Without it the field
-            announced only what was typed, and the person had no idea which
-            of the suggestions Enter would take.
-          */
-          aria-activedescendant={
-            showList && selected >= 0 ? `quick-connect-option-${selected}` : undefined
-          }
-          aria-invalid={showError || undefined}
-          aria-describedby={showError ? feedbackId : undefined}
-          value={value}
-          onChange={(e) => {
-            const next = e.target.value;
-            setValue(next);
-            setAttempted(false);
-            setOpen(true);
-            if (searchMode && looksLikeAddress(next)) setConnectMode();
-          }}
-          onFocus={() => setOpen(true)}
-          onBlur={() => setOpen(false)}
-          onKeyDown={onKeyDown}
-        />
-        {/*
-          A two-state toggle named for the thing it toggles: the label is
-          always "connect", and aria-pressed says whether connect mode IS on.
-          The tooltip names what clicking does. The old version showed the
-          mode you would switch TO while aria-pressed described the mode you
-          were in, so the name and the state were about two modes at once.
-        */}
-        <button
-          type="button"
-          className="absolute end-1 top-1/2 -translate-y-1/2 rounded-sm bg-inset px-1.5 py-1 text-2xs font-medium text-secondary hover:bg-raised hover:text-primary"
-          title={t(toggle.hintKey)}
-          aria-pressed={toggle.pressed}
-          onMouseDown={(event) => event.preventDefault()}
-          onClick={() => {
-            if (searchMode) setConnectMode();
-            else setSearchMode();
-            inputRef.current?.focus();
-          }}
-        >
-          {t("quick.modeConnect")}
-        </button>
+              The combobox pattern keeps the DOM focus in the text field and
+              points at the active option with `aria-activedescendant`, so a
+              screen reader says which row is highlighted. Without it the field
+              announced only what was typed, and the person had no idea which
+              of the suggestions Enter would take.
+            */
+            aria-activedescendant={
+              showList && selected >= 0 ? `quick-connect-option-${selected}` : undefined
+            }
+            aria-invalid={showError || undefined}
+            aria-describedby={showError ? feedbackId : undefined}
+            value={value}
+            onChange={(e) => {
+              const next = e.target.value;
+              setValue(next);
+              setAttempted(false);
+              setOpen(true);
+              if (searchMode && looksLikeAddress(next)) setConnectMode();
+            }}
+            onFocus={() => setOpen(true)}
+            onBlur={() => setOpen(false)}
+            onKeyDown={onKeyDown}
+          />
+          {/*
+            A two-state toggle named for the thing it toggles: the label is
+            always "connect", and aria-pressed says whether connect mode IS on.
+            The tooltip names what clicking does. The old version showed the
+            mode you would switch TO while aria-pressed described the mode you
+            were in, so the name and the state were about two modes at once.
+          */}
+          <button
+            type="button"
+            className={classNames("min-h-7 shrink-0 rounded-sm px-2 text-xs font-medium",
+              searchMode ? "bg-raised text-secondary hover:text-primary" : "bg-accent/15 text-accent")}
+            title={t(toggle.hintKey)}
+            aria-pressed={toggle.pressed}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => {
+              if (searchMode) setConnectMode();
+              else setSearchMode();
+              inputRef.current?.focus();
+            }}
+          >
+            {t("quick.modeConnect")}
+          </button>
+        </div>
         {showList ? (
           <div
             ref={listRef}

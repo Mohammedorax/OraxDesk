@@ -45,7 +45,7 @@ export interface FilePanelProps {
   /** Display name of the remote computer, for headings and the drop overlay. */
   hostName: string;
   onClose: () => void;
-  allowFolderTransfers?: boolean;
+  transport: "boundary" | "sftp";
 }
 
 // --------------------------------------------------------------- formatting
@@ -100,12 +100,13 @@ function formatWhen(ts: number | null, lang: string): string {
 
 // ------------------------------------------------------------------- panel
 
-export function FilePanel({ files, hostName, onClose, allowFolderTransfers = true }: FilePanelProps): ReactNode {
+export function FilePanel({ files, hostName, onClose, transport }: FilePanelProps): ReactNode {
   const t = useT();
   const [focused, setFocused] = useState<Pane>("local");
   const [renaming, setRenaming] = useState<{ pane: Pane; path: string; name: string } | null>(null);
   const [creating, setCreating] = useState<{ pane: Pane; name: string } | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<{ pane: Pane; paths: string[] } | null>(null);
+  const [pasteStatus, setPasteStatus] = useState<"reading" | "empty" | "failed" | null>(null);
 
   const conn = files.conn;
   const busy = conn.state === "connecting";
@@ -134,6 +135,7 @@ export function FilePanel({ files, hostName, onClose, allowFolderTransfers = tru
 
   const activePane = focused === "local" ? files.local : files.remote;
   const canTransfer = conn.state === "connected";
+  const allowFolderTransfers = transport === "sftp";
   const hasSelectedLocalFolder = !allowFolderTransfers && files.local.entries.some(
     (entry) => entry.isDir && files.local.selected.includes(entry.path),
   );
@@ -156,6 +158,13 @@ export function FilePanel({ files, hostName, onClose, allowFolderTransfers = tru
     await files.download(files.remote.selected, dir);
   }, [canDownload, files]);
 
+  const pasteFiles = async (): Promise<void> => {
+    if (!canTransfer || !files.remote.path || pasteStatus === "reading") return;
+    setPasteStatus("reading");
+    const result = await files.uploadFromClipboard();
+    setPasteStatus(result === "submitted" ? null : result);
+  };
+
   return (
     <div
       className="fade-in absolute inset-0 z-30 flex flex-col bg-scrim"
@@ -166,7 +175,7 @@ export function FilePanel({ files, hostName, onClose, allowFolderTransfers = tru
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="m-auto flex h-[min(88vh,760px)] w-[min(96vw,1180px)] flex-col overflow-hidden rounded-lg border border-subtle bg-surface shadow-(--shadow-pop)">
+      <div className="@container m-auto flex h-[min(88vh,760px)] w-[min(96vw,1180px)] max-w-full flex-col overflow-hidden rounded-lg border border-subtle bg-surface shadow-(--shadow-pop)">
         {/* ------------------------------------------------------- header */}
         <div className="flex items-center justify-between border-b border-subtle px-4 py-2.5">
           <h2 className="truncate text-sm font-semibold text-primary">
@@ -174,9 +183,9 @@ export function FilePanel({ files, hostName, onClose, allowFolderTransfers = tru
           </h2>
           <div className="flex items-center gap-2">
             {conn.state === "connected" ? (
-              <span className="text-2xs text-tertiary">
-                {conn.username}@{conn.host} · SFTP
-              </span>
+              <bdi dir="ltr" className="text-2xs text-tertiary">
+                {transport === "boundary" ? "Boundary" : `${conn.username}@${conn.host} · SFTP`}
+              </bdi>
             ) : null}
             <button
               type="button"
@@ -216,9 +225,27 @@ export function FilePanel({ files, hostName, onClose, allowFolderTransfers = tru
             {conn.message}
           </div>
         ) : null}
+        {pasteStatus === "empty" || pasteStatus === "failed" ? (
+          <p role="status" className="border-b border-subtle px-4 py-2 text-sm text-secondary">
+            {t(pasteStatus === "empty" ? "files.clipboardEmpty" : "files.clipboardFailed")}
+          </p>
+        ) : null}
 
         {/* -------------------------------------------------------- panes */}
-        <div className="flex min-h-0 flex-1">
+        <div className="flex min-h-0 flex-1 flex-col @[800px]:flex-row">
+          <div className="flex shrink-0 gap-2 border-b border-subtle px-3 py-2 @[800px]:hidden" role="group" aria-label={t("files.panes")}>
+            {(["local", "remote"] as const).map((pane) => (
+              <button
+                key={pane}
+                type="button"
+                className={classNames("min-w-0 flex-1 truncate px-2 py-1 text-xs", focused === pane ? "btn-primary" : "btn-secondary")}
+                aria-pressed={focused === pane}
+                onClick={() => setFocused(pane)}
+              >
+                {pane === "local" ? t("files.localPane") : t("files.remotePane", { host: hostName })}
+              </button>
+            ))}
+          </div>
           <FilePane
             pane="local"
             title={t("files.localPane")}
@@ -234,10 +261,10 @@ export function FilePanel({ files, hostName, onClose, allowFolderTransfers = tru
 
           {/* transfer buttons live between the panes, arrows pointing the
               way the bytes go */}
-          <div className="flex w-24 shrink-0 flex-col items-center justify-center gap-2 border-x border-subtle bg-inset/40 px-2">
+          <div className="order-last flex shrink-0 flex-wrap items-center justify-center gap-2 border-t border-subtle bg-inset/40 p-2 @[800px]:order-none @[800px]:w-24 @[800px]:flex-col @[800px]:border-x @[800px]:border-t-0">
             <button
               type="button"
-              className="btn-primary w-full px-2 py-1.5 text-xs"
+              className="btn-primary px-2 py-1.5 text-xs @[800px]:w-full"
               disabled={!canTransfer || busy || hasSelectedLocalFolder}
               title={
                 canTransfer
@@ -250,7 +277,16 @@ export function FilePanel({ files, hostName, onClose, allowFolderTransfers = tru
             </button>
             <button
               type="button"
-              className="btn-secondary w-full px-2 py-1.5 text-xs"
+              className="btn-secondary px-2 py-1.5 text-xs @[800px]:w-full"
+              disabled={!canTransfer || !files.remote.path || pasteStatus === "reading"}
+              title={t("files.pasteTitle")}
+              onClick={() => void pasteFiles()}
+            >
+              {t("files.paste")}
+            </button>
+            <button
+              type="button"
+              className="btn-secondary px-2 py-1.5 text-xs @[800px]:w-full"
               disabled={!canDownload}
               title={t("files.downloadTitle")}
               onClick={() => void doDownload()}
@@ -258,10 +294,6 @@ export function FilePanel({ files, hostName, onClose, allowFolderTransfers = tru
               {t("files.download")}
             </button>
           </div>
-          {hasSelectedLocalFolder || hasSelectedRemoteFolder ? (
-            <p role="status" className="px-3 pb-2 text-xs text-secondary">{t("files.folderTransferUnavailable")}</p>
-          ) : null}
-
           <FilePane
             pane="remote"
             title={t("files.remotePane", { host: hostName })}
@@ -273,11 +305,16 @@ export function FilePanel({ files, hostName, onClose, allowFolderTransfers = tru
             setRenaming={setRenaming}
             onRequestDelete={(paths) => setConfirmDelete({ pane: "remote", paths })}
             disabled={conn.state !== "connected"}
+            onPasteFiles={canTransfer && files.remote.path ? pasteFiles : undefined}
           />
         </div>
 
+        {hasSelectedLocalFolder || hasSelectedRemoteFolder ? (
+          <p role="status" className="px-3 py-1 text-xs text-secondary">{t("files.folderTransferUnavailable")}</p>
+        ) : null}
+
         {/* ------------------------------------------------------ toolbar */}
-        <div className="flex items-center gap-2 border-t border-subtle px-3 py-2">
+        <div className="flex flex-wrap items-center gap-2 border-t border-subtle px-3 py-2">
           <button
             type="button"
             className="btn-secondary px-2.5 py-1 text-xs"
@@ -325,7 +362,7 @@ export function FilePanel({ files, hostName, onClose, allowFolderTransfers = tru
             </button>
           ) : null}
           <span className="flex-1" />
-          <span className="text-2xs text-tertiary">
+          <span className="hidden text-2xs text-tertiary @[540px]:block">
             {t("files.keysHint")}
           </span>
         </div>
@@ -384,6 +421,7 @@ export function FilePanel({ files, hostName, onClose, allowFolderTransfers = tru
 // -------------------------------------------------------------------- pane
 
 interface FilePaneProps {
+  onPasteFiles?: () => Promise<void>;
   pane: Pane;
   title: string;
   state: PaneState;
@@ -406,6 +444,7 @@ function FilePane({
   onFocus,
   setRenaming,
   onRequestDelete,
+  onPasteFiles,
 }: FilePaneProps): ReactNode {
   const t = useT();
   const lang = useLang();
@@ -458,6 +497,11 @@ function FilePane({
   const onKeyDown = useCallback(
     (e: React.KeyboardEvent): void => {
       const mod = e.metaKey || e.ctrlKey;
+      if (onPasteFiles && mod && !e.altKey && !e.shiftKey && e.code === "KeyV") {
+        e.preventDefault();
+        if (!e.repeat) void onPasteFiles();
+        return;
+      }
       if (mod && e.key.toLowerCase() === "a") {
         e.preventDefault();
         files.setSelection(pane, visible.map((v) => v.path));
@@ -504,7 +548,7 @@ function FilePane({
           break;
       }
     },
-    [cursor, files, onRequestDelete, open, pane, setRenaming, state.selected, visible],
+    [cursor, files, onPasteFiles, onRequestDelete, open, pane, setRenaming, state.selected, visible],
   );
 
   const crumbs = breadcrumbs(state.path);
@@ -512,8 +556,8 @@ function FilePane({
   return (
     <section
       className={classNames(
-        "flex min-w-0 flex-1 flex-col",
-        focused ? "bg-surface" : "bg-surface/70",
+        "min-h-0 min-w-0 flex-1 flex-col @[800px]:flex",
+        focused ? "flex bg-surface" : "hidden bg-surface/70",
       )}
       aria-label={title}
       onPointerDown={() => {
@@ -569,10 +613,12 @@ function FilePane({
       </nav>
 
       {/* column headers / sort */}
-      <div className="grid grid-cols-[1fr_5rem_9rem] items-center gap-2 border-b border-subtle px-3 py-1 text-2xs text-tertiary">
+      <div className="grid grid-cols-[minmax(0,1fr)_4rem] items-center gap-2 border-b border-subtle px-3 py-1 text-2xs text-tertiary @[540px]:grid-cols-[minmax(0,1fr)_5rem_9rem]">
         <SortButton label={t("files.colName")} active={state.sort === "name"} asc={state.sortAsc} onClick={() => files.setSort(pane, "name")} />
         <SortButton label={t("files.colSize")} active={state.sort === "size"} asc={state.sortAsc} onClick={() => files.setSort(pane, "size")} align="right" />
-        <SortButton label={t("files.colModified")} active={state.sort === "date"} asc={state.sortAsc} onClick={() => files.setSort(pane, "date")} align="right" />
+        <span className="hidden @[540px]:contents">
+          <SortButton label={t("files.colModified")} active={state.sort === "date"} asc={state.sortAsc} onClick={() => files.setSort(pane, "date")} align="right" />
+        </span>
       </div>
 
       {/* rows */}
@@ -608,7 +654,7 @@ function FilePane({
                 aria-selected={selected}
                 tabIndex={-1}
                 className={classNames(
-                  "grid cursor-default grid-cols-[1fr_5rem_9rem] items-center gap-2 px-3 py-1 text-xs",
+                  "grid cursor-default grid-cols-[minmax(0,1fr)_4rem] items-center gap-2 px-3 py-1 text-xs @[540px]:grid-cols-[minmax(0,1fr)_5rem_9rem]",
                   selected ? "bg-accent/15 text-primary" : "text-secondary hover:bg-inset",
                   i === cursor && focused ? "ring-1 ring-inset ring-(--accent)" : "",
                 )}
@@ -625,7 +671,7 @@ function FilePane({
                 <span className="text-end tabular-nums text-tertiary">
                   {entry.isDir ? "-" : formatBytes(entry.size)}
                 </span>
-                <span className="truncate text-end tabular-nums text-tertiary">
+                <span className="hidden truncate text-end tabular-nums text-tertiary @[540px]:block">
                   {formatWhen(entry.modified, lang)}
                 </span>
               </div>
@@ -675,7 +721,11 @@ function SortButton({
 
 // ------------------------------------------------------------------ queue
 
-export function TransferQueue({ files }: { files: FilesApi }): ReactNode {
+type TransferQueueFiles = Pick<FilesApi,
+  "active" | "transfers" | "conn" | "cancel" | "retry" | "retryAs" | "skipConflict" | "clearFinished"
+>;
+
+export function TransferQueue({ files }: { files: TransferQueueFiles }): ReactNode {
   const t = useT();
   const [resolveConflict, setResolveConflict] = useState<Transfer | null>(null);
   const running = files.active;
@@ -795,9 +845,13 @@ function TransferRow({
   canSaveAs: boolean;
 }): ReactNode {
   const t = useT();
-  const pct =
-    transfer.total > 0 ? Math.min(100, Math.round((transfer.transferred / transfer.total) * 100)) : 0;
+  const hasTotal = transfer.total > 0;
+  const completed = transfer.state === "completed";
+  const pct = completed ? 100 : hasTotal
+    ? Math.max(0, Math.min(99, Math.floor((transfer.transferred / transfer.total) * 100)))
+    : 0;
   const running = transfer.state === "running";
+  const indeterminate = running && !hasTotal;
   const tone =
     transfer.state === "failed"
       ? "bg-danger"
@@ -815,22 +869,30 @@ function TransferRow({
       <span className="min-w-0 flex-1 basis-24">
         <span dir="auto" className="block break-words text-secondary">{transfer.name}</span>
         <span className="mt-0.5 block h-1 overflow-hidden rounded-pill bg-inset"
-          role={running && transfer.total > 0 ? "progressbar" : undefined}
+          role={running ? "progressbar" : undefined}
           aria-label={running ? transfer.name : undefined}
-          aria-valuenow={running && transfer.total > 0 ? pct : undefined}>
+          aria-valuenow={running && hasTotal ? pct : undefined}>
           <span
-            className={classNames("block h-full", tone)}
-            style={{ width: `${isActiveTransfer(transfer) ? pct : 100}%` }}
+            className={classNames("block h-full", tone, indeterminate && "motion-safe:animate-pulse")}
+            style={{ width: indeterminate ? "35%" : `${pct}%` }}
           />
         </span>
       </span>
       <span className="tabular-nums text-tertiary">
-        {running ? `${pct}% · ${formatBytes(transfer.transferred)}` : stateLabel(t, transfer)}
+        {running ? (
+          <bdi dir="ltr">
+            {hasTotal
+              ? `${pct}% · ${formatBytes(transfer.transferred)} / ${formatBytes(transfer.total)}`
+              : formatBytes(transfer.transferred)}
+          </bdi>
+        ) : completed ? (
+          <>{t("files.done")} · <bdi dir="ltr">100% · {formatBytes(hasTotal ? transfer.total : transfer.transferred)}</bdi></>
+        ) : stateLabel(t, transfer)}
       </span>
-      <span className="tabular-nums text-tertiary">{running ? formatRate(transfer.bytesPerSec) : ""}</span>
-      <span className="tabular-nums text-tertiary">
-        {running ? formatEta(transfer.transferred, transfer.total, transfer.bytesPerSec) : ""}
-      </span>
+      <bdi dir="ltr" className="tabular-nums text-tertiary">{running ? formatRate(transfer.bytesPerSec) : ""}</bdi>
+      <bdi dir="ltr" className="tabular-nums text-tertiary">
+        {running && hasTotal ? formatEta(transfer.transferred, transfer.total, transfer.bytesPerSec) : ""}
+      </bdi>
       {isActiveTransfer(transfer) ? (
         <button
           type="button"
@@ -892,8 +954,6 @@ function stateLabel(t: Translate, transfer: Transfer): string {
   switch (transfer.state) {
     case "queued":
       return t("files.queued");
-    case "completed":
-      return t("files.done", { size: formatBytes(transfer.total) });
     case "cancelled":
       return t("files.cancelled");
     case "failed":

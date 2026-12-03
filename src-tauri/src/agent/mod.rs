@@ -2207,6 +2207,7 @@ mod tests {
             thumbnails: Default::default(),
             last_pointer_mask: Arc::new(AtomicI32::new(-1)),
             facts: Default::default(),
+            view: None,
         };
         entry.facts.lock().state = SessionState::Connected;
         (entry, receiver)
@@ -3222,6 +3223,7 @@ mod tests {
             thumbnails: Default::default(),
             last_pointer_mask: Arc::new(AtomicI32::new(-1)),
             facts: Default::default(),
+            view: None,
         };
         entry.facts.lock().state = SessionState::Connected;
         let mut sessions = HashMap::new();
@@ -3369,6 +3371,7 @@ mod tests {
             thumbnails: Default::default(),
             last_pointer_mask: Arc::new(AtomicI32::new(-1)),
             facts: Default::default(),
+            view: None,
         };
         entry.facts.lock().state = SessionState::Connected;
         entry.facts.lock().size = Some((1920, 1080));

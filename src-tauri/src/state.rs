@@ -299,6 +299,7 @@ pub struct SessionEntry {
     /// What the shell has heard about this session that it used to forward and
     /// forget (see [`SessionFacts`]).
     pub facts: Arc<Mutex<SessionFacts>>,
+    pub(crate) view: Option<Arc<Mutex<crate::session_view::SessionView>>>,
 }
 
 /// The two facts about a live session the shell now keeps rather than only
@@ -1090,6 +1091,7 @@ mod tests {
                     thumbnails: Default::default(),
                     last_pointer_mask: Arc::new(std::sync::atomic::AtomicI32::new(-1)),
                     facts: Default::default(),
+                    view: None,
                 },
             );
             self

@@ -126,12 +126,7 @@ fn spawn_forwarder(app: AppHandle, rx: crossbeam_channel::Receiver<CapturedKey>)
                 let Some(state) = app.try_state::<AppState>() else {
                     continue;
                 };
-                let Ok(sender) = state.command_sender(&desire.session_id, &desire.window_label)
-                else {
-                    continue;
-                };
-                // `blocking_send`, not `try_send`, and this is the same
-                // choice `send_input` makes for key events
+                // Wait for queue capacity, as `send_input` does for key events
                 // (`commands/session.rs`): a key event is never safe to shed.
                 // `try_send` drops it silently when the 256-slot command queue
                 // is momentarily full, and the event most likely to be dropped
@@ -142,21 +137,19 @@ fn spawn_forwarder(app: AppHandle, rx: crossbeam_channel::Receiver<CapturedKey>)
                 // precise failure `release_all_input` exists to clean up
                 // after; better to make the forwarder wait for room.
                 //
-                // Blocking here is safe and it is bounded in the way that
-                // matters. This is a dedicated OS thread with no async runtime
-                // on it, so `blocking_send` parks the thread rather than
-                // panicking; keys that arrive meanwhile queue on the crossbeam
-                // channel behind it, in order, so a press and its release
-                // cannot be separated or reordered. A session that has really
-                // gone away drops its receiver and this returns an error
-                // immediately rather than waiting.
-                let _ = sender.blocking_send(ClientCommand::Key {
-                    keysym: key.keysym,
-                    // The XT scancode drives the layout-independent QEMU
-                    // extended-key-event path (PRD/06 §2.2).
-                    keycode: Some(key.scancode),
-                    down: key.down,
-                });
+                // This is a dedicated thread. The command also rechecks the
+                // window binding after waiting, in case the viewer moved.
+                let _ = tauri::async_runtime::block_on(super::session::send_command(
+                    state.inner(),
+                    &desire.session_id,
+                    &desire.window_label,
+                    ClientCommand::Key {
+                        keysym: key.keysym,
+                        // The XT scancode drives QEMU extended key events.
+                        keycode: Some(key.scancode),
+                        down: key.down,
+                    },
+                ));
             }
             tracing::debug!("capture forwarder stopped");
         });
@@ -259,8 +252,17 @@ pub async fn capture_start(
     #[cfg(not(target_os = "windows"))]
     let native: Option<isize> = None;
 
+    let app_for_capture = app.clone();
     let status = tauri::async_runtime::spawn_blocking(move || {
         let mut controller = capture.controller.lock();
+        // The session can move while this request waits for the native hook.
+        if app_for_capture
+            .state::<AppState>()
+            .command_sender(&id, &window_label)
+            .is_err()
+        {
+            return Ok(CaptureStatus::Inactive);
+        }
         controller.set_target_window(native);
         let result = controller.start(&id);
         if result.is_ok() {
@@ -284,26 +286,34 @@ pub async fn capture_start(
 #[tauri::command]
 pub async fn capture_stop(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<CaptureState>>,
     session_id: String,
 ) -> Result<CaptureStatus, String> {
     validate_session_id(&session_id)?;
     let capture = state.inner().clone();
     let id = session_id.clone();
+    let label = window.label().to_string();
 
-    let status = tauri::async_runtime::spawn_blocking(move || {
+    let (status, stopped) = tauri::async_runtime::spawn_blocking(move || {
+        let mut controller = capture.controller.lock();
         let mut desired = capture.desired.lock();
-        if desired.as_ref().map(|d| d.session_id.as_str()) == Some(id.as_str()) {
-            *desired = None;
+        if !desired
+            .as_ref()
+            .is_some_and(|d| d.session_id == id && d.window_label == label)
+        {
+            return (controller.status(), false);
         }
-        drop(desired);
-        capture.controller.lock().stop(&id)
+        *desired = None;
+        (controller.stop(&id), true)
     })
     .await
     .map_err(|e| e.to_string())?;
 
-    tracing::info!(session = %session_id, "keyboard capture released");
-    emit_status(&app, status, Some(&session_id));
+    if stopped {
+        tracing::info!(session = %session_id, "keyboard capture released");
+        emit_status(&app, status, Some(&session_id));
+    }
     Ok(status)
 }
 
@@ -346,16 +356,18 @@ pub fn disarm_for_window(app: &AppHandle, window_label: &str) {
     let Some(capture) = app.try_state::<Arc<CaptureState>>() else {
         return;
     };
+    let mut controller = capture.controller.lock();
     let Some(desire) = capture.desired() else {
         return;
     };
     if desire.window_label != window_label {
         return;
     }
-    if capture.owner().as_deref() != Some(desire.session_id.as_str()) {
+    if controller.owner() != Some(desire.session_id.as_str()) {
         return;
     }
-    let status = capture.controller.lock().release();
+    let status = controller.release();
+    drop(controller);
     tracing::debug!(session = %desire.session_id, "capture disarmed (window blurred)");
     emit_status(app, status, Some(&desire.session_id));
 }
@@ -374,34 +386,22 @@ pub fn rearm_for_window(app: &AppHandle, window_label: &str) {
     let Some(capture) = app.try_state::<Arc<CaptureState>>() else {
         return;
     };
+    let mut controller = capture.controller.lock();
     let Some(desire) = capture.desired() else {
         return;
     };
     if desire.window_label != window_label {
         return;
     }
-    let status = match capture.controller.lock().start(&desire.session_id) {
+    let status = match controller.start(&desire.session_id) {
         Ok(status) => status,
         Err(e) => {
             tracing::warn!(session = %desire.session_id, "could not re-arm capture: {e}");
             CaptureStatus::Inactive
         }
     };
+    drop(controller);
     emit_status(app, status, Some(&desire.session_id));
-}
-
-/// Fully release capture for a session (disconnect, window close, view-only).
-pub fn release_for_session(app: &AppHandle, session_id: &str) {
-    let Some(capture) = app.try_state::<Arc<CaptureState>>() else {
-        return;
-    };
-    let mut desired = capture.desired.lock();
-    if desired.as_ref().map(|d| d.session_id.as_str()) == Some(session_id) {
-        *desired = None;
-    }
-    drop(desired);
-    let status = capture.controller.lock().stop(session_id);
-    emit_status(app, status, Some(session_id));
 }
 
 /// Fully release capture when the window that holds it goes away.
@@ -412,11 +412,18 @@ pub fn release_for_window(app: &AppHandle, window_label: &str) {
     let Some(capture) = app.try_state::<Arc<CaptureState>>() else {
         return;
     };
-    let Some(desire) = capture.desired() else {
-        return;
+    let stopped = {
+        let mut controller = capture.controller.lock();
+        let mut desired = capture.desired.lock();
+        desired
+            .take_if(|d| d.window_label == window_label)
+            .map(|d| {
+                let status = controller.stop(&d.session_id);
+                (d.session_id, status)
+            })
     };
-    if desire.window_label == window_label {
-        release_for_session(app, &desire.session_id);
+    if let Some((session_id, status)) = stopped {
+        emit_status(app, status, Some(&session_id));
     }
 }
 

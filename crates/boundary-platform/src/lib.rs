@@ -9,6 +9,13 @@ use xcap::Monitor;
 #[cfg(windows)]
 pub mod system;
 
+pub fn clipboard_file_paths() -> Result<Vec<std::path::PathBuf>, arboard::Error> {
+    match arboard::Clipboard::new()?.get().file_list() {
+        Err(arboard::Error::ContentNotAvailable) => Ok(Vec::new()),
+        result => result,
+    }
+}
+
 /// Attach this thread to the desktop with the input, where that matters.
 fn on_input_desktop() {
     #[cfg(windows)]

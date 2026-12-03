@@ -33,7 +33,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-it("limits attempts to once per day and recovers from clock changes", () => {
+it("limits successful checks to once per day and recovers from clock changes", () => {
   const { updateCheckDue } = updater;
   expect(updateCheckDue(now, 0)).toBe(true);
   expect(updateCheckDue(now, now - day + 1)).toBe(false);
@@ -77,6 +77,20 @@ it("allows an immediate manual retry after a failed automatic check", async () =
   await expect(updater.checkDailyUpdate()).rejects.toThrow("Network offline");
   await expect(updater.checkDailyUpdate()).resolves.toBeNull();
   await expect(updater.checkForUpdate()).resolves.toBe("0.31.12");
+  expect(invoke).toHaveBeenCalledTimes(2);
+});
+
+it("retries after a transient failure and keeps the daily interval after success", async () => {
+  invoke.mockRejectedValueOnce(new Error("Network offline"));
+  await expect(updater.checkDailyUpdate()).rejects.toThrow("Network offline");
+  vi.resetModules();
+  const reopened = await import("./updater");
+  vi.setSystemTime(now + reopened.UPDATE_RETRY_MS - 1);
+  await expect(reopened.checkDailyUpdate()).resolves.toBeNull();
+  vi.setSystemTime(now + reopened.UPDATE_RETRY_MS);
+  await expect(reopened.checkDailyUpdate()).resolves.toBe("0.31.12");
+  vi.setSystemTime(now + reopened.UPDATE_RETRY_MS * 2);
+  await expect(reopened.checkDailyUpdate()).resolves.toBeNull();
   expect(invoke).toHaveBeenCalledTimes(2);
 });
 

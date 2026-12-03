@@ -46,23 +46,14 @@ export interface SessionInputOptions {
    * CURRENT local clipboard rather than whatever it last heard about. See
    * `deferForPaste` for the ordering contract.
    */
-  onForwardedPaste?: () => Promise<unknown>;
+  onForwardedPaste?: () => Promise<boolean>;
+  onPasteSyncTimeout?: () => void;
 }
 
 const WHEEL_STEP = 40; // px of deltaY per click when deltaMode is pixels
 const MAX_WHEEL_CLICKS_PER_EVENT = 10; // cap a single momentum-scroll flick
 
-/**
- * How long a paste chord may wait for the clipboard push before going out
- * anyway. A wedged clipboard read must degrade to "pastes slightly stale
- * text", never to "typing is frozen".
- */
-// A cold start of the packaged app can spend well over 300 ms between the
-// native clipboard read and the `send_clipboard` invoke. If the timer wins,
-// V goes out before the text and the remote pastes whatever it held before —
-// which looks exactly like "paste does nothing". Keep a safety valve so a
-// wedged read cannot freeze typing, but give it enough room to lose to the
-// real push in every normal case.
+// Leave time for the native clipboard read and IPC on cold startup.
 const PASTE_SYNC_TIMEOUT_MS = 3000;
 
 /**
@@ -277,10 +268,11 @@ export class SessionInput {
   private releaseAll: () => void;
   private onAppHotkey: (e: KeyboardEvent) => boolean;
   private onZoomGesture?: (zoom: number) => void;
-  private onForwardedPaste?: () => Promise<unknown>;
+  private onForwardedPaste?: () => Promise<boolean>;
+  private onPasteSyncTimeout?: () => void;
 
   /** Packets parked behind an in-flight paste sync; null = nothing pending. */
-  private pendingSends: Uint8Array[] | null = null;
+  private pendingSends: (Uint8Array | KeyIds)[] | null = null;
 
   private viewOnly = false;
   private passthrough = false;
@@ -353,6 +345,7 @@ export class SessionInput {
     this.onAppHotkey = opts.onAppHotkey;
     this.onZoomGesture = opts.onZoomGesture;
     this.onForwardedPaste = opts.onForwardedPaste;
+    this.onPasteSyncTimeout = opts.onPasteSyncTimeout;
   }
 
   /**
@@ -1113,11 +1106,11 @@ export class SessionInput {
       if (this.forwardInsertedText && isInjectedText(e.key)) this.forwardText(e.key);
       return;
     }
-    this.pressedKeys.set(e.code, ids);
-    if (isPasteChord(e)) {
+    if (this.onForwardedPaste && isPasteChord(e)) {
       this.deferForPaste(ids);
       return;
     }
+    this.pressedKeys.set(e.code, ids);
     this.sendKey(ids.keysym, ids.keycode, true);
   };
 
@@ -1137,27 +1130,32 @@ export class SessionInput {
    */
   private deferForPaste(ids: KeyIds): void {
     const push = this.onForwardedPaste;
-    if (!push || this.pendingSends) {
-      this.sendKey(ids.keysym, ids.keycode, true);
+    if (!push) return;
+    if (this.pendingSends) {
+      this.pendingSends.push(ids);
       return;
     }
-    const queue: Uint8Array[] = [];
+    const queue: (Uint8Array | KeyIds)[] = [];
     this.pendingSends = queue;
-    let flushed = false;
-    const flush = (): void => {
-      if (flushed) return;
-      flushed = true;
-      if (this.pendingSends === queue) this.pendingSends = null;
-      this.sendKey(ids.keysym, ids.keycode, true);
-      for (const p of queue) this.send(p);
+    const flush = (ready: boolean): void => {
+      if (this.pendingSends !== queue) return;
+      this.pendingSends = null;
+      if (ready) {
+        this.sendKey(ids.keysym, ids.keycode, true);
+        this.sendKey(ids.keysym, ids.keycode, false);
+      }
+      for (const item of queue) {
+        if (item instanceof Uint8Array) this.dispatch(item);
+        else this.deferForPaste(item);
+      }
     };
-    const timer = window.setTimeout(flush, PASTE_SYNC_TIMEOUT_MS);
-    push()
-      .catch(() => undefined)
-      .finally(() => {
-        window.clearTimeout(timer);
-        flush();
-      });
+    const timer = window.setTimeout(() => {
+      if (this.pendingSends === queue) this.onPasteSyncTimeout?.();
+      flush(false);
+    }, PASTE_SYNC_TIMEOUT_MS);
+    void push()
+      .then(flush, () => flush(false))
+      .finally(() => window.clearTimeout(timer));
   }
 
   /**
@@ -1347,8 +1345,11 @@ export class SessionInput {
    * single packet instead of one per held key.
    */
   private releaseAllLocal(): void {
-    const hadKeys = this.pressedKeys.size > 0;
-    const hadButtons = this.buttonMask !== 0;
+    // A queued release can have cleared the local mask before reaching the remote.
+    const hadPendingInput = this.pendingSends !== null;
+    this.pendingSends = null;
+    const hadKeys = hadPendingInput || this.pressedKeys.size > 0;
+    const hadButtons = hadPendingInput || this.buttonMask !== 0;
     if (!hadKeys && !hadButtons) return;
     this.pressedKeys.clear();
     this.buttonMask = 0;

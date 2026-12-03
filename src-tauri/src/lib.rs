@@ -12,6 +12,7 @@ pub mod framing;
 mod logging;
 mod menu;
 mod proxy;
+mod session_view;
 mod state;
 mod thumbnail;
 mod tray;
@@ -323,6 +324,8 @@ pub fn run() {
             // installer still registers it for the normal case.
             let _ = app.handle().deep_link().register_all();
 
+            // Initialize Boundary's helper identity and directory before the user can connect.
+            commands::boundary::install(app.handle(), &boundary_dir);
             if let Some(window) = app.get_webview_window("main") {
                 if let Err(error) = center_main_window(&window) {
                     tracing::warn!(%error, "could not position the main window");
@@ -373,14 +376,13 @@ pub fn run() {
                     }
                 }
             });
-            // Boundary's lasting helper identity, and saving computers that
-            // pair this helper, so they appear in the Library to reopen.
-            commands::boundary::install(app.handle(), &boundary_dir);
             // Get help: sharing this computer, and unattended access when
             // the person switched it on.
-            commands::support::migrate_autostart();
-            #[cfg(all(windows, not(debug_assertions)))]
-            commands::support::initialize_windows_autostart(&app.state::<AppState>().store);
+            if commands::support::owns_autostart(app.handle()) {
+                commands::support::migrate_autostart();
+                #[cfg(all(windows, not(debug_assertions)))]
+                commands::support::initialize_windows_autostart(&app.state::<AppState>().store);
+            }
             commands::support::install(app.handle());
             // Started at sign in for unattended access: out of the way until
             // a helper connects, when the window comes forward to say so.
@@ -622,6 +624,9 @@ pub fn run() {
             commands::session::boundary_permission,
             commands::session::set_session_audio_muted,
             commands::session::open_session_window,
+            commands::session::undock_session,
+            commands::session::attach_session_view,
+            commands::session::submit_terminal_checkpoint,
             commands::session::release_session_claim,
             commands::session::fullscreen_session,
             commands::session::list_active_sessions,
@@ -650,6 +655,7 @@ pub fn run() {
             commands::files::files_local_list,
             commands::files::files_local_grant_root,
             commands::files::files_pick_upload,
+            commands::files::files_clipboard_paths,
             commands::files::files_pick_download_dir,
             commands::files::files_local_mkdir,
             commands::files::files_local_rename,

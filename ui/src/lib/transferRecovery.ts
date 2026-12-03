@@ -23,7 +23,8 @@ export function canAutoResume(
   return interrupted && samePeer && !busy && priorGeneration < generation && alreadyAttempted !== generation;
 }
 
-export function recoveryKey(profile: string, authenticatedPeer: string): string {
+export function recoveryKey(profile: string | null, authenticatedPeer: string): string {
+  if (profile === null) return "deskvnc.transfer-recovery.quick.v1." + encodeURIComponent(authenticatedPeer);
   return `deskvnc.transfer-recovery.v1.${encodeURIComponent(profile)}.${encodeURIComponent(authenticatedPeer)}`;
 }
 

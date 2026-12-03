@@ -4,11 +4,14 @@ import { useSettings, type ThemeChoice } from "../state/SettingsContext";
 import { useDiscovery } from "../state/DiscoveryContext";
 import { classNames } from "../lib/util";
 import { radioMove } from "../lib/radioGroup";
-import { useLang, useT } from "../lib/i18n";
+import { useLang, useT, type MessageKey } from "../lib/i18n";
 import { IconMonitor, IconZap, IconLock } from "../components/icons";
 
 /** Fixed order: the arrow keys walk this list, not whatever the DOM holds. */
 const THEMES: readonly ThemeChoice[] = ["system", "light", "dark"];
+const THEME_LABELS: Record<ThemeChoice, MessageKey> = {
+  system: "prefs.themeSystem", light: "prefs.themeLight", dark: "prefs.themeDark",
+};
 
 export function Onboarding({
   onDone,
@@ -58,8 +61,8 @@ export function Onboarding({
   };
 
   return (
-    <div className="flex h-full items-center justify-center bg-canvas p-6">
-      <div className="w-[520px] max-w-full rounded-lg border border-subtle bg-surface p-8 shadow-(--shadow-pop)">
+    <div className="flex h-full flex-col items-center overflow-y-auto bg-canvas p-4 sm:p-6">
+      <div className="my-auto w-[520px] max-w-full shrink-0 rounded-lg border border-subtle bg-surface p-5 shadow-(--shadow-pop) sm:p-8">
         {/* progress */}
         <div className="mb-6 flex items-center gap-2" aria-label={t("onboarding.stepAria", { step: step + 1, total: 3 })}>
           {[0, 1, 2].map((i) => (
@@ -87,7 +90,7 @@ export function Onboarding({
             <p className="text-center text-sm text-secondary">{t("onboarding.tagline")}</p>
             <div>
               <p className="mb-2 text-xs font-medium text-secondary">{t("onboarding.appearance")}</p>
-              <div className="flex gap-2" role="radiogroup" aria-label={t("onboarding.themeAria")}>
+              <div className="flex flex-wrap gap-2" role="radiogroup" aria-label={t("onboarding.themeAria")}>
                 {THEMES.map((theme, i) => (
                   <button
                     key={theme}
@@ -98,12 +101,7 @@ export function Onboarding({
                     role="radio"
                     aria-checked={settings.theme === theme}
                     tabIndex={settings.theme === theme ? 0 : -1}
-                    className={classNames(
-                      "flex-1 rounded-md border px-3 py-2 text-sm capitalize",
-                      settings.theme === theme
-                        ? "border-accent bg-accent/10 font-medium text-primary"
-                        : "border-subtle text-secondary hover:border-strong",
-                    )}
+                    className="preference-option flex-1"
                     onClick={() => update({ theme })}
                     onKeyDown={(e) => {
                       // Selection and focus move together; Left/Right follow
@@ -115,7 +113,7 @@ export function Onboarding({
                       themeRefs.current[next]?.focus();
                     }}
                   >
-                    {theme === "system" ? t("onboarding.themeSystem") : theme}
+                    {t(THEME_LABELS[theme])}
                   </button>
                 ))}
               </div>

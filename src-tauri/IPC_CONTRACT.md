@@ -1542,6 +1542,7 @@ It stores no secret.
 |---|---|---|
 | `files_local_grant_root` | `invoke("files_local_grant_root")` | `string` (the granted root) |
 | `files_pick_upload` | `invoke("files_pick_upload")` | `string[]` (picked paths) |
+| `files_clipboard_paths` | `invoke("files_clipboard_paths", { sessionId })` | `string[]` (copied paths within permitted transfer sources) |
 | `files_pick_download_dir` | `invoke("files_pick_download_dir")` | `string \| null` |
 
 These are the native-dialog half of the root model described in the File
@@ -1643,6 +1644,13 @@ revocable separately (`support_set_control` / `support_set_tools`) and per
 paired helper (`support_set_helper`). `support_set_password` sets or clears
 the unattended password (`null` to clear). The macOS permission trio opens
 System Settings panes the platform cannot be prompted for in-process.
+
+The `unattended` view in `support_state` and `support://state` may include
+`failureReason`: `"receiver-busy"` while another OraxDesk process owns the
+shared listener, or `"no-display"` when no display is available. The existing
+`error` and `message` remain available for older clients and diagnostics.
+`autostartAvailable` is false for builds with a separate app identifier, which
+do not manage the primary OraxDesk startup entry.
 
 ---
 

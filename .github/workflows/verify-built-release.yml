@@ -34,7 +34,7 @@ jobs:
           assert run['status'] == 'completed', 'wait for packaging to finish'
           assert run['headSha'] == Path('tag-sha.txt').read_text().strip()
           jobs = {j['name']: j for j in run['jobs']}
-          for name in ['Windows (x64 installer)', 'Linux (deb + AppImage)']:
+          for name in ['Windows (x64 installer)', 'Linux (deb + rpm + AppImage)']:
               assert jobs[name]['conclusion'] == 'success', name
           mac = jobs['macOS (universal)']
           failures = [s['name'] for s in mac['steps'] if s['conclusion'] == 'failure']
@@ -53,6 +53,7 @@ jobs:
             "OraxDesk_${VERSION}_x64_en-US.msi" \
             "OraxDesk_${VERSION}_amd64.deb" \
             "OraxDesk_${VERSION}_amd64.AppImage" \
+            "OraxDesk-${VERSION}-1.x86_64.rpm" \
             "OraxDesk_${VERSION}_universal.dmg" \
             "OraxDesk-Support-macOS.zip"; do
             test -s "assets/$name"
@@ -62,19 +63,23 @@ jobs:
           trap 'hdiutil detach "$PWD/mounted" || true' EXIT
           APP="$PWD/mounted/OraxDesk.app"
           test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP/Contents/Info.plist")" = "$VERSION"
-          lipo "$APP/Contents/MacOS/dvv" -verify_arch arm64
-          lipo "$APP/Contents/MacOS/dvv" -verify_arch x86_64
+          executable="$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$APP/Contents/Info.plist")"
+          lipo "$APP/Contents/MacOS/$executable" -verify_arch arm64 x86_64
+          lipo "$APP/Contents/MacOS/dvv" -verify_arch arm64 x86_64
           "$APP/Contents/MacOS/dvv" version | tee dvv-version.txt
           grep -F "dvv $VERSION," dvv-version.txt
           codesign --verify --strict --deep "$APP"
           codesign -dvv "$APP" 2>&1 | grep 'Authority=Developer ID Application'
           xcrun stapler validate "$APP"
           spctl -a -vv -t exec "$APP"
+          support_digest="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
+            --jq '.assets[] | select(.name == "OraxDesk-Support-macOS.zip") | .digest')"
+          actual="$(shasum -a 256 assets/OraxDesk-Support-macOS.zip | cut -d ' ' -f1)"
+          test "$support_digest" = "sha256:$actual"
           ditto -x -k assets/OraxDesk-Support-macOS.zip support
           codesign --verify --strict --deep "support/OraxDesk Support.app"
           xcrun stapler validate "support/OraxDesk Support.app"
           spctl -a -vv -t exec "support/OraxDesk Support.app"
-          (cd assets && shasum -a 256 -c SHA256SUMS-OraxDesk-Support-macOS.txt)
           hdiutil detach "$PWD/mounted"
           trap - EXIT
 
@@ -96,8 +101,6 @@ jobs:
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "$DMG" --clobber
           (
             cd assets
-            shasum -a 256 ./*.exe ./*.msi ./*.deb ./*.rpm ./*.AppImage ./*.dmg ./*.zip ./*.tar.gz \
-              > SHA256SUMS.txt
+            shasum -a 256 ./*.exe ./*.msi ./*.deb ./*.rpm ./*.AppImage ./*.dmg ./*.zip ./*.tar.gz
           )
-          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" assets/SHA256SUMS.txt --clobber
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
