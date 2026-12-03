@@ -1,5 +1,6 @@
 "use client";
 
+import { windowsSetupHref } from "@/lib/tajarib/content";
 import { useLang } from "./lang";
 import { BluePill, TextLink, Screenshot } from "./shared";
 
@@ -19,8 +20,11 @@ export function Hero() {
         </p>
 
         <div className="anim-rise mt-7 flex flex-wrap items-center justify-center gap-x-6 gap-y-4 [animation-delay:300ms]">
-          <BluePill href="#download">{t.hero.cta}</BluePill>
-          <TextLink href="#highlights">{t.hero.more}</TextLink>
+          <BluePill href={windowsSetupHref ?? "#download"} className="min-h-11 gap-2">
+            {t.hero.cta}
+            {windowsSetupHref && <bdi className="text-xs text-white/90">Windows · .exe</bdi>}
+          </BluePill>
+          {windowsSetupHref && <TextLink href="#download">{t.hero.more}</TextLink>}
         </div>
       </div>
 

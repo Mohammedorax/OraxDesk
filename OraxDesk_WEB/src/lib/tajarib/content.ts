@@ -150,6 +150,9 @@ export const checksumHref = releases.checksums
   ? releaseAssetUrl(releases.checksums.name)
   : undefined;
 
+const windowsSetup = releases.platforms.windows.nsis;
+export const windowsSetupHref = windowsSetup ? releaseAssetUrl(windowsSetup.name) : undefined;
+
 const windowsAssets = assetLinks(releases.platforms.windows, [
   { key: "nsis", label: "Windows · Setup (exe)" },
   { key: "msi", label: "Windows · MSI" },
@@ -200,8 +203,8 @@ const ar: Dict = {
   hero: {
     titleLines: ["اتصـل بأجهزتك", "من مكانٍ واحد"],
     sub: "ابحث عن أجهزتك المحفوظة أو اتصل برقم الجهاز. افتح جلسات VNC وRDP وSSH في مكتبة واحدة، من دون حساب.",
-    cta: "نزّله مجانًا",
-    more: "اكتشف المزيد",
+    cta: "تنزيل الآن",
+    more: "خيارات التنزيل",
     img: WEBP.libLight,
     imgDark: WEBP.libDark,
     alt: "مكتبة أوراكس ديسك مع بطاقة رقم الجهاز في المنتصف وشريط بحث مستقل أسفلها",
@@ -366,8 +369,8 @@ const en: Dict = {
   hero: {
     titleLines: ["Connect to your devices", "from one place"],
     sub: "Find your saved devices or connect by device number. Use VNC, RDP and SSH from one library without an account.",
-    cta: "Download free",
-    more: "Discover more",
+    cta: "Download now",
+    more: "Download options",
     img: WEBP.libLight,
     imgDark: WEBP.libDark,
     alt: "The OraxDesk library with the device number centered above a separate search bar",
