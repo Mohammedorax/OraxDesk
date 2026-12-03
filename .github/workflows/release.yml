@@ -6,7 +6,7 @@ on:
         type: string
         required: true
 permissions:
-  contents: read
+  contents: write
 jobs:
   linux-packages:
     name: Verify the Linux release packages
@@ -55,7 +55,8 @@ jobs:
             dnf -y --setopt=install_weak_deps=False install /packages/*.rpm xorg-x11-server-Xvfb xdotool dbus-daemon
             /usr/bin/dvv version | grep -F "dvv 0.31.13"
             useradd -m oraxqa
-            runuser -u oraxqa -- env GDK_BACKEND=x11 WEBKIT_DISABLE_DMABUF_RENDERER=1 DISPLAY=:91 dbus-run-session -- bash -euo pipefail -c "
+            install -d -m 700 -o oraxqa -g oraxqa /tmp/orax-runtime
+            runuser -u oraxqa -- env XDG_RUNTIME_DIR=/tmp/orax-runtime GDK_BACKEND=x11 WEBKIT_DISABLE_DMABUF_RENDERER=1 DISPLAY=:91 dbus-run-session -- bash -euo pipefail -c "
               Xvfb :91 -screen 0 1280x800x24 >/tmp/orax-xvfb.log 2>&1 &
               for attempt in {1..15}; do
                 xdotool getdisplaygeometry >/dev/null 2>&1 && break
