@@ -88,7 +88,16 @@ try {
 
   const assets = rel.assets ?? [];
   const desktopAssets = desktopAssetsOf(rel);
+  const windows = {
+    portable: pick(desktopAssets, /-portable\.exe$/i),
+    nsis: pick(desktopAssets, /-setup\.exe$/i),
+    msi: pick(desktopAssets, /\.msi$/i),
+  };
+  const macos = { dmg: pick(desktopAssets, /\.dmg$/i) };
   const linux = linuxPackages(desktopAssets);
+  if (![...Object.values(windows), macos.dmg, ...Object.values(linux)].some(Boolean)) {
+    throw new Error(`Release ${rel.tag_name} has no uploaded desktop installers`);
+  }
   const previews = await lookupPreviews(headers, rel.tag_name, !Object.values(linux).some(Boolean)).catch((error) => {
     console.warn(`Preview lookup failed (${error.message}).`);
     return { linuxPreview: null, windowsPreview: null };
@@ -100,15 +109,7 @@ try {
     source: `https://github.com/${REPO}/archive/refs/heads/main.zip`,
     ...previews,
     checksums: pick(assets, /^SHA256SUMS\.txt$/i),
-    platforms: {
-      windows: {
-        portable: pick(desktopAssets, /-portable\.exe$/i),
-        nsis: pick(desktopAssets, /-setup\.exe$/i),
-        msi: pick(desktopAssets, /\.msi$/i),
-      },
-      macos: { dmg: pick(desktopAssets, /\.dmg$/i) },
-      linux,
-    },
+    platforms: { windows, macos, linux },
   };
 
   writeFileSync(OUT, JSON.stringify(data, null, 2) + "\n");

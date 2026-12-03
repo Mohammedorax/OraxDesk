@@ -1,10 +1,8 @@
 # Where the screenshots came from
 
-The screenshots in the README are of a real OraxDesk build, connected over real
-VNC to demo servers running on `127.0.0.1`. They are there to show the client,
-so treat everything inside a remote desktop in them as illustration rather than
-as a claim about any particular machine. No real host, address, credential or
-network of the author's appears in any of them.
+The README shows the current OraxDesk interface with its built-in demo data in
+Chromium. The host names, addresses, groups and tags are fictional. The older
+session captures used VNC demo servers running on `127.0.0.1`.
 
 ## The remote desktops
 
@@ -21,11 +19,13 @@ rather than the MIT or Apache licence this repository carries.
 
 ## Current site captures
 
-`library.png`, `settings-appearance.png` and `settings-ai.png` are the latest
-exports from the marketing site (`OraxDesk_WEB/public/screens/`, captured
-2026-11-04) against the same loopback demo servers. `session.png`, `split.png`
-and `agent.png` remain the earlier captures from 2026-10-17; they show sessions
-that the newer site export does not cover.
+The 1600×1000 masters in `screens/` were captured on 2026-12-03 from the
+current desktop UI in Chromium using its built-in demonstration library.
+They show the library and preferences in light and dark themes. The three
+README images use the dark captures.
+The website serves optimized variants from `OraxDesk_WEB/public/screens/`.
+`session.png`, `split.png` and `agent.png` are archival captures from
+2026-10-17.
 
 ## The rest
 

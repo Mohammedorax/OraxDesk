@@ -227,9 +227,9 @@ const ar: Dict = {
       {
         img: WEBP.appearLight,
         imgDark: WEBP.appearDark,
-        alt: "إعدادات المظهر في أوراكس ديسك مع خيارات الفاتح والداكن وتابع النظام",
+        alt: "إعدادات المظهر في أوراكس ديسك، مع خيارات الألوان واللغة وتحجيم صورة الجلسة",
         title: "مظهر يشبهك",
-        copy: "فاتح أو داكن أو تبعًا لنظامك — بلمسة واحدة، بالعربية أولًا.",
+        copy: "اختر نمط الألوان واللغة، واضبط جودة صورة الجلسة والضغط من المظهر.",
       },
       {
         img: WEBP.aiLight,
@@ -393,9 +393,9 @@ const en: Dict = {
       {
         img: WEBP.appearLight,
         imgDark: WEBP.appearDark,
-        alt: "OraxDesk appearance settings with light, dark and system options",
+        alt: "OraxDesk appearance settings with theme, language and session scaling options",
         title: "An appearance that fits",
-        copy: "Light, dark, or follow the system — one click, Arabic first.",
+        copy: "Choose your theme and language, then adjust session picture quality and compression in Appearance.",
       },
       {
         img: WEBP.aiLight,
