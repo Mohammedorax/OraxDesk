@@ -22,9 +22,11 @@ jobs:
           mkdir -p packages
           cd packages
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.deb' --pattern '*.rpm' --pattern '*.AppImage'
-          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=20" \
-            --jq '.[] | select(.tag_name == "0.31.13") | .assets[] | select(.name | test("(\\.deb|\\.rpm|\\.AppImage)$")) | (.digest | sub("^sha256:";"")) + "  " + .name' > checksums.txt
-          test "$(wc -l < checksums.txt)" -eq 3
+          cat > checksums.txt <<'ORAX_SHA256'
+          886c375d77e7fe1839b0a64eb8d7faffdadee939a834e6852610283f30cf1749  OraxDesk-0.31.13-1.x86_64.rpm
+          0e45f2c5088fb4000d817e9a97ae81be35f4ae146980bad19d37777f1f18eec7  OraxDesk_0.31.13_amd64.AppImage
+          b0f83d5879b6509902edc764c895e093ae3a8e0611ad2a0db0412088ad67fafe  OraxDesk_0.31.13_amd64.deb
+          ORAX_SHA256
           sha256sum --check checksums.txt
       - name: Inspect DEB and AppImage and run their bundled sidecars
         shell: bash
