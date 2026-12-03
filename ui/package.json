@@ -1,7 +1,7 @@
 {
   "name": "deskvncviewer-ui",
   "private": true,
-  "version": "0.31.15",
+  "version": "0.31.16",
   "type": "module",
   "packageManager": "npm@11.5.2",
   "engines": {
