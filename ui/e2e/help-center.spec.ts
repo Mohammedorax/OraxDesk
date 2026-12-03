@@ -154,7 +154,12 @@ for (const width of [360, 1120]) {
     expect(location.fontSize).toBeGreaterThan(22);
     expect(location.overflowing).toBe(false);
     expect((await page.getByRole("main").boundingBox())!.width).toBeGreaterThan(width / 2);
-    await expect(header.getByRole("combobox", { name: "البحث في الأجهزة" })).toBeInViewport();
+    const search = header.getByRole("combobox", { name: "البحث في الأجهزة" });
+    await expect(search).toBeInViewport();
+    await expect(header.locator(":scope > div").nth(1)).toHaveCSS("border-top-width", "1px");
+    const numberBox = (await number.boundingBox())!;
+    const searchBox = (await search.boundingBox())!;
+    expect(searchBox.y - (numberBox.y + numberBox.height)).toBeGreaterThanOrEqual(20);
     await expect(header.getByRole("button", { name: "إضافة جهاز يدويًا" })).toHaveCount(0);
     const toggle = header.getByRole("button", { name: "اتصال", description: "بدّل إلى الاتصال" });
     await toggle.click();

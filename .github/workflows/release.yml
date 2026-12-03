@@ -20,6 +20,10 @@ on:
         description: Allow packaging without Authenticode when a publisher certificate is unavailable
         type: boolean
         default: false
+      allow_unsigned_macos:
+        description: Allow ad-hoc packaging when Apple Developer ID is unavailable
+        type: boolean
+        default: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -79,7 +83,7 @@ jobs:
           Download the file for your platform below. See docs/INSTALL.md for
           install guidance and checksums.
 
-          **macOS** is signed and notarized, so it opens normally.
+          **macOS** signing and notarization depend on the release configuration.
           **Windows** is signed by Open Source Developer Godwin Josh (Certum). A new certificate may still get one SmartScreen prompt until it builds reputation: choose **More info** then **Run anyway**.
           **Linux** packages are unsigned.
 
@@ -138,7 +142,7 @@ jobs:
             libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf \
             libssl-dev libdbus-1-dev pkg-config libasound2-dev \
             libclang-dev libpipewire-0.3-dev libspa-0.2-dev libxdo-dev libxkbcommon-dev libgbm-dev \
-            libfuse2t64 rpm rpm2cpio cpio
+            libfuse2t64 rpm libarchive-tools
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -213,6 +217,7 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         env:
+          ALLOW_UNSIGNED_MACOS: ${{ inputs.allow_unsigned_macos }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -222,12 +227,12 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -z "$APPLE_CERTIFICATE" ]]; then
-            if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
-              echo "::error::A stable macOS release requires a Developer ID certificate and notarization."
+            if [[ "$GITHUB_REF_TYPE" == "tag" && "$ALLOW_UNSIGNED_MACOS" != "true" ]]; then
+              echo "::error::Configure Apple signing or explicitly opt in to ad-hoc macOS packaging."
               exit 1
             fi
             echo "APPLE_SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
-            echo "Building a local macOS test artifact with ad-hoc signing."
+            echo "Building macOS packages with ad-hoc signing."
             exit 0
           fi
           for key in APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
@@ -318,7 +323,7 @@ jobs:
       # (not just the disk image) is what lets it launch offline after being
       # dragged to /Applications.
       #
-      # Branch tests use an ad-hoc signature when no credentials are supplied.
+      # Branch tests and explicitly opted-in releases use ad-hoc signing.
       #
       # Windows is signed by the two steps above when the Certum secrets are
       # set, and Linux is unsigned. The macOS secrets come from
@@ -339,7 +344,7 @@ jobs:
             install notes are in the sections that follow once this draft is
             edited; see docs/INSTALL.md for the current guidance.
 
-            **macOS** is signed and notarized, so it opens normally.
+            **macOS** signing and notarization depend on the release configuration.
             ${{ env.CERTUM_CONFIGURED == 'true' && '**Windows** is signed by Open Source Developer Godwin Josh (Certum). A new certificate may still get one SmartScreen prompt until it builds reputation: choose **More info** then **Run anyway**.' || '**Windows** is unsigned: SmartScreen will say "Windows protected your PC", and you continue with **More info** then **Run anyway**.' }}
             **Linux** packages are unsigned.
 
@@ -399,8 +404,7 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          # On a tag the app must be shippable or the build fails. Elsewhere a
-          # degraded build is still useful, and fork PRs have no secrets at all.
+          # Require Developer ID for the support app when the release uses it.
           BOUNDARY_REQUIRE_SIGNING: ${{ (startsWith(github.ref, 'refs/tags/') && secrets.APPLE_CERTIFICATE != '') && '1' || '0' }}
         run: bash scripts/build-boundary-macos.sh
 
@@ -501,7 +505,7 @@ jobs:
           codesign -dvv "$APP" 2>&1 | grep -E '^Authority|^TeamIdentifier' || true
 
           if [ -z "${APPLE_CERTIFICATE:-}" ]; then
-            echo "Ad-hoc signature verified for this test artifact."
+            echo "The ad-hoc signature and universal disk image were verified."
             exit 0
           fi
           codesign -dvv "$APP" 2>&1 | grep -q 'Authority=Developer ID Application' \
@@ -595,7 +599,7 @@ jobs:
           rpm_root="$(mktemp -d)"
           (
             cd "$rpm_root"
-            rpm2cpio "$rpm_package" | cpio -id --quiet --no-absolute-filenames
+            bsdtar --extract --file "$rpm_package" --no-same-owner
             test -x usr/bin/deskvncviewer
             usr/bin/dvv version
           )

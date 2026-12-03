@@ -1711,55 +1711,59 @@ export function Library({
 
   return (
     <div className="flex h-full flex-col bg-canvas">
-      <header className="shrink-0 space-y-2.5 border-b border-subtle bg-surface/80 px-3 py-2.5 sm:px-4">
-        <DeviceIdentityChip prominent />
-        <div className="mx-auto flex w-full max-w-4xl flex-wrap items-center gap-2">
-          <div className="flex min-w-0 flex-[1_1_20rem]">
-            <QuickConnect
-              hosts={hosts}
-              discovered={discovered}
-              recents={settings.quickConnectHistory}
-              inputRef={quickConnectRef}
-              focusRef={focusQuickMode}
-              onConnectHost={connectHost}
-              onConnectAddress={connectAdHocResolved}
-              onRemember={rememberQuickConnect}
-              onSearch={setSearch}
-              shortcut={quickConnectShortcutLabel(settings.quickConnectShortcut)}
-              embedded
-              showSupport={false}
-            />
-          </div>
-          <div className="ms-auto flex shrink-0 items-center gap-2">
-            <div className="flex overflow-hidden rounded-sm border border-subtle" role="group" aria-label={t("library.viewMode")}>
+      <header className="shrink-0 border-b border-subtle">
+        <div className="bg-surface/80 px-3 py-3 sm:px-4">
+          <DeviceIdentityChip prominent />
+        </div>
+        <div className="border-t border-subtle bg-canvas px-3 py-2.5 sm:px-4">
+          <div className="mx-auto flex w-full max-w-4xl flex-wrap items-center gap-2">
+            <div className="flex min-w-0 flex-[1_1_20rem]">
+              <QuickConnect
+                hosts={hosts}
+                discovered={discovered}
+                recents={settings.quickConnectHistory}
+                inputRef={quickConnectRef}
+                focusRef={focusQuickMode}
+                onConnectHost={connectHost}
+                onConnectAddress={connectAdHocResolved}
+                onRemember={rememberQuickConnect}
+                onSearch={setSearch}
+                shortcut={quickConnectShortcutLabel(settings.quickConnectShortcut)}
+                embedded
+                showSupport={false}
+              />
+            </div>
+            <div className="ms-auto flex shrink-0 items-center gap-2">
+              <div className="flex overflow-hidden rounded-sm border border-subtle" role="group" aria-label={t("library.viewMode")}>
+                <button
+                  type="button"
+                  aria-label={t("library.gridView")}
+                  aria-pressed={settings.libraryView === "grid"}
+                  className={classNames("p-2", settings.libraryView === "grid" ? "bg-accent text-accent-fg" : "text-secondary hover:bg-inset")}
+                  onClick={() => update({ libraryView: "grid" })}
+                >
+                  <IconGrid size={16} />
+                </button>
+                <button
+                  type="button"
+                  aria-label={t("library.listView")}
+                  aria-pressed={settings.libraryView === "list"}
+                  className={classNames("p-2", settings.libraryView === "list" ? "bg-accent text-accent-fg" : "text-secondary hover:bg-inset")}
+                  onClick={() => update({ libraryView: "list" })}
+                >
+                  <IconList size={16} />
+                </button>
+              </div>
               <button
                 type="button"
-                aria-label={t("library.gridView")}
-                aria-pressed={settings.libraryView === "grid"}
-                className={classNames("p-2", settings.libraryView === "grid" ? "bg-accent text-accent-fg" : "text-secondary hover:bg-inset")}
-                onClick={() => update({ libraryView: "grid" })}
+                aria-label={t("library.importRdp")}
+                title={t("library.importRdp")}
+                className="rounded-sm border border-subtle p-2 text-secondary hover:bg-inset"
+                onClick={importRdp}
               >
-                <IconGrid size={16} />
-              </button>
-              <button
-                type="button"
-                aria-label={t("library.listView")}
-                aria-pressed={settings.libraryView === "list"}
-                className={classNames("p-2", settings.libraryView === "list" ? "bg-accent text-accent-fg" : "text-secondary hover:bg-inset")}
-                onClick={() => update({ libraryView: "list" })}
-              >
-                <IconList size={16} />
+                <IconFile size={16} />
               </button>
             </div>
-            <button
-              type="button"
-              aria-label={t("library.importRdp")}
-              title={t("library.importRdp")}
-              className="rounded-sm border border-subtle p-2 text-secondary hover:bg-inset"
-              onClick={importRdp}
-            >
-              <IconFile size={16} />
-            </button>
           </div>
         </div>
       </header>
