@@ -15,7 +15,7 @@ No account, no telemetry, no paid tier.
 
 ![AI agents settings](docs/images/settings-ai.png)
 
-<sub>OraxDesk 0.31.14 interface with demo devices.</sub>
+<sub>OraxDesk 0.31.16 interface with demo devices.</sub>
 
 [Project website](https://mohammedorax.github.io/OraxDesk/) · [Contact](mailto:orax2004@gmail.com)
 
@@ -25,7 +25,7 @@ No account, no telemetry, no paid tier.
    On Windows, choose the setup executable or MSI for desktop and Start menu shortcuts.
    Check the release assets for a portable build or downloads for other platforms.
 2. Open **Help & Requests → Add device manually** to save a device. Use the
-   separate bar below your device number to search or connect by number or address.
+   search bar beside the sidebar to find or connect to a device by number or address.
 3. Double-click a saved tile to reconnect to that device.
 
 In the current source, OraxDesk checks GitHub for updates once every 24 hours

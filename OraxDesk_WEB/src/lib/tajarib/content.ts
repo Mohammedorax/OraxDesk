@@ -207,7 +207,7 @@ const ar: Dict = {
     more: "خيارات التنزيل",
     img: WEBP.libLight,
     imgDark: WEBP.libDark,
-    alt: "مكتبة أوراكس ديسك مع بطاقة رقم الجهاز في المنتصف وشريط بحث مستقل أسفلها",
+    alt: "مكتبة أوراكس ديسك مع رقم الجهاز في المنتصف وشريط البحث على مستوى أول عنصر في القائمة الجانبية",
   },
   highlights: {
     title: "أبرز المزايا",
@@ -216,9 +216,9 @@ const ar: Dict = {
       {
         img: WEBP.libLight,
         imgDark: WEBP.libDark,
-        alt: "رقم الجهاز في منتصف المكتبة، وأسفله البحث وقائمة الأجهزة المحفوظة",
-        title: "رقمك واضح، والبحث تحته",
-        copy: "انسخ رقمك من البطاقة في الأعلى. استخدم الشريط المستقل للبحث عن جهاز محفوظ أو بدء اتصال برقم أو عنوان.",
+        alt: "شريط البحث بمحاذاة كل المضيفين في القائمة الجانبية، ورقم الجهاز في المنتصف",
+        title: "البحث بمحاذاة القائمة",
+        copy: "انسخ رقمك من البطاقة في الأعلى. ابحث عن جهاز محفوظ أو اتصل برقمه من الشريط بمحاذاة القائمة الجانبية.",
       },
       {
         img: WEBP.gridLight,
@@ -373,7 +373,7 @@ const en: Dict = {
     more: "Download options",
     img: WEBP.libLight,
     imgDark: WEBP.libDark,
-    alt: "The OraxDesk library with the device number centered above a separate search bar",
+    alt: "The OraxDesk library with the device number centered above the search bar and sidebar",
   },
   highlights: {
     title: "Highlights",
@@ -383,8 +383,8 @@ const en: Dict = {
         img: WEBP.libLight,
         imgDark: WEBP.libDark,
         alt: "Library list view: every machine with address, group, protocol and last contact",
-        title: "Your number, with search below",
-        copy: "Copy your number from the card at the top. Search for a saved device or connect by number or address in the separate bar below.",
+        title: "Search alongside the sidebar",
+        copy: "Copy your number from the card at the top. Find a saved device or connect by number or address from the search bar beside the sidebar.",
       },
       {
         img: WEBP.gridLight,
