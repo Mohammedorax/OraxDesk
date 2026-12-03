@@ -12,6 +12,10 @@ on:
         type: choice
         default: all
         options: [all, windows, linux, macos]
+      publish:
+        description: Publish automatically after all platform builds pass
+        type: boolean
+        default: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -715,7 +719,7 @@ jobs:
   publish:
     name: Publish the release
     needs: [build, support-linux]
-    if: startsWith(github.ref, 'refs/tags/')
+    if: startsWith(github.ref, 'refs/tags/') && inputs.publish
     runs-on: ubuntu-latest
     permissions:
       contents: write

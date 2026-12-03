@@ -401,6 +401,7 @@ fn main() {
             "set_app_setting",
             // build/system fingerprint for the About dialog and bug reports
             "about_info",
+            "check_latest_release",
             // the About dialog's two links, opened by the shell so the
             // webview never names a URL
             "open_about_link",

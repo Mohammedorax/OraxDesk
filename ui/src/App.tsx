@@ -25,7 +25,7 @@ import { SupportOverlay } from "./components/SupportOverlay";
 import { ToastShelf } from "./components/primitives";
 import { panes } from "./lib/layout";
 import { tNow, useT } from "./lib/i18n";
-import { inTauri, safeInvoke, safeListen } from "./lib/tauri";
+import { inTauri, openAboutLink, safeListen } from "./lib/tauri";
 import { syncSessionMenu } from "./lib/menuSync";
 import { PREF_HIDE_TOOLBAR, readToolbarHidden, writeBoolPref } from "./lib/prefs";
 import { installContextMenuSuppressor } from "./lib/contextMenu";
@@ -200,20 +200,28 @@ function MainShell(): ReactNode {
   useEffect(() => {
     if (!inTauri()) return;
     let active = true;
+    let started = false;
     const check = () => {
       void checkDailyUpdate().then((version) => {
         if (active && version) {
           const translate = tNow();
           push("info", translate("update.available", { version }), {
-            label: translate("update.openRelease"),
-            run: () => { void safeInvoke("open_about_link", { target: "releases" }, null); },
-          });
+            label: translate("update.download"),
+            run: () => { void openAboutLink("releases").catch(() => push("danger", tNow()("about.openFailed"))); },
+          }, "side");
         }
       }).catch(() => undefined);
     };
-    const start = window.setTimeout(check, 15000);
+    const start = window.setTimeout(() => { started = true; check(); }, 3000);
     const timer = window.setInterval(check, 60 * 60 * 1000);
-    return () => { active = false; window.clearTimeout(start); window.clearInterval(timer); };
+    const resume = () => { if (started) check(); };
+    window.addEventListener("focus", resume);
+    return () => {
+      active = false;
+      window.clearTimeout(start);
+      window.clearInterval(timer);
+      window.removeEventListener("focus", resume);
+    };
   }, [push]);
   const { driving } = useAgentActivity();
 
@@ -583,7 +591,7 @@ function MainShell(): ReactNode {
       ) : null}
       {aboutOpen ? (
         <Suspense fallback={<ModalLoading />}>
-          <About onClose={() => setAboutOpen(false)} />
+          <About onClose={() => setAboutOpen(false)} allowUpdateCheck />
         </Suspense>
       ) : null}
     </div>

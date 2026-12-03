@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "rdp-auth"
-version = "0.31.11"
+version = "0.31.12"
 dependencies = [
  "aes",
  "cbc",
@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "rdp-pdu"
-version = "0.31.11"
+version = "0.31.12"
 dependencies = [
  "bytes",
  "thiserror",

@@ -1484,6 +1484,7 @@ be refused over one setting this app does not have.
 | Command | JS call | Returns |
 |---|---|---|
 | `about_info` | `invoke("about_info")` | `{ appName, appVersion, … }` (`AboutInfo`) |
+| `check_latest_release` | `invoke("check_latest_release")` | `string \| null` (newer stable version with a compatible desktop package) |
 | `open_about_link` | `invoke("open_about_link", { target })` | `void` |
 | `sync_session_menu` | `invoke("sync_session_menu", { update })` | `void` |
 | `set_ui_language` | `invoke("set_ui_language", { lang })` | `void` |

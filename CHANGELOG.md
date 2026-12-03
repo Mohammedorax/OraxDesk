@@ -8,6 +8,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 While the version stays below 1.0, minor releases may contain breaking changes
 to stored data and to the IPC contract between the Rust core and the frontend.
 
+## [0.31.12] - 2026-12-03
+
+### Added
+
+* OraxDesk checks GitHub for a compatible stable release when it opens, at most
+  once a day. A side notification links to the download when a newer version
+  is available. Preferences → About and help also offers a manual check.
+
 ## [Unreleased]
 
 ### Added

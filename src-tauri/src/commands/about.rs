@@ -7,7 +7,8 @@
 //! repository), so they identify the build even when the version number
 //! hasn't moved, including local `-dirty` builds that match no commit at all.
 
-use serde::Serialize;
+use semver::Version;
+use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the JS ↔ Rust command contract changes shape.
 ///
@@ -15,7 +16,7 @@ use serde::Serialize;
 /// front when the two disagree, because a stale webview against a new shell
 /// fails at runtime with raw "invalid args" strings and no other hint
 /// (`IPC_CONTRACT.md`, "Mismatched builds").
-pub const IPC_CONTRACT_VERSION: u32 = 4;
+pub const IPC_CONTRACT_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -66,6 +67,87 @@ pub fn about_info() -> AboutInfo {
     }
 }
 
+const LATEST_RELEASE_API: &str =
+    "https://api.github.com/repos/Mohammedorax/OraxDesk/releases/latest";
+
+#[derive(Deserialize)]
+struct Release {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+    assets: Vec<ReleaseAsset>,
+}
+
+#[derive(Deserialize)]
+struct ReleaseAsset {
+    name: String,
+}
+
+impl Release {
+    fn update_for(&self, installed: &Version, os: &str, arch: &str) -> Option<String> {
+        let tag = self.tag_name.trim();
+        let version = Version::parse(tag.strip_prefix('v').unwrap_or(tag)).ok()?;
+        if self.draft
+            || self.prerelease
+            || !version.pre.is_empty()
+            || !version.cmp_precedence(installed).is_gt()
+        {
+            return None;
+        }
+        self.assets
+            .iter()
+            .any(|asset| is_desktop_package(&asset.name, os, arch))
+            .then(|| version.to_string())
+    }
+}
+
+fn is_desktop_package(name: &str, os: &str, arch: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    if !name.starts_with("oraxdesk") || name.starts_with("oraxdesk-support") {
+        return false;
+    }
+    let Some((_, extension)) = name.rsplit_once('.') else {
+        return false;
+    };
+    if !matches!(
+        (os, extension),
+        ("windows", "exe" | "msi") | ("macos", "dmg") | ("linux", "appimage" | "deb" | "rpm")
+    ) {
+        return false;
+    }
+    if os == "macos" && name.contains("universal") {
+        return matches!(arch, "x86_64" | "aarch64");
+    }
+    let markers: &[&str] = match arch {
+        "x86_64" => &["x64", "x86_64", "amd64"],
+        "aarch64" => &["arm64", "aarch64"],
+        _ => return false,
+    };
+    markers.iter().any(|marker| name.contains(marker))
+}
+
+/// Notify from the stable release listing, including platforms that provide
+/// packages without updater artifacts. This command only reads release metadata.
+#[tauri::command]
+pub async fn check_latest_release() -> Result<Option<String>, String> {
+    let installed = Version::parse(env!("CARGO_PKG_VERSION")).map_err(|error| error.to_string())?;
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("OraxDesk/", env!("CARGO_PKG_VERSION")))
+        .timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| error.to_string())?;
+    let response = client
+        .get(LATEST_RELEASE_API)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|error| error.to_string())?;
+    let release: Release = response.json().await.map_err(|error| error.to_string())?;
+    Ok(release.update_for(&installed, std::env::consts::OS, std::env::consts::ARCH))
+}
+
 /// Open one of the About dialog's links in the operating system's browser.
 ///
 /// Deliberately NOT a general "open this URL" command. The window capability
@@ -91,6 +173,54 @@ pub fn open_about_link(app: tauri::AppHandle, target: String) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn announces_only_newer_stable_releases_with_a_matching_desktop_package() {
+        let mut release: Release = serde_json::from_value(serde_json::json!({
+            "tag_name": "v0.31.11",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {"name": "OraxDesk_0.31.11_x64-setup.exe"},
+                {"name": "OraxDesk_0.31.11_universal.dmg"},
+                {"name": "OraxDesk-0.31.11-1.x86_64.rpm"},
+                {"name": "OraxDesk-Support-Linux-aarch64.deb"}
+            ]
+        }))
+        .unwrap();
+        let installed = Version::parse("0.31.9").unwrap();
+        for (os, arch) in [
+            ("windows", "x86_64"),
+            ("macos", "x86_64"),
+            ("macos", "aarch64"),
+            ("linux", "x86_64"),
+        ] {
+            assert_eq!(
+                release.update_for(&installed, os, arch).as_deref(),
+                Some("0.31.11")
+            );
+        }
+        assert_eq!(release.update_for(&installed, "linux", "aarch64"), None);
+        release.tag_name = "0.31.11".into();
+        assert_eq!(
+            release.update_for(&Version::parse("0.31.11").unwrap(), "macos", "aarch64"),
+            None
+        );
+        release.prerelease = true;
+        assert_eq!(release.update_for(&installed, "macos", "aarch64"), None);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires access to the public GitHub release endpoint"]
+    async fn checks_the_public_release_listing() {
+        if let Some(version) = check_latest_release().await.unwrap() {
+            let installed = Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
+            assert!(Version::parse(&version)
+                .unwrap()
+                .cmp_precedence(&installed)
+                .is_gt());
+        }
+    }
 
     #[test]
     fn the_stamp_is_never_empty() {
