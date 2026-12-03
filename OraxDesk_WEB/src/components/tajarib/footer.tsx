@@ -3,6 +3,8 @@
 import { LanguageLink, useLang } from "./lang";
 import { BrandMark } from "./shared";
 
+const contactEmail = "orax2004@gmail.com";
+
 export function SiteFooter() {
   const { t } = useLang();
   const linkStyle = "t-compact inline-flex min-h-11 items-center text-slate hover:text-ink hover:underline";
@@ -18,7 +20,12 @@ export function SiteFooter() {
           {t.footer.links.map((link) => (
             <li key={link.href}><a href={link.href} className={linkStyle}>{link.label}</a></li>
           ))}
-          <li><a href="mailto:orax2004@gmail.com" className={linkStyle}>{t.footer.emailLabel}</a></li>
+          <li>
+            <a href={`mailto:${contactEmail}`} className={`${linkStyle} gap-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-apple-blue`}>
+              <span>{t.footer.emailLabel}</span>
+              <bdi className="font-medium text-ink">{contactEmail}</bdi>
+            </a>
+          </li>
         </ul>
         <LanguageLink />
       </div>

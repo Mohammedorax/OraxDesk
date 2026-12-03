@@ -176,13 +176,13 @@ const linuxAssets = assetLinks(linuxPreview?.packages ?? releases.platforms.linu
 const ar: Dict = {
   brand: "أوراكس ديسك",
   skipToContent: "انتقل إلى المحتوى",
-  previewLabel: "صورة من واجهة التطوير",
+  previewLabel: "لقطة من التطبيق ببيانات عرض",
   quickStart: {
     title: "ابدأ مع أوراكس ديسك",
     steps: [
       { title: "ثبّت التطبيق", copy: "اختر Setup لتثبيت ويندوز المعتاد، أو MSI للنشر المُدار، أو Portable للتشغيل دون تثبيت عند توفره." },
-      { title: "اتصل بجهاز", copy: "أدخل عنوان الجهاز أو رقمه في شريط الاتصال. استخدم RDP أو VNC أو SSH حسب إعداد الجهاز." },
-      { title: "استقبل المساعدة", copy: "افتَح المساعدة في التطبيق، شارك الرقم أو الدعوة، ثم وافق على الطلب عندما يظهر." },
+      { title: "اتصل بجهاز", copy: "ابحث عن جهاز محفوظ، أو أدخل رقمه أو عنوانه في الشريط أسفل رقم جهازك." },
+      { title: "استقبل المساعدة", copy: "افتح «المساعدة والطلبات»، ثم شارك الرقم أو الدعوة ووافق على طلب الاتصال." },
     ],
   },
   langSwitch: "التبديل إلى الإنجليزية",
@@ -199,12 +199,12 @@ const ar: Dict = {
   },
   hero: {
     titleLines: ["اتصـل بأجهزتك", "من مكانٍ واحد"],
-    sub: "رتّب أجهزتك في مكتبة واحدة وافتح جلسات VNC وRDP وSSH بسهولة، من دون حساب.",
+    sub: "ابحث عن أجهزتك المحفوظة أو اتصل برقم الجهاز. افتح جلسات VNC وRDP وSSH في مكتبة واحدة، من دون حساب.",
     cta: "نزّله مجانًا",
     more: "اكتشف المزيد",
     img: WEBP.libLight,
     imgDark: WEBP.libDark,
-    alt: "مكتبة الأجهزة في تطبيق أوراكس ديسك بالوضع الفاتح: قائمة بالأجهزة مع المجموعات والبروتوكولات ووقت آخر اتصال",
+    alt: "مكتبة أوراكس ديسك مع بطاقة رقم الجهاز في المنتصف وشريط بحث مستقل أسفلها",
   },
   highlights: {
     title: "أبرز المزايا",
@@ -213,9 +213,9 @@ const ar: Dict = {
       {
         img: WEBP.libLight,
         imgDark: WEBP.libDark,
-        alt: "عرض قائمة المكتبة: كل جهاز مع العنوان والمجموعة والبروتوكول وآخر اتصال",
-        title: "مكتبة منظمة",
-        copy: "كل جهاز في مكانه: عنوان يكتب كما تفكّر فيه، ومجموعة، وبروتوكول، وآخر تواصل.",
+        alt: "رقم الجهاز في منتصف المكتبة، وأسفله البحث وقائمة الأجهزة المحفوظة",
+        title: "رقمك واضح، والبحث تحته",
+        copy: "انسخ رقمك من البطاقة في الأعلى. استخدم الشريط المستقل للبحث عن جهاز محفوظ أو بدء اتصال برقم أو عنوان.",
       },
       {
         img: WEBP.gridLight,
@@ -293,7 +293,7 @@ const ar: Dict = {
     pageLabel: "صفحة الإصدارات",
     sourceLabel: "المصدر (ZIP)",
     installGuide: "دليل التثبيت",
-    verifyNote: "راجع حالة توقيع ويندوز وتوثيق Apple في صفحة الإصدار. طابق بصمة SHA‑256 مع ملف التحقق المنشور.",
+    verifyNote: "تجد تفاصيل التوقيع والتوثيق في ملاحظات الإصدار.",
     checksumLabel: "ملف التحقق SHA‑256",
     platforms: [
       {
@@ -331,7 +331,7 @@ const ar: Dict = {
     ],
   },
   footer: {
-    emailLabel: "البريد",
+    emailLabel: "تواصل معنا",
     links: [
       { label: "المصدر على GitHub", href: "https://github.com/Mohammedorax/OraxDesk" },
       { label: "الإبلاغ عن مشكلة", href: "https://github.com/Mohammedorax/OraxDesk/issues" },
@@ -342,13 +342,13 @@ const ar: Dict = {
 const en: Dict = {
   brand: "OraxDesk",
   skipToContent: "Skip to content",
-  previewLabel: "Development interface preview",
+  previewLabel: "App screenshot with demo data",
   quickStart: {
     title: "Get started with OraxDesk",
     steps: [
       { title: "Install the app", copy: "Use Setup for a standard Windows installation, MSI for managed deployment, or Portable to run without installing when available." },
-      { title: "Connect to a device", copy: "Enter its address or device number in the connection bar. Choose RDP, VNC or SSH according to the device setup." },
-      { title: "Receive help", copy: "Open Help in the app, share the number or invitation, then approve the connection request when it appears." },
+      { title: "Connect to a device", copy: "Find a saved device, or enter a device number or address in the bar below your own number." },
+      { title: "Receive help", copy: "Open Help & Requests, share your number or invitation, then approve the connection request." },
     ],
   },
   langSwitch: "Switch to Arabic",
@@ -365,12 +365,12 @@ const en: Dict = {
   },
   hero: {
     titleLines: ["Connect to your devices", "from one place"],
-    sub: "Organize your devices in one library and open VNC, RDP and SSH sessions without an account.",
+    sub: "Find your saved devices or connect by device number. Use VNC, RDP and SSH from one library without an account.",
     cta: "Download free",
     more: "Discover more",
     img: WEBP.libLight,
     imgDark: WEBP.libDark,
-    alt: "The OraxDesk device library in light mode: a detailed list of machines with groups, protocols and last contact",
+    alt: "The OraxDesk library with the device number centered above a separate search bar",
   },
   highlights: {
     title: "Highlights",
@@ -380,8 +380,8 @@ const en: Dict = {
         img: WEBP.libLight,
         imgDark: WEBP.libDark,
         alt: "Library list view: every machine with address, group, protocol and last contact",
-        title: "An organized library",
-        copy: "Every machine in its place — an address written the way you think of it, a group, a protocol, and last contact.",
+        title: "Your number, with search below",
+        copy: "Copy your number from the card at the top. Search for a saved device or connect by number or address in the separate bar below.",
       },
       {
         img: WEBP.gridLight,
@@ -459,7 +459,7 @@ const en: Dict = {
     pageLabel: "Releases page",
     sourceLabel: "Source (ZIP)",
     installGuide: "Installation guide",
-    verifyNote: "See the release notes for Windows publisher signing and Apple notarization. Compare SHA-256 with the published checksum file.",
+    verifyNote: "See the release notes for publisher signing and notarization details.",
     checksumLabel: "SHA-256 checksums",
     platforms: [
       {
@@ -497,7 +497,7 @@ const en: Dict = {
     ],
   },
   footer: {
-    emailLabel: "Email",
+    emailLabel: "Contact us",
     links: [
       { label: "Source on GitHub", href: "https://github.com/Mohammedorax/OraxDesk" },
       { label: "Report an issue", href: "https://github.com/Mohammedorax/OraxDesk/issues" },

@@ -15,15 +15,17 @@ No account, no telemetry, no paid tier.
 
 ![AI agents settings](docs/images/settings-ai.png)
 
-<sub>Current development interface with demo devices. Downloadable builds are listed on the release page.</sub>
+<sub>OraxDesk 0.31.14 interface with demo devices.</sub>
+
+[Project website](https://mohammedorax.github.io/OraxDesk/) · [Contact](mailto:orax2004@gmail.com)
 
 ## Get started in about a minute
 
 1. Open the [latest release](https://github.com/Mohammedorax/OraxDesk/releases/latest).
    On Windows, choose the setup executable or MSI for desktop and Start menu shortcuts.
    Check the release assets for a portable build or downloads for other platforms.
-2. Open it and press **New Host**, or paste an address straight into the bar at
-   the top and press **Connect**, which saves nothing.
+2. Open **Help & Requests → Add device manually** to save a device. Use the
+   separate bar below your device number to search or connect by number or address.
 3. Double-click a saved tile to reconnect to that device.
 
 In the current source, OraxDesk checks GitHub for updates once every 24 hours
@@ -51,8 +53,8 @@ No account is required for an attended support session. Screen Recording and
 Accessibility permissions are requested on macOS when sharing or control needs
 them. The recipient can revoke control or end the session at any time.
 
-OraxDesk Support ships for macOS, signed and notarized; for Windows, signed;
-and for Linux as an x86_64 binary in a tarball. Browser access and automatic
+OraxDesk Support ships for Windows, macOS, and Linux. See the release notes
+for publisher-signing and notarization details. Browser access and automatic
 private provider deployment are still in development. The release page
 contains the runnable support apps and the
 repository's `14-support-codes.md` file documents private code services.
