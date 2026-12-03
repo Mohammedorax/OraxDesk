@@ -21,8 +21,12 @@
 //! rather than left waiting on a stream nothing will ever read.
 
 use anyhow::{Context, Result, anyhow, ensure};
+mod resumable;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
+pub use resumable::MAX_RESUMABLE_UPLOAD_SIZE;
+pub(crate) use resumable::ResumableUploads;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
 use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -76,11 +80,41 @@ pub enum Request {
         offset: u64,
         length: u64,
     },
+    FileDigest {
+        path: String,
+        length: Option<u64>,
+    },
     /// The frame's body is the bytes to write. Offset zero truncates first.
     Put {
         path: String,
         offset: u64,
         mode: Option<u32>,
+    },
+    CreateUpload {
+        path: String,
+    },
+    PublishUpload {
+        from: String,
+        to: String,
+    },
+    BeginUploadResume {
+        id: String,
+        target: String,
+        size: u64,
+        version: String,
+    },
+    WriteUploadResume {
+        id: String,
+        offset: u64,
+    },
+    UploadDigest {
+        id: String,
+    },
+    FinishUploadResume {
+        id: String,
+    },
+    CancelUploadResume {
+        id: String,
     },
     Mkdir {
         path: String,
@@ -95,6 +129,17 @@ pub enum Request {
     },
 }
 impl Request {
+    fn is_resumable_upload(&self) -> bool {
+        matches!(
+            self,
+            Self::BeginUploadResume { .. }
+                | Self::WriteUploadResume { .. }
+                | Self::UploadDigest { .. }
+                | Self::FinishUploadResume { .. }
+                | Self::CancelUploadResume { .. }
+        )
+    }
+
     /// One line for the person at the computer, saying what was asked.
     pub fn summary(&self) -> String {
         match self {
@@ -102,7 +147,16 @@ impl Request {
             Self::Home => "looked up the home folder".into(),
             Self::List { path } => format!("listed {}", clip(path, 160)),
             Self::Get { path, .. } => format!("copied {} from this computer", clip(path, 160)),
+            Self::FileDigest { .. } | Self::UploadDigest { .. } => "verified file contents".into(),
             Self::Put { path, .. } => format!("copied {} to this computer", clip(path, 160)),
+            Self::CreateUpload { path } => format!("started an upload at {}", clip(path, 160)),
+            Self::PublishUpload { to, .. } => format!("finished uploading {}", clip(to, 160)),
+            Self::BeginUploadResume { target, .. } => {
+                format!("opened an upload for {}", clip(target, 160))
+            }
+            Self::WriteUploadResume { .. } => "sent part of an upload".into(),
+            Self::FinishUploadResume { .. } => "finished an upload".into(),
+            Self::CancelUploadResume { .. } => "cancelled an upload".into(),
             Self::Mkdir { path } => format!("made the folder {}", clip(path, 160)),
             Self::Remove { path, .. } => format!("deleted {}", clip(path, 160)),
             Self::Rename { from, to } => {
@@ -166,6 +220,8 @@ pub enum Reply {
         path: String,
         offset: u64,
         size: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<String>,
     },
     Wrote {
         path: String,
@@ -173,6 +229,17 @@ pub enum Reply {
         written: u64,
         size: u64,
     },
+    UploadOffset(u64),
+    FileDigest {
+        size: u64,
+        version: Option<String>,
+        sha256: String,
+    },
+    UploadDigest {
+        offset: u64,
+        sha256: String,
+    },
+    UploadResumeUnavailable,
     /// The person at the computer has not allowed this.
     Refused(String),
     /// It was allowed and did not work, and why.
@@ -212,19 +279,52 @@ async fn read_frame<T: DeserializeOwned>(recv: &mut RecvStream) -> Result<(T, Ve
 #[derive(Clone)]
 pub struct Client {
     connection: Connection,
-    allowed: watch::Receiver<bool>,
+    allowed: watch::Receiver<crate::Grants>,
+    separate_grants: bool,
+    upload_resume: bool,
+    file_integrity: bool,
 }
 impl Client {
-    pub(crate) fn new(connection: Connection, allowed: watch::Receiver<bool>) -> Self {
+    pub(crate) fn new(
+        connection: Connection,
+        allowed: watch::Receiver<crate::Grants>,
+        separate_grants: bool,
+        upload_resume: bool,
+        file_integrity: bool,
+    ) -> Self {
         Self {
             connection,
             allowed,
+            separate_grants,
+            upload_resume,
+            file_integrity,
         }
     }
     /// Whether the person at the computer allows commands and files right
     /// now, as last heard. The host checks again on every request, so this
     /// is for saying so early, not for deciding.
     pub fn allowed(&self) -> bool {
+        self.allowed.borrow().tools
+    }
+    pub fn files_allowed(&self) -> bool {
+        self.allowed.borrow().files
+    }
+    pub fn is_connected(&self) -> bool {
+        self.connection.close_reason().is_none()
+    }
+    pub fn peer_id(&self) -> String {
+        self.connection.remote_id().to_string()
+    }
+    pub fn supports_file_panel(&self) -> bool {
+        self.separate_grants
+    }
+    pub fn supports_upload_resume(&self) -> bool {
+        self.upload_resume && self.separate_grants
+    }
+    pub fn supports_file_integrity(&self) -> bool {
+        self.file_integrity && self.separate_grants
+    }
+    pub fn grants(&self) -> crate::Grants {
         *self.allowed.borrow()
     }
     /// Send one request and wait for its answer. `wait` bounds the whole
@@ -255,16 +355,22 @@ impl Client {
 /// called with a line for each request that ran, for the person to see.
 pub(crate) async fn serve(
     connection: &Connection,
-    allowed: watch::Receiver<bool>,
+    allowed: watch::Receiver<crate::Grants>,
+    separate_grants: bool,
+    resumable: Option<Arc<ResumableUploads>>,
     told: impl Fn(String) + Send + Sync + 'static,
 ) -> Result<()> {
     let told = Arc::new(told);
+    let uploads = Arc::new(Uploads::default());
     let slots = Arc::new(tokio::sync::Semaphore::new(CONCURRENT));
+    let peer = connection.remote_id();
     loop {
         let (mut send, mut recv) = connection.accept_bi().await?;
         let permit = slots.clone().acquire_owned().await?;
         let allowed = allowed.clone();
         let told = told.clone();
+        let uploads = uploads.clone();
+        let resumable = resumable.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let Ok(Ok((request, body))) =
@@ -274,11 +380,46 @@ pub(crate) async fn serve(
                 let _ = send.reset(1u8.into());
                 return;
             };
-            let (reply, out) = if *allowed.borrow() {
-                told(request.summary());
-                answer(request, body).await
+            let grants = *allowed.borrow();
+            let permitted = if separate_grants {
+                match &request {
+                    Request::Run { .. } => grants.tools,
+                    _ => grants.files,
+                }
             } else {
-                (Reply::Refused(REFUSED.into()), Vec::new())
+                grants.legacy_allowed()
+            };
+            let is_run = matches!(&request, Request::Run { .. });
+            let (reply, out) = if permitted {
+                told(request.summary());
+                if request.is_resumable_upload() {
+                    let result = match resumable.filter(|_| separate_grants) {
+                        Some(uploads) => tokio::task::spawn_blocking(move || {
+                            uploads.answer(peer, request, &body)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(anyhow!("The upload worker failed: {e}"))),
+                        None => Err(anyhow!("Upload resume is unavailable for this session")),
+                    };
+                    (
+                        result.unwrap_or_else(|e| Reply::Failed(format!("{e:#}"))),
+                        Vec::new(),
+                    )
+                } else {
+                    answer_with_uploads(request, body, Some(uploads)).await
+                }
+            } else {
+                let permission = if is_run {
+                    "commands"
+                } else {
+                    "file operations"
+                };
+                (
+                    Reply::Refused(format!(
+                        "The person at that computer has not allowed {permission} for this session"
+                    )),
+                    Vec::new(),
+                )
             };
             if write_frame(&mut send, &reply, &out).await.is_ok() {
                 let _ = send.finish();
@@ -287,10 +428,17 @@ pub(crate) async fn serve(
         });
     }
 }
-const REFUSED: &str = "The person at that computer has not allowed commands and files for this session. Ask them to tick Allow commands and files in OraxDesk Support, or, for an unattended computer, to allow it for this helper under Settings, Unattended access";
 
 /// Do one allowed request.
 pub async fn answer(request: Request, body: Vec<u8>) -> (Reply, Vec<u8>) {
+    answer_with_uploads(request, body, None).await
+}
+
+async fn answer_with_uploads(
+    request: Request,
+    body: Vec<u8>,
+    uploads: Option<Arc<Uploads>>,
+) -> (Reply, Vec<u8>) {
     let result = match request {
         Request::Run {
             command,
@@ -299,7 +447,7 @@ pub async fn answer(request: Request, body: Vec<u8>) -> (Reply, Vec<u8>) {
             timeout_ms,
             max_output,
         } => run(command, cwd, env, timeout_ms, max_output, body).await,
-        other => tokio::task::spawn_blocking(move || files(other, body))
+        other => tokio::task::spawn_blocking(move || files(other, body, uploads.as_deref()))
             .await
             .unwrap_or_else(|e| Err(anyhow!("The file worker failed: {e}"))),
     };
@@ -526,6 +674,10 @@ fn resolve(home: &Path, path: &str) -> PathBuf {
     if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
         return home.join(rest);
     }
+    #[cfg(windows)]
+    if path.len() == 2 && path.as_bytes()[0].is_ascii_alphabetic() && path.ends_with(':') {
+        return PathBuf::from(format!("{path}\\"));
+    }
     let path = Path::new(path);
     if path.is_absolute() {
         path.to_path_buf()
@@ -576,7 +728,120 @@ fn mode_of(_: &std::fs::Metadata) -> u32 {
     0
 }
 
-fn files(request: Request, body: Vec<u8>) -> Result<(Reply, Vec<u8>)> {
+/// Each pending upload belongs to one transport session. The files remain
+/// invisible at their final names until publish, and are removed when the
+/// last request from a disconnected session has finished.
+#[derive(Default)]
+struct Uploads(std::sync::Mutex<std::collections::HashSet<PathBuf>>);
+
+impl Uploads {
+    fn create(&self, path: &Path) -> Result<()> {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("Invalid staging name")?;
+        let id = name
+            .strip_prefix(".oraxdesk-")
+            .and_then(|name| name.strip_suffix(".part"));
+        ensure!(
+            id.is_some_and(
+                |id| id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+            ),
+            "Invalid upload staging name"
+        );
+        let parent = path
+            .parent()
+            .context("Upload destination has no parent")?
+            .canonicalize()?;
+        let path = parent.join(name);
+        let mut uploads = self
+            .0
+            .lock()
+            .map_err(|_| anyhow!("Upload state is unavailable"))?;
+        ensure!(uploads.len() < 64, "Too many pending uploads");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        uploads.insert(path);
+        Ok(())
+    }
+
+    fn publish(&self, from: &Path, to: &Path) -> Result<()> {
+        let from = from.canonicalize()?;
+        let mut uploads = self
+            .0
+            .lock()
+            .map_err(|_| anyhow!("Upload state is unavailable"))?;
+        ensure!(
+            uploads.contains(&from),
+            "This session did not stage that file"
+        );
+        // The destination link is atomic and fails if it exists. The panel
+        // always stages in the destination's directory on the same volume.
+        std::fs::hard_link(&from, to).map_err(|error| upload_publish_error(error, to))?;
+        if std::fs::remove_file(&from).is_ok() {
+            uploads.remove(&from);
+        }
+        Ok(())
+    }
+
+    fn forget(&self, path: &Path) {
+        if let Ok(mut uploads) = self.0.lock() {
+            uploads.remove(path);
+        }
+    }
+}
+
+// Keep the existing failure reply readable by older helpers.
+pub const UPLOAD_DESTINATION_EXISTS: &str = "The upload destination already exists";
+
+fn upload_publish_error(error: std::io::Error, target: &Path) -> anyhow::Error {
+    if error.kind() == std::io::ErrorKind::AlreadyExists
+        || std::fs::symlink_metadata(target).is_ok()
+    {
+        anyhow!(UPLOAD_DESTINATION_EXISTS)
+    } else {
+        error.into()
+    }
+}
+
+impl Drop for Uploads {
+    fn drop(&mut self) {
+        if let Ok(paths) = self.0.get_mut() {
+            for path in paths.drain() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
+pub fn file_version(metadata: &std::fs::Metadata) -> Option<String> {
+    let stamp = |time: std::time::SystemTime| {
+        time.duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_nanos())
+    };
+    let modified = stamp(metadata.modified().ok()?)?;
+    let created = metadata.created().ok().and_then(stamp);
+    Some(format!("{modified}:{created:?}"))
+}
+
+fn hash_prefix(file: &mut std::fs::File, length: u64) -> Result<String> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut hash = Sha256::new();
+    let mut remaining = length;
+    let mut buffer = vec![0; 256 * 1024];
+    while remaining > 0 {
+        let count = remaining.min(buffer.len() as u64) as usize;
+        file.read_exact(&mut buffer[..count])?;
+        hash.update(&buffer[..count]);
+        remaining -= count as u64;
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn files(request: Request, body: Vec<u8>, uploads: Option<&Uploads>) -> Result<(Reply, Vec<u8>)> {
     let home = home()?;
     let named = |path: &str| -> Result<PathBuf> {
         ensure!(!path.trim().is_empty(), "A path is needed");
@@ -616,20 +881,57 @@ fn files(request: Request, body: Vec<u8>) -> Result<(Reply, Vec<u8>)> {
             let meta = handle.metadata()?;
             ensure!(!meta.is_dir(), "{} is a folder", file.display());
             let size = meta.len();
+            let version = file_version(&meta);
             let mut bytes = Vec::new();
             if offset < size {
                 handle.seek(SeekFrom::Start(offset))?;
-                handle
+                (&mut handle)
                     .take(length.min(MAX_WINDOW))
                     .read_to_end(&mut bytes)?;
             }
+            let current = handle.metadata()?;
+            ensure!(
+                current.len() == size && file_version(&current) == version,
+                "The source file changed while reading it"
+            );
             Ok((
                 Reply::Window {
                     path: shown(&file),
                     offset,
                     size,
+                    version,
                 },
                 bytes,
+            ))
+        }
+        Request::FileDigest { path, length } => {
+            let path = named(&path)?;
+            ensure!(
+                std::fs::metadata(&path)?.is_file(),
+                "The source is not a regular file"
+            );
+            let mut file = std::fs::File::open(path)?;
+            let metadata = file.metadata()?;
+            let size = metadata.len();
+            let version = file_version(&metadata);
+            let length = length.unwrap_or(size);
+            ensure!(
+                length <= size,
+                "The source file is shorter than its checkpoint"
+            );
+            let sha256 = hash_prefix(&mut file, length)?;
+            let current = file.metadata()?;
+            ensure!(
+                current.len() == size && file_version(&current) == version,
+                "The source file changed while checking its contents"
+            );
+            Ok((
+                Reply::FileDigest {
+                    size,
+                    version,
+                    sha256,
+                },
+                Vec::new(),
             ))
         }
         Request::Put { path, offset, mode } => {
@@ -664,6 +966,20 @@ fn files(request: Request, body: Vec<u8>) -> Result<(Reply, Vec<u8>)> {
                 Vec::new(),
             ))
         }
+        Request::CreateUpload { path } => {
+            let path = named(&path)?;
+            uploads
+                .context("There is no live upload session")?
+                .create(&path)?;
+            done(&path)
+        }
+        Request::PublishUpload { from, to } => {
+            let (from, to) = (named(&from)?, named(&to)?);
+            uploads
+                .context("There is no live upload session")?
+                .publish(&from, &to)?;
+            done(&to)
+        }
         Request::Mkdir { path } => {
             let dir = named(&path)?;
             std::fs::create_dir(&dir).with_context(|| format!("Cannot make {}", dir.display()))?;
@@ -673,6 +989,7 @@ fn files(request: Request, body: Vec<u8>) -> Result<(Reply, Vec<u8>)> {
             let target = named(&path)?;
             ensure!(target != home, "Refusing to delete the home folder");
             let shown_path = shown(&target);
+            let staging = uploads.and_then(|_| target.canonicalize().ok());
             let meta = std::fs::symlink_metadata(&target)
                 .with_context(|| format!("Cannot find {}", target.display()))?;
             let result = if meta.is_dir() {
@@ -687,6 +1004,9 @@ fn files(request: Request, body: Vec<u8>) -> Result<(Reply, Vec<u8>)> {
                     .or_else(|e| std::fs::remove_dir(&target).map_err(|_| e))
             };
             result.with_context(|| format!("Cannot delete {}", target.display()))?;
+            if let (Some(uploads), Some(staging)) = (uploads, staging) {
+                uploads.forget(&staging);
+            }
             Ok((Reply::Path(shown_path), Vec::new()))
         }
         Request::Rename { from, to } => {
@@ -696,6 +1016,13 @@ fn files(request: Request, body: Vec<u8>) -> Result<(Reply, Vec<u8>)> {
             done(&to)
         }
         Request::Run { .. } => Err(anyhow!("A command is not a file operation")),
+        Request::BeginUploadResume { .. }
+        | Request::WriteUploadResume { .. }
+        | Request::UploadDigest { .. }
+        | Request::FinishUploadResume { .. }
+        | Request::CancelUploadResume { .. } => Err(anyhow!(
+            "Upload resume requires an authenticated file session"
+        )),
     }
 }
 

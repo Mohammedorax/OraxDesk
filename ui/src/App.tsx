@@ -9,7 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import { SettingsProvider, useSettings } from "./state/SettingsContext";
-import { ToastProvider } from "./state/ToastContext";
+import { ToastProvider, useToasts } from "./state/ToastContext";
 import { HostsProvider } from "./state/HostsContext";
 import { DiscoveryProvider } from "./state/DiscoveryContext";
 import { SessionsProvider } from "./state/SessionsContext";
@@ -24,12 +24,13 @@ import { HostConsentPrompt } from "./components/HostConsentPrompt";
 import { SupportOverlay } from "./components/SupportOverlay";
 import { ToastShelf } from "./components/primitives";
 import { panes } from "./lib/layout";
-import { useT } from "./lib/i18n";
-import { inTauri, safeListen } from "./lib/tauri";
+import { tNow, useT } from "./lib/i18n";
+import { inTauri, safeInvoke, safeListen } from "./lib/tauri";
 import { syncSessionMenu } from "./lib/menuSync";
 import { PREF_HIDE_TOOLBAR, readToolbarHidden, writeBoolPref } from "./lib/prefs";
 import { installContextMenuSuppressor } from "./lib/contextMenu";
-import { installAvailableUpdate } from "./lib/updater";
+import { checkDailyUpdate } from "./lib/updater";
+import { useSessionMenuVisibility } from "./hooks/useSessionMenuVisibility";
 
 const Library = lazy(() =>
   import("./screens/Library").then((module) => ({ default: module.Library })),
@@ -90,6 +91,7 @@ function syncMenuState(): void {
  * looking at.
  */
 function SessionWindow(): ReactNode {
+  useSessionMenuVisibility(true);
   const [aboutOpen, setAboutOpen] = useState(false);
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -136,14 +138,6 @@ export default function App(): ReactNode {
    */
   useEffect(() => installContextMenuSuppressor(), []);
 
-  useEffect(() => {
-    if (isSession) return;
-    const timer = window.setTimeout(() => {
-      void installAvailableUpdate().catch(() => undefined);
-    }, 15000);
-    return () => window.clearTimeout(timer);
-  }, [isSession]);
-
   return (
     <SettingsProvider>
       <ToastProvider>
@@ -177,6 +171,7 @@ export default function App(): ReactNode {
 
 function MainShell(): ReactNode {
   const t = useT();
+  const { push } = useToasts();
   const { settings } = useSettings();
   const [prefsOpen, setPrefsOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -201,6 +196,25 @@ function MainShell(): ReactNode {
     cycleFocus,
     evenOut,
   } = useTabs();
+  useSessionMenuVisibility(activeId !== null);
+  useEffect(() => {
+    if (!inTauri()) return;
+    let active = true;
+    const check = () => {
+      void checkDailyUpdate().then((version) => {
+        if (active && version) {
+          const translate = tNow();
+          push("info", translate("update.available", { version }), {
+            label: translate("update.openRelease"),
+            run: () => { void safeInvoke("open_about_link", { target: "releases" }, null); },
+          });
+        }
+      }).catch(() => undefined);
+    };
+    const start = window.setTimeout(check, 15000);
+    const timer = window.setInterval(check, 60 * 60 * 1000);
+    return () => { active = false; window.clearTimeout(start); window.clearInterval(timer); };
+  }, [push]);
   const { driving } = useAgentActivity();
 
   /**

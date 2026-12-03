@@ -586,6 +586,10 @@ impl RdpError {
     #[must_use]
     pub const fn symbol(&self) -> Option<&'static str> {
         match self {
+            RdpError::ResolveFailed(_) => Some("dns-failed"),
+            RdpError::ConnectionRefused(_) => Some("connect-refused"),
+            RdpError::ConnectionClosed => Some("peer-reset"),
+            RdpError::Timeout { .. } => Some("timed-out"),
             RdpError::NlaRefused => Some("nla-refused"),
             RdpError::NtlmRefusedByPolicy => Some("ntlm-refused-by-policy"),
             RdpError::LegacyTlsUnavailable(_) => Some("legacy-tls-unavailable"),

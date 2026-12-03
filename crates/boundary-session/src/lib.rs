@@ -1,28 +1,94 @@
 #![forbid(unsafe_code)]
 
+mod audio;
 mod dns;
 mod session;
 pub mod tools;
 pub mod unattended;
 mod wire;
 use anyhow::{Result, ensure};
+pub use audio::Audio;
 use image::{ImageDecoder, ImageEncoder};
+pub type AudioSender = tokio::sync::mpsc::Sender<Audio>;
 pub use session::{
     Approval, Connectivity, DirectoryOptions, Event, HostOptions, Route, Session, host,
     validate_relay_url, viewer, viewer_as, viewer_with_tools,
 };
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ConnectionFailure {
+    ReceiverUnavailable,
+    Unreachable,
+    TimedOut,
+    ApprovalTimedOut,
+    Declined,
+    InputStalled,
+}
+
+impl ConnectionFailure {
+    fn symbol(self) -> &'static str {
+        match self {
+            Self::ReceiverUnavailable => "boundary-receiver-off",
+            Self::Unreachable => "boundary-unreachable",
+            Self::TimedOut => "timed-out",
+            Self::ApprovalTimedOut => "boundary-approval-timeout",
+            Self::Declined => "boundary-declined",
+            Self::InputStalled => "boundary-input-stalled",
+        }
+    }
+}
+
+impl std::fmt::Display for ConnectionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ReceiverUnavailable => "The computer has not published an address. Enable unattended access or use an invitation",
+            Self::Unreachable => "Cannot reach the computer",
+            Self::TimedOut => "Connection timed out",
+            Self::ApprovalTimedOut => "Approval timed out",
+            Self::Declined => "The person at that computer declined this connection",
+            Self::InputStalled => "Input connection stalled",
+        })
+    }
+}
+
+impl std::error::Error for ConnectionFailure {}
+
+pub fn failure_symbol(error: &anyhow::Error) -> Option<&'static str> {
+    if let Some(failure) = error.downcast_ref::<ConnectionFailure>() {
+        return Some(failure.symbol());
+    }
+    use iroh::endpoint::ConnectionError;
+    match error.downcast_ref::<ConnectionError>()? {
+        ConnectionError::TimedOut => Some("timed-out"),
+        ConnectionError::ConnectionClosed(_)
+        | ConnectionError::ApplicationClosed(_)
+        | ConnectionError::Reset => Some("peer-reset"),
+        _ => None,
+    }
+}
 use std::io::Cursor;
 
 /// JPEG quality for screens: small enough for a cellular uplink, sharp
 /// enough to read text.
 const JPEG_QUALITY: u8 = 70;
-pub use wire::{Button, Input, Invitation, Key};
+pub use wire::{Button, Grants, Input, Invitation, Key, ScreenQuality};
 
 /// Implemented by a local platform backend, created only after consent.
 pub trait Desktop {
     fn capture(&mut self) -> Result<Frame>;
     fn input(&mut self, input: Input) -> Result<()>;
     fn release(&mut self);
+    fn clipboard(&mut self) -> Option<String> {
+        None
+    }
+    fn set_clipboard(&mut self, _text: String) -> bool {
+        false
+    }
+    fn stop_clipboard(&mut self) {}
+    fn start_audio(&mut self, _tx: AudioSender) -> Result<()> {
+        anyhow::bail!("System audio capture is unavailable on this computer")
+    }
+    fn stop_audio(&mut self) {}
 }
 #[derive(Clone, Debug)]
 pub struct Frame {
@@ -63,21 +129,47 @@ impl Frame {
     /// screen is a tenth the size of the PNG, which is what keeps the picture
     /// moving on a slow uplink. Text stays readable at this quality.
     pub fn encode_jpeg(&self) -> Result<Vec<u8>> {
+        self.encode_jpeg_with(JPEG_QUALITY, false, None)
+    }
+
+    fn encode_jpeg_with(
+        &self,
+        quality: u8,
+        grayscale: bool,
+        bounds: Option<(u32, u32)>,
+    ) -> Result<Vec<u8>> {
         self.validate()?;
-        let rgb: Vec<u8> = self
-            .rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .flat_map(|p| [p[0], p[1], p[2]])
-            .collect();
+        let resized = bounds
+            .filter(|&(width, height)| self.width > width || self.height > height)
+            .map(|(width, height)| {
+                let frame = image::RgbaImage::from_raw(self.width, self.height, self.rgba.clone())
+                    .expect("validated frame dimensions");
+                image::DynamicImage::ImageRgba8(frame)
+                    .resize(width, height, image::imageops::FilterType::Triangle)
+                    .into_rgba8()
+            });
+        let (pixels, width, height) = resized
+            .as_ref()
+            .map_or((self.rgba.as_slice(), self.width, self.height), |frame| {
+                (frame.as_raw().as_slice(), frame.width(), frame.height())
+            });
+        let pixels = pixels.as_chunks::<4>().0.iter();
+        let (pixels, color): (Vec<u8>, _) = if grayscale {
+            (
+                pixels
+                    .map(|p| image::Pixel::to_luma(&image::Rgba(*p)).0[0])
+                    .collect(),
+                image::ExtendedColorType::L8,
+            )
+        } else {
+            (
+                pixels.flat_map(|p| [p[0], p[1], p[2]]).collect(),
+                image::ExtendedColorType::Rgb8,
+            )
+        };
         let mut bytes = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, JPEG_QUALITY).write_image(
-            &rgb,
-            self.width,
-            self.height,
-            image::ExtendedColorType::Rgb8,
-        )?;
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality)
+            .write_image(&pixels, width, height, color)?;
         ensure!(
             bytes.len() <= wire::MAX_FRAME,
             "Encoded screen is too large"

@@ -11,6 +11,7 @@ import {
   type ReactNode,
 } from "react";
 import type {
+  HistoryEntry,
   HostGroup,
   HostProfile,
   HostTag,
@@ -42,6 +43,7 @@ import { sshDefaults } from "../lib/sshDefaults";
 import type { LocalKeys } from "../lib/tauri";
 import {
   hasSavedPassword,
+  listHostHistory,
   pickPrivateKeyFile,
   savedUserNames,
   sshListLocalKeys,
@@ -101,6 +103,8 @@ export interface HostDraft {
    */
   macFromDiscovery?: boolean;
 
+  /** UI-only diagnostics from a .rdp import; shown before the draft is saved. */
+  importWarnings?: string[];
   /** Parsed `rdpSettings` blob; `null` for a VNC host. */
   rdp: RdpSettings | null;
   /**
@@ -177,11 +181,12 @@ export function draftFromHost(h: HostProfile | null, prefill?: Partial<HostDraft
     // A new host starts from the Preferences defaults; a saved one is read
     // back verbatim, because its own settings are the answer.
     rdp: protocol === "rdp" ? (parseRdpSettings(h?.rdpSettings) ?? newRdpSettings()) : null,
-    rdpUser: "",
-    rdpDomain: "",
+    rdpUser: prefill?.rdpUser ?? "",
+    rdpDomain: prefill?.rdpDomain ?? "",
     ssh: protocol === "ssh" ? (parseSshSettings(h?.sshSettings) ?? newSshSettings()) : null,
-    sshUser: "",
-    vncUser: "",
+    sshUser: prefill?.sshUser ?? "",
+    vncUser: prefill?.vncUser ?? "",
+    importWarnings: prefill?.importWarnings,
     portTouched: portWasTouched(h),
   };
 }
@@ -286,12 +291,14 @@ export function HostDialog({
   draft: initial,
   groups,
   tags,
+  existingHosts,
   onSave,
   onClose,
 }: {
   draft: HostDraft;
   groups: HostGroup[];
   tags: HostTag[];
+  existingHosts: HostProfile[];
   onSave: (draft: HostDraft) => void | Promise<void>;
   onClose: () => void;
 }): ReactNode {
@@ -322,6 +329,23 @@ export function HostDialog({
   // remember it exists.
   const [security, setSecurity] = useState(() => securityIsOn(initial));
   const [touched, setTouched] = useState(false);
+  const [allowDuplicate, setAllowDuplicate] = useState(false);
+  const [history, setHistory] = useState<HistoryEntry[]>([]);
+  useEffect(() => setAllowDuplicate(false), [d.id, d.protocol, d.address, d.port]);
+  useEffect(() => {
+    if (!initial.id || initial.isNew) return;
+    let cancelled = false;
+    void listHostHistory(initial.id, 10)
+      .then((rows) => {
+        if (!cancelled) setHistory(rows);
+      })
+      .catch(() => {
+        // History is supplementary; a read failure must not block editing.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [initial.id, initial.isNew]);
 
   const set = (patch: Partial<HostDraft>): void => setD((prev) => ({ ...prev, ...patch }));
 
@@ -466,6 +490,17 @@ export function HostDialog({
    */
   const macError = macAddressError(d.wolMac, t);
 
+  const duplicate = useMemo(() => {
+    const address = parsed.ok ? parsed.target.address : d.address.trim();
+    return existingHosts.find(
+      (host) =>
+        host.id !== d.id &&
+        hostProtocol(host) === d.protocol &&
+        host.port === d.port &&
+        host.address.trim().toLowerCase() === address.toLowerCase(),
+    );
+  }, [d.address, d.id, d.port, d.protocol, existingHosts, parsed]);
+
   /**
    * Everything that would refuse the save, in one place.
    *
@@ -484,6 +519,7 @@ export function HostDialog({
   if (portError) blockers.push(portError);
   if (sshError) blockers.push(sshError);
   if (macError) blockers.push(macError);
+  if (duplicate && !allowDuplicate) blockers.push(t("host.duplicateWarning", { name: duplicate.friendlyName }));
 
   const submit = (): void => {
     if (saving) return;
@@ -493,6 +529,7 @@ export function HostDialog({
     // disabled for them (that is what made the reason invisible), so this is
     // the one place that refuses the save.
     if (portError || sshError || macError) return;
+    if (duplicate && !allowDuplicate) return;
     // Saving straight from the keyboard skips the blur that normalizes the
     // address, so it is normalized here too rather than only on the way out
     // of the field.
@@ -509,7 +546,13 @@ export function HostDialog({
   };
 
   return (
-    <Dialog title={d.isNew ? t("host.new") : t("host.edit")} onClose={onClose} width={540}>
+    <Dialog
+      title={d.isNew ? t("host.new") : t("host.edit")}
+      onClose={() => {
+        if (!saving) onClose();
+      }}
+      width={540}
+    >
       <form
         className="space-y-4"
         onSubmit={(e) => {
@@ -517,6 +560,26 @@ export function HostDialog({
           submit();
         }}
       >
+        {duplicate ? (
+          <div className="rounded-md border border-warning/40 bg-warning-subtle p-3 text-xs text-warning" role="status">
+            <p>{t("host.duplicateWarning", { name: duplicate.friendlyName })}</p>
+            <Check
+              checked={allowDuplicate}
+              onChange={setAllowDuplicate}
+              label={t("host.saveDuplicate")}
+            />
+          </div>
+        ) : null}
+        {initial.importWarnings && initial.importWarnings.length > 0 ? (
+          <div className="rounded-md border border-warning/40 bg-warning-subtle p-3 text-xs text-warning" role="status">
+            <p className="font-medium">{t("host.importWarnings")}</p>
+            <ul className="mt-1 list-disc space-y-0.5 ps-5">
+              {initial.importWarnings.map((warning) => (
+                <li key={warning}>{warning}</li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
         <Field
           label={t("host.name")}
           optional
@@ -1076,6 +1139,24 @@ export function HostDialog({
           ) : null}
         </div>
 
+        {!d.isNew && history.length > 0 ? (
+          <details className="rounded-md border border-subtle p-3">
+            <summary className="cursor-pointer text-sm font-medium text-secondary">
+              {t("host.history")}
+            </summary>
+            <ul className="mt-2 space-y-1 text-xs text-tertiary">
+              {history.map((entry) => (
+                <li key={entry.id} className="flex flex-wrap justify-between gap-2">
+                  <span>{new Date(entry.connectedAt * 1000).toLocaleString(lang === "ar" ? "ar" : "en")}</span>
+                  <span className="tabular-nums">
+                    {entry.protocol.toUpperCase()} · {t("host.historyDuration", { seconds: entry.durationS ?? 0 })}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </details>
+        ) : null}
+
         <div className="flex justify-end gap-2.5 pt-1">
           {/*
             What is wrong, in words, when there is something wrong. The
@@ -1143,12 +1224,11 @@ function RdpOptionsSection({
         </Field>
       </div>
 
-      <Check
-        checked={rdp.monitors === "all"}
-        onChange={(on) => onChange({ monitors: on ? "all" : "primary" })}
-        label={t("host.allMonitors")}
-        hint={t("host.allMonitorsHint")}
-      />
+      {rdp.monitors === "all" ? (
+        <p className="text-xs text-danger" role="status">
+          {t("host.allMonitorsUnavailable")}
+        </p>
+      ) : null}
       <ResolutionField value={rdp.resolution} onChange={(resolution) => onChange({ resolution })} />
       <Check
         checked={rdp.clipboard}
@@ -1546,33 +1626,11 @@ function SecuritySection({
             label={t("host.allowNoNla")}
             hint={t("host.allowNoNlaHint")}
           />
-          <div>
-            <Check
-              checked={rdp.legacyTls}
-              onChange={(legacyTls) => onChange({ legacyTls })}
-              label={t("host.allowLegacyTls")}
-              hint={t("host.allowLegacyTlsHint")}
-            />
-            {/*
-              Shown only while the box is ticked, in the same danger colour
-              the address field uses for its error text.
-
-              Five things about this copy are deliberate. It names the
-              machines before the protocol versions, because somebody with a
-              Server 2008 R2 box in a cupboard does not know which TLS
-              versions it offers. It says what still holds, because "this is
-              insecure" with nothing after it makes people either ignore the
-              warning or abandon a connection they legitimately need, and the
-              honest position is narrower than either. It does not promise
-              safety. It is per host and says so by living in one host's
-              editor. And it never appears for a VNC profile.
-            */}
-            {rdp.legacyTls ? (
-              <p className="mt-2 text-xs text-danger" role="status">
-                {t("host.legacyTlsWarning")}
-              </p>
-            ) : null}
-          </div>
+          {rdp.legacyTls ? (
+            <p className="text-xs text-danger" role="status">
+              {t("host.legacyTlsUnavailable")}
+            </p>
+          ) : null}
         </div>
       ) : null}
     </div>

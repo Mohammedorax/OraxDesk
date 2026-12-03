@@ -10,6 +10,7 @@ use std::path::PathBuf;
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use keychain_store::is_unavailable;
 use parking_lot::Mutex;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -136,6 +137,31 @@ impl CredentialStore {
 
     /// Saves (or replaces) the credentials for a host profile.
     pub fn save(&self, host_id: &str, creds: &StoredCredentials) -> Result<()> {
+        let mut inner = self.inner.lock();
+        self.resolve_backend(&mut inner);
+        self.save_inner(&mut inner, host_id, creds)
+    }
+
+    /// Reads, merges and saves using one lock. An unreadable credential is
+    /// never treated as an empty entry.
+    pub fn update(
+        &self,
+        host_id: &str,
+        merge: impl FnOnce(Option<StoredCredentials>) -> StoredCredentials,
+    ) -> Result<StoredCredentials> {
+        let mut inner = self.inner.lock();
+        self.resolve_backend(&mut inner);
+        let merged = merge(self.load_inner(&mut inner, host_id)?);
+        self.save_inner(&mut inner, host_id, &merged)?;
+        Ok(merged)
+    }
+
+    fn save_inner(
+        &self,
+        inner: &mut Inner,
+        host_id: &str,
+        creds: &StoredCredentials,
+    ) -> Result<()> {
         // The serialized blob holds every password in cleartext on its way to
         // the keychain, so it is wiped when it goes out of scope. `Zeroizing`
         // wipes the buffer the `String` owns at that moment; `serde_json`
@@ -149,8 +175,6 @@ impl CredentialStore {
                 limit: MAX_CREDENTIAL_BLOB,
             });
         }
-        let mut inner = self.inner.lock();
-        self.resolve_backend(&mut inner);
         if inner.backend == Backend::Keychain {
             match keychain_set(host_id, &json) {
                 Ok(()) => {
@@ -159,21 +183,60 @@ impl CredentialStore {
                 }
                 Err(e) if is_unavailable(&e) => {
                     tracing::warn!(error = %e, "keychain became unavailable; falling back to encrypted file");
-                    inner.backend = Backend::File;
+                    self.fallback_to_file(inner)?;
                 }
                 Err(e) => return Err(e.into()),
             }
         }
         // Encrypted-file path.
         let vault = inner.vault.as_mut().ok_or(Error::Locked)?;
-        vault.entries.insert(host_id.to_string(), creds.clone());
-        self.write_vault(vault)
+        let previous = vault.entries.insert(host_id.to_string(), creds.clone());
+        if let Err(error) = self.write_vault(vault) {
+            if let Some(mut failed) = vault.entries.remove(host_id) {
+                failed.zeroize();
+            }
+            if let Some(previous) = previous {
+                vault.entries.insert(host_id.to_string(), previous);
+            }
+            return Err(error);
+        }
+        if let Some(mut previous) = previous {
+            previous.zeroize();
+        }
+        Ok(())
+    }
+
+    /// Switch permanently to the encrypted file, carrying over the secrets
+    /// already read from the keychain.
+    ///
+    /// Without the carry-over, a transient keychain outage made every saved
+    /// password appear gone: the cache held the values, but the File backend
+    /// consulted only `vault.entries`. Once the keychain came back the old
+    /// values won again, so a password saved during the outage vanished.
+    fn fallback_to_file(&self, inner: &mut Inner) -> Result<()> {
+        inner.backend = Backend::File;
+        let vault = inner.vault.as_mut().ok_or(Error::Locked)?;
+        let mut changed = false;
+        for (id, creds) in inner.cache.iter() {
+            if !vault.entries.contains_key(id) {
+                vault.entries.insert(id.clone(), creds.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            self.write_vault(vault)?;
+        }
+        Ok(())
     }
 
     /// Loads the credentials for a host profile (`None` if none stored).
     pub fn load(&self, host_id: &str) -> Result<Option<StoredCredentials>> {
         let mut inner = self.inner.lock();
         self.resolve_backend(&mut inner);
+        self.load_inner(&mut inner, host_id)
+    }
+
+    fn load_inner(&self, inner: &mut Inner, host_id: &str) -> Result<Option<StoredCredentials>> {
         if inner.backend == Backend::Keychain {
             if let Some(hit) = inner.cache.get(host_id) {
                 return Ok(Some(hit.clone()));
@@ -188,7 +251,7 @@ impl CredentialStore {
                 Ok(None) => return Ok(None),
                 Err(e) if is_unavailable(&e) => {
                     tracing::warn!(error = %e, "keychain became unavailable; falling back to encrypted file");
-                    inner.backend = Backend::File;
+                    self.fallback_to_file(inner)?;
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -212,14 +275,18 @@ impl CredentialStore {
                 Ok(()) => return Ok(()),
                 Err(e) if is_unavailable(&e) => {
                     tracing::warn!(error = %e, "keychain became unavailable; falling back to encrypted file");
-                    inner.backend = Backend::File;
+                    self.fallback_to_file(&mut inner)?;
                 }
                 Err(e) => return Err(e.into()),
             }
         }
         let vault = inner.vault.as_mut().ok_or(Error::Locked)?;
-        if vault.entries.remove(host_id).is_some() {
-            self.write_vault(vault)?;
+        if let Some(mut removed) = vault.entries.remove(host_id) {
+            if let Err(error) = self.write_vault(vault) {
+                vault.entries.insert(host_id.to_string(), removed);
+                return Err(error);
+            }
+            removed.zeroize();
         }
         Ok(())
     }
@@ -235,26 +302,27 @@ impl CredentialStore {
             return Ok(());
         }
         let path = self.data_dir.join(CRED_FILE);
-        let vault = if path.exists() {
-            let bytes = std::fs::read(&path)?;
-            open_vault(&bytes, master_password)?
-        } else {
-            // First unlock: create a fresh vault and persist an (empty)
-            // credential file so later unlocks verify the password.
-            let mut salt = [0u8; SALT_LEN];
-            rand_fill(&mut salt);
-            let (m_cost, t_cost, p_cost) = inner.kdf;
-            let key = derive_key(master_password, &salt, m_cost, t_cost, p_cost)?;
-            Vault {
-                key,
-                salt,
-                m_cost,
-                t_cost,
-                p_cost,
-                entries: HashMap::new(),
+        let vault = match std::fs::read(&path) {
+            Ok(bytes) => open_vault(&bytes, master_password)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Persist the empty vault so later unlocks verify the password.
+                let mut salt = [0u8; SALT_LEN];
+                rand_fill(&mut salt);
+                let (m_cost, t_cost, p_cost) = inner.kdf;
+                let key = derive_key(master_password, &salt, m_cost, t_cost, p_cost)?;
+                let vault = Vault {
+                    key,
+                    salt,
+                    m_cost,
+                    t_cost,
+                    p_cost,
+                    entries: HashMap::new(),
+                };
+                self.write_vault(&vault)?;
+                vault
             }
+            Err(error) => return Err(error.into()),
         };
-        self.write_vault(&vault)?;
         inner.vault = Some(vault);
         Ok(())
     }
@@ -364,9 +432,7 @@ fn open_vault(bytes: &[u8], master_password: &str) -> Result<Vault> {
         b.copy_from_slice(&header[off..off + 4]);
         u32::from_le_bytes(b)
     };
-    let m_cost = le_u32(5);
-    let t_cost = le_u32(9);
-    let p_cost = le_u32(13);
+    let (m_cost, t_cost, p_cost) = clamp_kdf_params(le_u32(5), le_u32(9), le_u32(13));
     let mut salt = [0u8; SALT_LEN];
     salt.copy_from_slice(&header[17..17 + SALT_LEN]);
     let mut nonce = [0u8; NONCE_LEN];
@@ -397,6 +463,17 @@ fn open_vault(bytes: &[u8], master_password: &str) -> Result<Vault> {
 
 /// Argon2id KDF. The password bytes are copied into a zeroized buffer; the
 /// returned key is zeroized on drop.
+/// Bound unauthenticated KDF parameters before paying for them. The header is
+/// AAD, so a lie still fails authentication — but only after derivation. These
+/// limits prevent a tampered file from turning every unlock into a long stall.
+fn clamp_kdf_params(m_cost: u32, t_cost: u32, p_cost: u32) -> (u32, u32, u32) {
+    (
+        m_cost.clamp(8, 262_144), // KiB: 8 KiB .. 256 MiB
+        t_cost.clamp(1, 8),
+        p_cost.clamp(1, 8),
+    )
+}
+
 fn derive_key(
     password: &str,
     salt: &[u8; SALT_LEN],
@@ -434,45 +511,37 @@ fn rand_fill(buf: &mut [u8]) {
 }
 
 // ---- keychain helpers ------------------------------------------------------
+//
+// Thin wrappers over the shared `keychain-store` seam, so this crate and
+// `orax-registry` agree on what "the platform store is unavailable" means.
 
-/// Errors that mean "this platform's secure storage is not usable" and should
-/// trigger the encrypted-file fallback (vs. per-entry errors like NoEntry).
-fn is_unavailable(err: &keyring::Error) -> bool {
-    matches!(
-        err,
-        keyring::Error::PlatformFailure(_) | keyring::Error::NoStorageAccess(_)
-    )
+fn keychain() -> keychain_store::KeychainStore {
+    keychain_store::KeychainStore::new(KEYRING_SERVICE, PROBE_ACCOUNT)
 }
 
 /// Cheap availability probe: reading a nonexistent entry. `NoEntry` proves
 /// the store answered; platform/access failures mean fallback.
 fn keychain_available() -> bool {
-    match keyring::Entry::new(KEYRING_SERVICE, PROBE_ACCOUNT) {
-        Ok(entry) => match entry.get_password() {
-            Ok(_) | Err(keyring::Error::NoEntry) => true,
-            Err(e) => !is_unavailable(&e),
-        },
-        Err(_) => false,
-    }
+    keychain().is_available()
 }
 
-fn keychain_set(host_id: &str, json: &str) -> std::result::Result<(), keyring::Error> {
-    keyring::Entry::new(KEYRING_SERVICE, host_id)?.set_password(json)
+fn keychain_set(
+    host_id: &str,
+    json: &str,
+) -> std::result::Result<(), keychain_store::keyring::Error> {
+    keychain().set(host_id, json)
 }
 
-fn keychain_get(host_id: &str) -> std::result::Result<Option<String>, keyring::Error> {
-    match keyring::Entry::new(KEYRING_SERVICE, host_id)?.get_password() {
-        Ok(json) => Ok(Some(json)),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(e) => Err(e),
-    }
+fn keychain_get(
+    host_id: &str,
+) -> std::result::Result<Option<String>, keychain_store::keyring::Error> {
+    keychain().get(host_id)
 }
 
-fn keychain_delete(host_id: &str) -> std::result::Result<(), keyring::Error> {
-    match keyring::Entry::new(KEYRING_SERVICE, host_id)?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(e) => Err(e),
-    }
+pub(crate) fn keychain_delete(
+    host_id: &str,
+) -> std::result::Result<(), keychain_store::keyring::Error> {
+    keychain().delete(host_id)
 }
 
 #[cfg(test)]
@@ -512,6 +581,38 @@ mod tests {
             Err(Error::Locked)
         ));
         assert!(matches!(store.delete("x"), Err(Error::Locked)));
+        assert!(matches!(
+            store.update("x", |_| panic!("cannot merge unreadable credentials")),
+            Err(Error::Locked)
+        ));
+    }
+
+    #[test]
+    fn failed_file_updates_leave_the_original_credential_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = file_store(dir.path());
+        store.unlock("pw").unwrap();
+        store.save("host", &sample_creds()).unwrap();
+
+        let blocked = dir.path().join("credentials.enc.tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(store
+            .update("host", |old| {
+                let mut old = old.unwrap();
+                old.vnc_password = Some("replacement".into());
+                old
+            })
+            .is_err());
+        assert!(store.delete("host").is_err());
+        let existing = store.load("host").unwrap().unwrap();
+        assert_eq!(existing.vnc_password.as_deref(), Some("vnc-pass-123"));
+
+        store.lock();
+        // Reopening an existing vault only reads it, even when writing is blocked.
+        store.unlock("pw").unwrap();
+        let persisted = store.load("host").unwrap().unwrap();
+        assert_eq!(persisted.vnc_password.as_deref(), Some("vnc-pass-123"));
+        assert_eq!(persisted.ssh_passphrase.as_deref(), Some("ssh-pass-789"));
     }
 
     #[test]
@@ -612,8 +713,9 @@ mod tests {
         assert!(store.load("host-1").unwrap().is_some());
     }
 
-    /// Deleting a credential evicts a decrypted copy from the cache, so that
-    /// copy is wiped rather than dropped.
+    /// Deleting a credential wipes every decrypted copy it held: the cache
+    /// entry and the unlocked vault's entry. Neither may reach freed heap
+    /// still holding a password.
     #[test]
     fn deleting_wipes_the_cached_copy() {
         let dir = tempfile::tempdir().unwrap();
@@ -630,7 +732,9 @@ mod tests {
 
         let before = crate::models::zeroize_calls();
         store.delete("host-1").unwrap();
-        assert_eq!(crate::models::zeroize_calls() - before, 1);
+        // The seeded cache copy and the unlocked vault copy are both plaintext
+        // in memory, so both must be wiped on the way out.
+        assert_eq!(crate::models::zeroize_calls() - before, 2);
         assert!(store.load("host-1").unwrap().is_none());
     }
 
@@ -671,6 +775,16 @@ mod tests {
                           // Re-derive would use the tampered params, so decryption must fail
                           // regardless of which password is supplied.
         assert!(open_vault(&bytes, "pw").is_err());
+    }
+
+    #[test]
+    fn kdf_parameters_from_an_untrusted_header_are_bounded() {
+        assert_eq!(clamp_kdf_params(0, 0, 0), (8, 1, 1));
+        assert_eq!(
+            clamp_kdf_params(u32::MAX, u32::MAX, u32::MAX),
+            (262_144, 8, 8)
+        );
+        assert_eq!(clamp_kdf_params(19_456, 2, 1), (19_456, 2, 1));
     }
 
     #[test]

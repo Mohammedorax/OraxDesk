@@ -1,6 +1,42 @@
 import { describe, expect, it } from "vitest";
-import { diagnose, INVITATION_SPENT, isAuthFailure } from "./diagnose";
+import { diagnose, diagnoseConnection, diagnoseStartFailure, INVITATION_SPENT, isAuthFailure } from "./diagnose";
 import { translatorFor } from "./i18n";
+
+describe("connection diagnostics", () => {
+  it("localizes start failures without returning unrecognized backend details", () => {
+    expect(diagnoseStartFailure(new Error("Connection refused by lab-host:5900.")))
+      .toEqual({ key: "diagnose.refused" });
+    expect(diagnoseStartFailure(new Error("unrecognized backend detail")))
+      .toEqual({ key: "diagnose.startFailed" });
+  });
+  it("uses machine-readable reasons and distinguishes password prompts from lockouts", () => {
+    expect(diagnose("translated message", "boundary-approval-timeout").key).toBe("diagnose.boundaryApprovalTimeout");
+    expect(diagnose("translated message", "boundary-input-stalled").key).toBe("diagnose.boundaryInputStalled");
+    const locked = "Too many wrong passwords. Password access to that computer is paused for 15 minutes";
+    expect(diagnose(locked).key).toBe("diagnose.passwordPaused");
+    expect(isAuthFailure(locked)).toBe(false);
+    expect(diagnose("This computer requires a password").key).toBe("diagnose.passwordRequired");
+    expect(isAuthFailure("The host does not support password authentication")).toBe(false);
+  });
+  it.each([
+    ["DNS resolution failed for lab-host", "diagnose.dns"],
+    ['Could not find a computer named "lab-host".', "diagnose.dns"],
+    ["No route to host (os error 113)", "diagnose.noRoute"],
+    ["The computer did not respond. It may be asleep or unreachable.", "diagnose.timedOut"],
+    ["Connection refused by lab-host:5900.", "diagnose.refused"],
+    ["Connection closed", "diagnose.reset"],
+    ["Approval timed out", "diagnose.boundaryApprovalTimeout"],
+  ])("interprets %s", (reason, key) => {
+    expect(diagnoseConnection(reason, undefined, false).key).toBe(key);
+  });
+
+  it("reports local offline status without losing a specific remote decision", () => {
+    expect(diagnoseConnection("connection timed out", undefined, true).key).toBe("diagnose.localOffline");
+    expect(diagnoseConnection("connection timed out", INVITATION_SPENT, true).key).toBe("diagnose.invitationSpent");
+    expect(diagnoseConnection("Approval timed out", undefined, true).key).toBe("diagnose.boundaryApprovalTimeout");
+    expect(diagnoseConnection("", "auth-failed", true).key).toBe("diagnose.badPassword");
+  });
+});
 
 /**
  * The invitation a support session is opened with is single use, and the

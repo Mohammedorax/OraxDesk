@@ -41,7 +41,10 @@ use rdp_pdu::rdp::{decode_io_pdu, IoPdu, IoPduContext, ShareDataPdu, SharePdu, S
 use rdp_pdu::update::fastpath::{FastPathReassembler, FastPathUpdate, FastPathUpdatePdu};
 use rdp_pdu::update::slowpath::{GraphicsUpdate, PointerPdu};
 use rdp_pdu::{x224, Decode, Reader};
-use remote_core::{ClientCommand, DecodedRect, ProtocolEvent, RdpEvent, SessionEvent};
+use remote_core::{
+    pump::{stats_interval, LivenessProbe, StatsWindow},
+    ClientCommand, DecodedRect, ProtocolEvent, RdpEvent, SessionEvent,
+};
 use tokio::io::AsyncRead;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -59,42 +62,34 @@ use crate::session::signal::{DisconnectSignal, SessionSignal};
 use crate::transport::framer::{Framed, FramedKind, Framer};
 use crate::transport::writer::Outbound;
 
-/// How long a Refresh Rect probe may go unanswered before the server is
-/// declared wedged (PRD/05 §6.4).
-///
-/// The same budget the RFB loop's probe uses
-/// (`crates/vnc-core/src/session/run_loop.rs:44`) and for the same reason:
-/// the probe is a message the far side's own loop must answer, so silence
-/// past the budget is a wedged loop, not a quiet desktop. TCP keepalive
-/// cannot substitute: a loop wedged while its kernel still ACKs keepalives
-/// is a live socket forever.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+// The dead-peer budget now lives in `remote_core::pump::PROBE_TIMEOUT`; the
+// measurement behind it: the probe is a message the far side's own loop must
+// answer, so silence past the budget is a wedged loop, not a quiet desktop.
+// TCP keepalive cannot substitute: a loop wedged while its kernel still ACKs
+// keepalives is a live socket forever.
 
 /// Re-send an unanswered probe after this, so one lost answer does not
 /// decide the session.
 ///
 /// Only the ANSWER clock moves on a re-send. The dead-peer anchor
-/// (`probe_unanswered_since`) is the first unanswered probe of the streak
+/// (`LivenessProbe::deadline_anchor`) is the first unanswered probe of the streak
 /// and deliberately does not, or a peer that never answers would be probed
 /// for ever (`crates/vnc-core/src/session/run_loop.rs:104`). Five seconds,
 /// as there.
-const PROBE_STALE: Duration = Duration::from_secs(5);
+const PROBE_STALE: Duration = remote_core::pump::PROBE_STALE;
 
-/// Consecutive probes answered with far more than the one pixel they asked
-/// for before the probe is switched off for the rest of the session.
-///
-/// A server may round a one pixel redraw up to a repaint of much more than
-/// the region named, and then the probe costs more than the detection it
-/// buys — the exact measurement that made the RFB one-pixel probe switch
-/// itself off (`crates/vnc-core/src/session/run_loop.rs:124`). Two in a
-/// row, as there: once for a window that opened at the wrong moment, once
-/// to be sure. Once off, detection falls back to what it was before this
-/// probe existed — the transport's keepalive schedule, which bounds a dead
-/// socket and nothing else.
-const PROBE_FULL_REPAINT_STRIKES: u8 = 2;
+// The strike rule now lives in `remote_core::pump::LivenessProbe`; this is
+// the measurement behind it. A server may round a one pixel redraw up to a
+// repaint of much more than the region named, and then the probe costs more
+// than the detection it buys — the exact measurement that made the RFB
+// one-pixel probe switch itself off. Two in a row, as there: once for a
+// window that opened at the wrong moment, once to be sure. Once off,
+// detection falls back to what it was before this probe existed — the
+// transport's keepalive schedule, which bounds a dead socket and nothing
+// else.
 
 /// Bytes of answer that read a one pixel probe's response as a repaint of
-/// far more than the region it named (see [`PROBE_FULL_REPAINT_STRIKES`]).
+/// far more than the region it named (see `remote_core::pump`).
 ///
 /// 64 KiB is several tiles of 32bpp at any sane depth: an answer to a
 /// one-pixel question that arrived this big was not one.
@@ -186,30 +181,33 @@ pub struct RunLoop<R> {
     pending_outcome: Option<RunOutcome>,
     received: Arc<AtomicU64>,
     sent: Arc<AtomicU64>,
-    /// The last figures reported, so a tick reports a delta rather than a
-    /// running total (`crates/vnc-core/src/session/run_loop.rs` does the same).
-    last_received: u64,
-    last_sent: u64,
-    /// When the last stats tick ran, so a rate is per second elapsed rather
-    /// than per tick. The interval is one second and its ticks are not
-    /// guaranteed to arrive on time, so the two are not the same number.
-    last_tick_at: Option<Instant>,
+    stats_window: StatsWindow,
     /// Frames and rectangles handed to the renderer since the last tick.
     frames_since_tick: u32,
     rects_decoded: u64,
-    /// The liveness probe that is out, if any: when it went out, and the
-    /// receive counter when it did, so any later bytes read as its answer
-    /// (see [`RunLoop::probe_tick`]).
-    probe_sent: Option<(Instant, u64)>,
-    /// When the first still-unanswered probe of the current streak went out.
-    /// Armed once per streak and not moved by a re-send, so a peer that
-    /// never answers still reaches [`PROBE_TIMEOUT`] (see [`PROBE_STALE`]).
-    probe_unanswered_since: Option<Instant>,
-    /// Consecutive answers that read as a repaint of far more than the
-    /// probe asked for (see [`PROBE_FULL_REPAINT_STRIKES`]).
-    probe_full_answers: u8,
-    /// The probe is off for the rest of this session.
-    probe_disabled: bool,
+    /// Monotonic graphics-update count used as the liveness probe baseline.
+    /// The framer's byte counter is NOT proof of life: control PDUs and
+    /// heartbeats arrive on the same socket while the graphics pipeline is
+    /// wedged, and clearing the dead-peer anchor on those left a frozen
+    /// session with a live socket forever.
+    graphics_evidence: u64,
+    /// Byte size of the frames counted above, so an oversized repaint can be
+    /// recognised after the probe closed without trusting control traffic.
+    graphics_bytes: u64,
+    /// Frame count at the last tick, for detecting a quiet graphics streak
+    /// independently of control traffic on the socket.
+    last_evidence: u64,
+    /// The liveness probe's answer clock, dead streak anchor, strikes and
+    /// disabling rule live in `remote_core::pump::LivenessProbe`. RDP keeps
+    /// only its own instrument: the graphics frame counter and byte count
+    /// when the probe went out.
+    probe_baseline: Option<u64>,
+    probe_baseline_bytes: u64,
+    liveness: LivenessProbe,
+    /// The event vector a dispatch filled, returned here by `act` once the
+    /// shell has received its events. Dispatches take it with `mem::take`, so
+    /// a steady session grows it once instead of once per PDU.
+    event_scratch: Vec<SessionEvent>,
 }
 
 impl<R: AsyncRead + Unpin> RunLoop<R> {
@@ -252,15 +250,16 @@ impl<R: AsyncRead + Unpin> RunLoop<R> {
             activated,
             received,
             sent,
-            last_received: 0,
-            last_sent: 0,
-            last_tick_at: None,
+            stats_window: StatsWindow::default(),
             frames_since_tick: 0,
             rects_decoded: 0,
-            probe_sent: None,
-            probe_unanswered_since: None,
-            probe_full_answers: 0,
-            probe_disabled: false,
+            graphics_evidence: 0,
+            graphics_bytes: 0,
+            last_evidence: 0,
+            probe_baseline: None,
+            probe_baseline_bytes: 0,
+            liveness: LivenessProbe::default(),
+            event_scratch: Vec::new(),
         }
     }
 
@@ -346,9 +345,7 @@ impl<R: AsyncRead + Unpin> RunLoop<R> {
             self.flush_channel(out).await?;
         }
 
-        let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
-        stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        stats_tick.reset(); // do not fire immediately
+        let mut stats_tick = stats_interval();
 
         loop {
             // A Disconnect that arrived while the loop was busy serving
@@ -366,9 +363,19 @@ impl<R: AsyncRead + Unpin> RunLoop<R> {
             let step = tokio::select! {
                 biased;
                 () = cancel.cancelled() => Step::Cancelled,
-                framed = self.framer.read() => Step::Pdu(framed),
-                cmd = commands.recv() => Step::Command(cmd),
-                _ = stats_tick.tick() => Step::Tick,
+                // Cancel keeps priority; the other three are FAIR among
+                // themselves. A flat biased select let a busy server that
+                // always had a PDU ready starve both commands (including
+                // Disconnect) and the tick that drives the liveness probe,
+                // making the session unresponsive exactly when it was busiest.
+                // The same fix lives in the VNC run loop.
+                step = async {
+                    tokio::select! {
+                        framed = self.framer.read() => Step::Pdu(framed),
+                        cmd = commands.recv() => Step::Command(cmd),
+                        _ = stats_tick.tick() => Step::Tick,
+                    }
+                } => step,
             };
 
             match step {
@@ -407,6 +414,29 @@ impl<R: AsyncRead + Unpin> RunLoop<R> {
         }
     }
 
+    /// Deliver one dispatch's events, then put the vector back in the pool.
+    ///
+    /// The events themselves are owned by the shell; only the allocation is
+    /// reused. An error on one event stops the rest, exactly as the old
+    /// `?`-in-the-loop did, and the vector still goes back before returning.
+    async fn emit_events(
+        &mut self,
+        mut produced: Vec<SessionEvent>,
+        events: &mpsc::Sender<SessionEvent>,
+        commands: &mut mpsc::Receiver<ClientCommand>,
+    ) -> Result<()> {
+        let mut result = Ok(());
+        for event in produced.drain(..) {
+            self.count_frame(&event);
+            if let Err(e) = self.emit_serving_input(events, event, commands).await {
+                result = Err(e);
+                break;
+            }
+        }
+        self.event_scratch = produced;
+        result
+    }
+
     /// Carry out one signal. Returns `Some` when the session ended.
     async fn act(
         &mut self,
@@ -430,10 +460,7 @@ impl<R: AsyncRead + Unpin> RunLoop<R> {
                 if let Some(bytes) = reply {
                     self.send(Outbound::Frame(bytes)).await?;
                 }
-                for event in produced {
-                    self.count_frame(&event);
-                    self.emit_serving_input(events, event, commands).await?;
-                }
+                self.emit_events(produced, events, commands).await?;
             }
             SessionSignal::Channel {
                 events: produced,
@@ -447,10 +474,7 @@ impl<R: AsyncRead + Unpin> RunLoop<R> {
                 for bytes in frames {
                     self.send(Outbound::Frame(bytes)).await?;
                 }
-                for event in produced {
-                    self.count_frame(&event);
-                    self.emit_serving_input(events, event, commands).await?;
-                }
+                self.emit_events(produced, events, commands).await?;
             }
             SessionSignal::Ignored(why) => {
                 tracing::trace!(why, "ignored pdu");
@@ -537,7 +561,7 @@ impl<R: AsyncRead + Unpin> RunLoop<R> {
     fn dispatch_fastpath(&mut self, frame: &Bytes) -> Result<SessionSignal> {
         let pdu = FastPathUpdatePdu::decode(&mut Reader::new(frame))?;
         let mut rects: Vec<DecodedRect> = Vec::new();
-        let mut events: Vec<SessionEvent> = Vec::new();
+        let mut events: Vec<SessionEvent> = std::mem::take(&mut self.event_scratch);
 
         for item in pdu.updates() {
             let update = item?;
@@ -698,7 +722,7 @@ impl<R: AsyncRead + Unpin> RunLoop<R> {
             return Ok(SessionSignal::Ignored("a non share pdu on the I/O channel"));
         };
 
-        let mut events: Vec<SessionEvent> = Vec::new();
+        let mut events: Vec<SessionEvent> = std::mem::take(&mut self.event_scratch);
         let mut reply = None;
         match share.as_ref() {
             SharePdu::FlowControl => {
@@ -1023,11 +1047,6 @@ impl<R: AsyncRead + Unpin> RunLoop<R> {
                 // (PRDRDP/06 §5.5.4).
                 self.cookie = None;
                 self.cookie_discarded = true;
-                // Every key the server believes is held would repeat into the
-                // session forever, so they go out before the ultimatum
-                // (PRDRDP/05 §2.11).
-                let release = self.input.release_all();
-                self.send_input(release).await?;
                 self.teardown().await;
                 Ok(Some(RunOutcome::UserDisconnect))
             }
@@ -1230,14 +1249,14 @@ impl<R: AsyncRead + Unpin> RunLoop<R> {
     /// (`crates/vnc-core/src/session/run_loop.rs:2761`) — so the same shape
     /// applies here: ask about one pixel when the stream goes quiet, read any
     /// later bytes as the answer, and call a peer that stays silent past
-    /// [`PROBE_TIMEOUT`] wedged rather than waiting for a keepalive that a
+    /// `remote_core::pump::PROBE_TIMEOUT` wedged rather than waiting for a keepalive that a
     /// wedged loop with a live socket never triggers.
     ///
     /// One pixel rather than the desktop the manual Refresh asks for, so the
     /// redraw a conforming server sends back is one pixel too. Only sent when
     /// the server advertised `refreshRectSupport`
     /// (`Activated::server_refresh_rect_support`).
-    async fn probe_tick(&mut self, received: u64) -> Result<()> {
+    async fn probe_tick(&mut self, evidence: u64, frame_bytes: u64) -> Result<()> {
         use rdp_pdu::rdp::control::Rectangle16;
 
         /// The region a probe names: one pixel, in the inclusive coordinates
@@ -1249,34 +1268,26 @@ impl<R: AsyncRead + Unpin> RunLoop<R> {
             bottom: 0,
         };
 
-        if let Some((sent_at, baseline)) = self.probe_sent {
-            if received > baseline {
-                // Any bytes close the probe, the way the RFB loop reads the
-                // next update header as its answer arriving: the traffic a
-                // quiet desktop produced IS the server's redraw. A repaint of
-                // far more than the pixel asked for counts the strikes that
-                // switch the probe off (see [`PROBE_FULL_REPAINT_STRIKES`]).
-                let answered = received - baseline;
-                self.probe_sent = None;
-                self.probe_unanswered_since = None;
-                if answered > PROBE_ANSWER_MAX_BYTES {
-                    self.probe_full_answers = self.probe_full_answers.saturating_add(1);
-                    if self.probe_full_answers >= PROBE_FULL_REPAINT_STRIKES {
-                        tracing::debug!(
-                            "the server repaints far more than a one pixel refresh asked for; \
-                             the liveness probe is off for this session"
-                        );
-                        self.probe_disabled = true;
-                    }
-                } else {
-                    self.probe_full_answers = 0;
+        if let (Some(sent_at), Some(baseline)) = (self.liveness.answer_clock(), self.probe_baseline)
+        {
+            if evidence > baseline {
+                // Only a FRAME answers the probe, the way the RFB loop reads
+                // the next update header. A heartbeat or any other control PDU
+                // on the same socket is not proof the graphics loop is alive.
+                let answered = frame_bytes.saturating_sub(self.probe_baseline_bytes);
+                self.probe_baseline = None;
+                self.probe_baseline_bytes = 0;
+                let already_disabled = self.liveness.disabled();
+                self.liveness.answered(answered > PROBE_ANSWER_MAX_BYTES);
+                if !already_disabled && self.liveness.disabled() {
+                    tracing::debug!(
+                        "the server repaints far more than a one pixel refresh asked for; \
+                         the liveness probe is off for this session"
+                    );
                 }
                 return Ok(());
             }
-            if self
-                .probe_unanswered_since
-                .is_some_and(|since| since.elapsed() > PROBE_TIMEOUT)
-            {
+            if self.liveness.is_dead(Instant::now()) {
                 // A wedged peer: the socket keeps ACKing (the framer would
                 // report an error if it did not) but nothing above it ever
                 // answers. Transient, so the supervisor dials the machine
@@ -1290,25 +1301,25 @@ impl<R: AsyncRead + Unpin> RunLoop<R> {
                 // again, without moving the dead-peer anchor.
                 let bytes = self.encode_refresh_area(AREA)?;
                 self.send(Outbound::Frame(bytes)).await?;
-                self.probe_sent = Some((Instant::now(), received));
+                self.liveness.note_resent(Instant::now());
+                self.probe_baseline = Some(evidence);
+                self.probe_baseline_bytes = frame_bytes;
             }
             return Ok(());
         }
         // No probe outstanding. A whole tick with no byte at all is the
         // quiet streak that makes one worth asking; a stream carrying
         // anything is a server that is demonstrably answering for itself.
-        if !self.probe_disabled
+        if !self.liveness.disabled()
             && self.activated.server_refresh_rect_support
-            && received == self.last_received
+            && evidence == self.last_evidence
         {
             let bytes = self.encode_refresh_area(AREA)?;
             self.send(Outbound::Frame(bytes)).await?;
             let now = Instant::now();
-            self.probe_sent = Some((now, received));
-            // Armed with the FIRST probe of a streak only: the re-send above
-            // restarts the answer clock but must not restart the dead-peer
-            // budget (see [`PROBE_STALE`]).
-            self.probe_unanswered_since.get_or_insert(now);
+            self.liveness.note_sent(now);
+            self.probe_baseline = Some(evidence);
+            self.probe_baseline_bytes = frame_bytes;
         }
         Ok(())
     }
@@ -1323,6 +1334,16 @@ impl<R: AsyncRead + Unpin> RunLoop<R> {
         if let SessionEvent::FramebufferUpdate { rects, .. } = event {
             self.frames_since_tick += 1;
             self.rects_decoded += rects.len() as u64;
+            self.graphics_evidence += 1;
+            self.graphics_bytes += rects
+                .iter()
+                .map(|r| match &r.payload {
+                    remote_core::RectPayload::Rgba(b) => b.len() as u64,
+                    remote_core::RectPayload::Jpeg(b) => b.len() as u64,
+                    remote_core::RectPayload::H264 { data, .. } => data.len() as u64,
+                    remote_core::RectPayload::CopyRect { .. } => 0,
+                })
+                .sum::<u64>();
         }
     }
 
@@ -1342,35 +1363,24 @@ impl<R: AsyncRead + Unpin> RunLoop<R> {
         // Dead-peer detection, before the stats this tick also reports: a
         // verdict that waits behind a readout is a verdict with a lie in it.
         let received = self.received.load(Ordering::Relaxed);
-        self.probe_tick(received).await?;
-
-        // Seconds since the last tick, not the interval it was asked for. A
-        // tick that arrives late would otherwise report a rate that is too
-        // high by however late it was.
-        let now = Instant::now();
-        let dt_s = self
-            .last_tick_at
-            .map(|then| now.duration_since(then).as_secs_f64())
-            .filter(|dt| *dt > 0.0)
-            .unwrap_or(1.0);
-        self.last_tick_at = Some(now);
+        let evidence = self.graphics_evidence;
+        let bytes = self.graphics_bytes;
+        self.probe_tick(evidence, bytes).await?;
 
         let sent = self.sent.load(Ordering::Relaxed);
+        let rates =
+            self.stats_window
+                .sample(Instant::now(), received, sent, self.frames_since_tick);
         let stats = remote_core::SessionStats {
             bytes_received: received,
             bytes_sent: sent,
-            // Bits per second, which is what the field means and what the
-            // VNC loop reports into it. This used to pass the byte delta
-            // straight through, so the same overlay read eight times low for
-            // an RDP session and was not a rate at all.
-            throughput_bps: (received.saturating_sub(self.last_received)) as f64 * 8.0 / dt_s,
-            throughput_up_bps: (sent.saturating_sub(self.last_sent)) as f64 * 8.0 / dt_s,
-            fps: (f64::from(self.frames_since_tick) / dt_s) as f32,
+            throughput_bps: rates.received_bps,
+            throughput_up_bps: rates.sent_bps,
+            fps: rates.fps,
             rects_decoded: self.rects_decoded,
             ..Default::default()
         };
-        self.last_received = received;
-        self.last_sent = sent;
+        self.last_evidence = evidence;
         self.frames_since_tick = 0;
         remote_core::emit(events, SessionEvent::Stats(stats)).await?;
         Ok(())
@@ -1384,6 +1394,22 @@ impl<R: AsyncRead + Unpin> RunLoop<R> {
     /// (PRDRDP/06 §6.4). Every step is best effort, because a teardown on a
     /// socket that is already gone is not an error worth reporting.
     async fn teardown(&mut self) {
+        if tokio::time::timeout(Duration::from_secs(1), self.queue_teardown())
+            .await
+            .is_err()
+        {
+            tracing::debug!("rdp teardown queue timed out");
+        }
+    }
+
+    async fn queue_teardown(&mut self) {
+        // Release held keys and buttons before the ultimatum even when the
+        // session was cancelled by closing its window or dropping its handle.
+        let release = self.input.release_all();
+        if let Err(error) = self.send_input(release).await {
+            tracing::debug!(%error, "could not release held input during teardown");
+        }
+
         // MS-RDPBCGR 2.2.2.3. `rn-user-requested` is what a client sends when
         // it hangs up (T.125 §7).
         match self.encode_disconnect_ultimatum() {
@@ -1443,8 +1469,7 @@ fn route_graphics(
 ) -> Result<()> {
     match update {
         GraphicsUpdate::Bitmap(bitmap) => {
-            let (decoded, _damage) = graphics.bitmap_update(bitmap)?;
-            rects.extend(decoded);
+            let _damage = graphics.bitmap_update(bitmap, rects)?;
             Ok(())
         }
         GraphicsUpdate::Palette(palette) => {
@@ -1476,907 +1501,4 @@ fn session_id(info: &rdp_pdu::rdp::SaveSessionInfoPdu) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use rdp_pdu::io::{Encode, Payload, Writer};
-    use rdp_pdu::update::fastpath::{
-        encode_fastpath_update, update_code, FpUpdate, FpUpdateHeader,
-    };
-    use rdp_pdu::update::{BitmapData, BitmapUpdate, RectInclusive};
-    use remote_core::{ConnectOptions, RectPayload};
-
-    fn channels() -> ChannelMap {
-        ChannelMap {
-            io_channel_id: 1003,
-            user_channel_id: 1007,
-            message_channel_id: Some(1005),
-            statics: vec![("drdynvc", 1004), ("cliprdr", 1006)],
-        }
-    }
-
-    fn options() -> ResolvedOptions {
-        let c = ConnectOptions::rdp("host.example", 3389);
-        let rdp = c.rdp_options().expect("rdp").clone();
-        ResolvedOptions::resolve(&c, &rdp, &mut Vec::new()).expect("valid")
-    }
-
-    fn activated() -> Activated {
-        Activated {
-            share_id: 0x0010_3ea9,
-            server_pdu_source: 0x03ea,
-            desktop: (64, 64),
-            server_input_flags: rdp_pdu::rdp::capabilities::input_flags::MOUSEX
-                | rdp_pdu::rdp::capabilities::input_flags::MOUSE_HWHEEL,
-            // TRUE, so the liveness probe is armed in tests that do not say
-            // otherwise; the one that tests the gate flips it.
-            server_refresh_rect_support: true,
-        }
-    }
-
-    fn loop_with<R: AsyncRead + Unpin>(reader: R, tx: mpsc::Sender<Outbound>) -> RunLoop<R> {
-        RunLoop::new(
-            Framer::new(reader, Arc::new(AtomicU64::new(0))),
-            tx,
-            channels(),
-            options(),
-            activated(),
-            false,
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(AtomicU64::new(0)),
-        )
-    }
-
-    fn loop_over(bytes: &'static [u8]) -> RunLoop<&'static [u8]> {
-        let (tx, _rx) = mpsc::channel(crate::transport::writer::WRITER_QUEUE);
-        loop_with(bytes, tx)
-    }
-
-    fn framed(pdu: &DomainMcsPdu<'_>) -> Framed {
-        let mut out = Vec::new();
-        x224::write_data_tpdu_with(&mut Writer::new(&mut out), pdu.size(), |w| pdu.encode(w))
-            .expect("encodes");
-        Framed {
-            kind: FramedKind::Tpkt,
-            frame: Bytes::from(out),
-        }
-    }
-
-    /// Wrap an encoded share PDU the way a server does: an MCS Send Data
-    /// Indication on the I/O channel inside an X.224 Data TPDU.
-    fn from_server(share: &SharePdu<'_>) -> Framed {
-        let mut body = Vec::new();
-        share
-            .encode_checked(&mut Writer::new(&mut body))
-            .expect("encodes");
-        framed(&DomainMcsPdu::SendDataIndication {
-            initiator: 0x03ea,
-            channel_id: 1003,
-            payload: Payload::new(&body),
-        })
-    }
-
-    /// Two rows of two pixels at 24 bits per pixel, bottom row first, which is
-    /// what a DIB body is. Red on top and blue underneath, so a flip is
-    /// visible.
-    static BITMAP_24: &[u8] = &[
-        0xff, 0x00, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00, // bottom: blue
-        0x00, 0x00, 0xff, 0x00, 0x00, 0x00, 0xff, 0x00, // top: red
-    ];
-
-    fn bitmap_update() -> BitmapUpdate<'static> {
-        BitmapUpdate {
-            rectangles: vec![BitmapData {
-                dest: RectInclusive {
-                    left: 2,
-                    top: 4,
-                    right: 3,
-                    bottom: 5,
-                },
-                width: 2,
-                height: 2,
-                bits_per_pixel: 24,
-                flags: 0,
-                compression_header: None,
-                data: Payload::new(BITMAP_24),
-            }],
-        }
-    }
-
-    /// The dispatcher is synchronous and takes bytes, so every arm is
-    /// testable with no socket and no runtime. That is the property the whole
-    /// "dispatch never writes" rule buys.
-    #[test]
-    fn a_disconnect_ultimatum_ends_the_session_and_says_who_asked() {
-        let mut rl = loop_over(&[]);
-        let signal = rl
-            .dispatch(&framed(&DomainMcsPdu::DisconnectProviderUltimatum {
-                reason: rdp_pdu::mcs::disconnect_reason::USER_REQUESTED,
-            }))
-            .expect("parses");
-        match signal {
-            SessionSignal::Terminate(s) => assert!(s.is_user_requested()),
-            other => panic!("expected a terminate, got {other:?}"),
-        }
-
-        let signal = rl
-            .dispatch(&framed(&DomainMcsPdu::DisconnectProviderUltimatum {
-                reason: rdp_pdu::mcs::disconnect_reason::PROVIDER_INITIATED,
-            }))
-            .expect("parses");
-        match signal {
-            SessionSignal::Terminate(s) => assert!(!s.is_user_requested()),
-            other => panic!("expected a terminate, got {other:?}"),
-        }
-    }
-
-    /// Three rows, and the difference between them is the design.
-    ///
-    /// A channel id we never joined means the server is confused about the
-    /// session and is not something to carry on through. A joined channel
-    /// with a handler reaches [`crate::channels`]. A malformed clipboard PDU
-    /// disables the clipboard, while a dynamic-channel failure remains fatal.
-    /// A joined channel with no handler,
-    /// which is the message channel and the user channel, is ignored with a
-    /// reason.
-    #[test]
-    fn an_unjoined_channel_ends_the_session_and_a_malformed_one_only_isolates_its_channel() {
-        use rdp_pdu::io::Encode as _;
-        use rdp_pdu::vc::static_vc::{channel_flags, ChannelPduHeader};
-
-        let mut rl = loop_over(&[]);
-
-        let stray = framed(&DomainMcsPdu::SendDataIndication {
-            initiator: 1002,
-            channel_id: 4321,
-            payload: Payload::new(&[0u8; 8]),
-        });
-        let err = rl.dispatch(&stray).expect_err("never joined");
-        assert!(err.to_string().contains("4321"), "{err}");
-
-        // The message channel and the user channel have no handler, so they
-        // are skipped with a reason. Both are length prefixed, so skipping
-        // cannot desynchronise the stream.
-        for id in [1005u16, 1007] {
-            let known = framed(&DomainMcsPdu::SendDataIndication {
-                initiator: 1002,
-                channel_id: id,
-                payload: Payload::new(&[0u8; 8]),
-            });
-            match rl.dispatch(&known).expect("a joined channel") {
-                SessionSignal::Ignored(why) => assert!(why.contains("message channel")),
-                other => panic!("expected an ignore for {id}, got {other:?}"),
-            }
-        }
-
-        let mut orphan = Vec::new();
-        ChannelPduHeader {
-            length: 16,
-            flags: channel_flags::LAST,
-        }
-        .encode(&mut Writer::new(&mut orphan))
-        .expect("encodes");
-        orphan.extend_from_slice(&[0u8; 16]);
-        let mut malformed_clipboard = Vec::new();
-        ChannelPduHeader {
-            length: 10,
-            flags: channel_flags::FIRST | channel_flags::LAST,
-        }
-        .encode(&mut Writer::new(&mut malformed_clipboard))
-        .expect("encodes");
-        malformed_clipboard.extend_from_slice(&[5, 0, 1, 0, 4, 0, 0, 0, 1, 2]);
-        let clipboard = framed(&DomainMcsPdu::SendDataIndication {
-            initiator: 1002,
-            channel_id: 1006,
-            payload: Payload::new(&malformed_clipboard),
-        });
-        match rl
-            .dispatch(&clipboard)
-            .expect("clipboard failure is isolated")
-        {
-            SessionSignal::Ignored(why) => assert!(why.contains("channel isolated")),
-            other => panic!("expected an isolation, got {other:?}"),
-        }
-
-        assert!(!rl.vc.handles(1006));
-        let graphics_channel = framed(&DomainMcsPdu::SendDataIndication {
-            initiator: 1002,
-            channel_id: 1004,
-            payload: Payload::new(&orphan),
-        });
-        assert!(rl.dispatch(&graphics_channel).is_err());
-
-        // The proof isolation is not a euphemism for a dead session: the
-        // graphics path still draws the frame that arrives afterwards.
-        let mut body = Vec::new();
-        rdp_pdu::update::slowpath::GraphicsUpdate::Bitmap(bitmap_update())
-            .encode(&mut Writer::new(&mut body))
-            .expect("encodes");
-        let share = SharePdu::data(
-            0x03ea,
-            0x0010_3ea9,
-            ShareDataPdu::Other {
-                pdu_type2: rdp_pdu::rdp::share::pdu_type2::UPDATE,
-                body: Payload::new(&body),
-            },
-        );
-        match rl
-            .dispatch(&from_server(&share))
-            .expect("the session is still alive")
-        {
-            SessionSignal::Output { events, .. } => assert_eq!(events.len(), 1),
-            other => panic!("expected the frame to be decoded, got {other:?}"),
-        }
-    }
-
-    /// A client to server PDU echoed back by a server is ignored with a
-    /// reason rather than answered, because answering it would confuse the
-    /// session further.
-    #[test]
-    fn a_client_to_server_pdu_from_a_server_is_ignored_with_a_reason() {
-        let mut rl = loop_over(&[]);
-        for pdu in [
-            DomainMcsPdu::AttachUserRequest,
-            DomainMcsPdu::ErectDomainRequest {
-                sub_height: 0,
-                sub_interval: 0,
-            },
-            DomainMcsPdu::ChannelJoinRequest {
-                initiator: 1007,
-                channel_id: 1003,
-            },
-        ] {
-            match rl.dispatch(&framed(&pdu)).expect("parses") {
-                SessionSignal::Ignored(why) => assert!(why.contains("server"), "{why}"),
-                other => panic!("expected an ignore, got {other:?}"),
-            }
-        }
-    }
-
-    /// The whole fast path graphics route, from the framing down to the
-    /// pixels: a `TS_FP_UPDATE_PDU` carrying one bitmap record comes out as
-    /// one `FramebufferUpdate` whose rectangle is where the server put it and
-    /// whose first pixel is the top left one.
-    #[test]
-    fn a_fast_path_bitmap_update_becomes_a_framebuffer_update() {
-        let mut body = Vec::new();
-        // A fast path body carries its own two octet `updateType` before the
-        // slow path body proper (MS-RDPBCGR 2.2.9.1.2.1.2), and
-        // `GraphicsUpdate::encode_body` writes the body without it. A real
-        // Windows host sends it; these fixtures have to as well or they are
-        // testing bytes no server produces.
-        Writer::new(&mut body).u16(rdp_pdu::update::slowpath::update_type::BITMAP);
-        rdp_pdu::update::slowpath::GraphicsUpdate::Bitmap(bitmap_update())
-            .encode_body(&mut Writer::new(&mut body))
-            .expect("encodes");
-        let mut wire = Vec::new();
-        encode_fastpath_update(
-            &mut Writer::new(&mut wire),
-            &[FpUpdate {
-                header: FpUpdateHeader::single(update_code::BITMAP),
-                data: Payload::new(&body),
-            }],
-        )
-        .expect("encodes");
-
-        let mut rl = loop_over(&[]);
-        let signal = rl
-            .dispatch(&Framed {
-                kind: FramedKind::FastPath,
-                frame: Bytes::from(wire),
-            })
-            .expect("decodes");
-        let SessionSignal::Output { events, reply } = signal else {
-            panic!("expected decoded output");
-        };
-        assert!(reply.is_none());
-        assert_eq!(events.len(), 1);
-        match &events[0] {
-            SessionEvent::FramebufferUpdate { rects, damage } => {
-                assert_eq!(rects.len(), 1);
-                assert_eq!(rects[0].rect, remote_core::Rect::new(2, 4, 2, 2));
-                assert_eq!(*damage, remote_core::Rect::new(2, 4, 2, 2));
-                let RectPayload::Rgba(pixels) = &rects[0].payload else {
-                    panic!("expected rgba");
-                };
-                assert_eq!(pixels.len(), 2 * 2 * 4);
-                assert_eq!(&pixels[0..4], &[0xff, 0x00, 0x00, 0xff], "top left is red");
-            }
-            other => panic!("expected a framebuffer update, got {other:?}"),
-        }
-    }
-
-    /// The same bytes arrive on the slow path inside a Share Data PDU, and
-    /// they have to produce the same picture: MS-RDPBCGR 2.2.9.1.1.3.1.2 and
-    /// 2.2.9.1.2 carry identical bodies, which is the whole reason one body
-    /// decoder serves both.
-    #[test]
-    fn the_slow_path_carries_the_same_bitmap_to_the_same_place() {
-        let mut body = Vec::new();
-        rdp_pdu::update::slowpath::GraphicsUpdate::Bitmap(bitmap_update())
-            .encode(&mut Writer::new(&mut body))
-            .expect("encodes");
-        let share = SharePdu::data(
-            0x03ea,
-            0x0010_3ea9,
-            ShareDataPdu::Other {
-                pdu_type2: rdp_pdu::rdp::share::pdu_type2::UPDATE,
-                body: Payload::new(&body),
-            },
-        );
-
-        let mut rl = loop_over(&[]);
-        let SessionSignal::Output { events, .. } =
-            rl.dispatch(&from_server(&share)).expect("decodes")
-        else {
-            panic!("expected decoded output");
-        };
-        match &events[0] {
-            SessionEvent::FramebufferUpdate { rects, .. } => {
-                assert_eq!(rects[0].rect, remote_core::Rect::new(2, 4, 2, 2));
-            }
-            other => panic!("expected a framebuffer update, got {other:?}"),
-        }
-    }
-
-    /// Phase 1 advertises no bulk compression, so a compressed fast path
-    /// update is a server compressing without being asked. That produces
-    /// garbage pixels rather than an obvious failure, which is why it is an
-    /// error and not a pass through (PRDRDP/04 §2.1).
-    #[test]
-    fn a_compressed_fast_path_update_is_refused() {
-        let mut wire = Vec::new();
-        encode_fastpath_update(
-            &mut Writer::new(&mut wire),
-            &[FpUpdate {
-                header: FpUpdateHeader {
-                    update_code: update_code::BITMAP,
-                    fragmentation: rdp_pdu::update::fastpath::fragmentation::SINGLE,
-                    compression: rdp_pdu::update::fastpath::compression::USED,
-                    compression_flags:
-                        rdp_pdu::update::fastpath::compression_flags::PACKET_COMPRESSED,
-                },
-                data: Payload::new(&[0xaa; 8]),
-            }],
-        )
-        .expect("encodes");
-
-        let mut rl = loop_over(&[]);
-        let err = rl
-            .dispatch(&Framed {
-                kind: FramedKind::FastPath,
-                frame: Bytes::from(wire),
-            })
-            .expect_err("never asked for compression");
-        assert!(err.to_string().contains("compressionFlags"), "{err}");
-    }
-
-    /// A server that restarts the capability exchange gets the same Confirm
-    /// Active and finalisation batch the connect path sends, from the same
-    /// function, and the new desktop size reaches the UI
-    /// (MS-RDPBCGR 1.3.1.3, PRDRDP/06 §6.1).
-    #[test]
-    fn a_second_demand_active_is_answered_from_the_connected_pump() {
-        use rdp_pdu::rdp::capabilities::{BitmapCapabilitySet, CapabilitySet, CapabilitySets};
-        use rdp_pdu::rdp::DemandActivePdu;
-
-        let share = SharePdu::DemandActive {
-            pdu_source: 0x03ea,
-            pdu: Box::new(DemandActivePdu {
-                share_id: 0x0010_3eaa,
-                source_descriptor: b"RDP\0".to_vec(),
-                capabilities: CapabilitySets {
-                    sets: vec![CapabilitySet::Bitmap(BitmapCapabilitySet::client(800, 600))],
-                },
-                session_id: None,
-            }),
-        };
-
-        let mut rl = loop_over(&[]);
-        let SessionSignal::Output { events, reply } =
-            rl.dispatch(&from_server(&share)).expect("decodes")
-        else {
-            panic!("expected decoded output");
-        };
-        assert!(reply.is_some(), "the confirm active has to go back");
-        assert!(events.iter().any(|e| matches!(
-            e,
-            SessionEvent::DesktopResize {
-                width: 800,
-                height: 600
-            }
-        )));
-        assert_eq!(rl.activated.share_id, 0x0010_3eaa);
-        assert_eq!(rl.graphics.desktop(), (800, 600));
-    }
-
-    /// A Set Error Info PDU is the server saying why the session is about to
-    /// end. It reaches the UI as protocol news, and it is latched so the
-    /// disconnect that follows says why rather than reporting a bare close
-    /// (MS-RDPBCGR 2.2.5.1.1).
-    #[test]
-    fn a_set_error_info_is_reported_and_then_explains_the_disconnect() {
-        use rdp_pdu::codes::ErrInfo;
-        use rdp_pdu::rdp::control::SetErrorInfoPdu;
-
-        let share = SharePdu::data(
-            0x03ea,
-            0x0010_3ea9,
-            ShareDataPdu::SetErrorInfo(SetErrorInfoPdu {
-                error_info: ErrInfo::LogoffByUser,
-            }),
-        );
-        let mut rl = loop_over(&[]);
-        let SessionSignal::Output { events, .. } =
-            rl.dispatch(&from_server(&share)).expect("parses")
-        else {
-            panic!("expected decoded output");
-        };
-        assert!(matches!(
-            events[0],
-            SessionEvent::Protocol(ProtocolEvent::Rdp(RdpEvent::ErrorInfo { .. }))
-        ));
-
-        // A close after the code has been latched reports the code.
-        let explained = rl.explain(RdpError::ConnectionClosed);
-        match explained {
-            RdpError::ServerError { symbol, .. } => assert_eq!(symbol, "ERRINFO_LOGOFF_BY_USER"),
-            other => panic!("expected the latched error, got {other:?}"),
-        }
-    }
-
-    /// The teardown queues the ultimatum before the shutdown, so the writer
-    /// task sends it and only then closes the TLS layer.
-    #[tokio::test]
-    async fn the_teardown_queues_the_ultimatum_before_the_shutdown() {
-        let (tx, mut rx) = mpsc::channel(crate::transport::writer::WRITER_QUEUE);
-        let mut rl = loop_with(&[][..], tx);
-        rl.teardown().await;
-
-        match rx.recv().await.expect("an ultimatum") {
-            Outbound::Frame(bytes) => {
-                let mut r = Reader::new(&bytes);
-                let mut body = x224::read_data_tpdu(&mut r).expect("data tpdu");
-                assert_eq!(
-                    DomainMcsPdu::decode(&mut body).expect("parses"),
-                    DomainMcsPdu::DisconnectProviderUltimatum {
-                        reason: rdp_pdu::mcs::disconnect_reason::USER_REQUESTED,
-                    }
-                );
-            }
-            other => panic!("expected a frame, got {other:?}"),
-        }
-        assert!(matches!(rx.recv().await, Some(Outbound::Shutdown)));
-    }
-
-    /// Input reaches the writer as a Fast-Path Input Event PDU and as nothing
-    /// else: no TPKT, no X.224 and no MCS wrapper (MS-RDPBCGR 2.2.8.1.2).
-    #[tokio::test]
-    async fn a_pointer_command_reaches_the_writer_as_a_fast_path_input_pdu() {
-        use rdp_pdu::input::fastpath::{FastPathInputEvent, FastPathInputPdu};
-        use rdp_pdu::input::pointer_flags;
-
-        let (tx, mut rx) = mpsc::channel(crate::transport::writer::WRITER_QUEUE);
-        let (events, _events_rx) = mpsc::channel(8);
-        let mut rl = loop_with(&[][..], tx);
-        rl.handle_command(
-            ClientCommand::Pointer {
-                x: 10,
-                y: 20,
-                button_mask: 0b001,
-            },
-            &events,
-        )
-        .await
-        .expect("queued");
-
-        let Some(Outbound::Frame(bytes)) = rx.recv().await else {
-            panic!("expected one frame");
-        };
-        assert_ne!(bytes[0] & 0x03, 0x03, "not a TPKT");
-        let pdu =
-            FastPathInputPdu::decode(&mut Reader::new(&bytes)).expect("a fast path input pdu");
-        assert_eq!(
-            pdu.events,
-            vec![
-                FastPathInputEvent::Mouse {
-                    flags: pointer_flags::MOVE,
-                    x: 10,
-                    y: 20
-                },
-                FastPathInputEvent::Mouse {
-                    flags: pointer_flags::DOWN | pointer_flags::BUTTON1_LEFT,
-                    x: 10,
-                    y: 20
-                },
-            ]
-        );
-    }
-
-    /// An agent intent this driver cannot serve is ANSWERED, and nothing goes
-    /// on the wire (PRDAgentPlug/00 R28).
-    ///
-    /// The arm below this one in `handle_command` is a catch all that logs and
-    /// returns, which is right for a quality preset the shell fans out to every
-    /// session and is the silent drop `00 R28` exists to stop for an intent.
-    /// This test is what keeps the explicit arm above it: delete the arm and
-    /// the intent falls into the catch all, the events channel stays empty,
-    /// and this fails.
-    #[tokio::test]
-    async fn an_agent_intent_is_refused_out_loud_and_never_dropped() {
-        use remote_core::intent::{AgentIntent, CommandSpec, IntentId, IntentKind, IntentName};
-
-        let (tx, mut rx) = mpsc::channel(crate::transport::writer::WRITER_QUEUE);
-        let (events, mut events_rx) = mpsc::channel(8);
-        let mut rl = loop_with(&[][..], tx);
-
-        let outcome = rl
-            .handle_command(
-                ClientCommand::Agent(AgentIntent {
-                    id: IntentId(9),
-                    grant: "att_test".into(),
-                    deadline: Some(Duration::from_secs(5)),
-                    fence: None,
-                    kind: IntentKind::Exec {
-                        spec: CommandSpec {
-                            command: "whoami".into(),
-                            cwd: None,
-                            env: Vec::new(),
-                            timeout: Duration::from_secs(5),
-                            stdin: None,
-                            max_output_bytes: None,
-                        },
-                    },
-                }),
-                &events,
-            )
-            .await
-            .expect("handled");
-        assert_eq!(outcome, None, "a refusal does not end the session");
-
-        match events_rx.try_recv().expect("an answer, not a silence") {
-            SessionEvent::AgentRefused(refusal) => {
-                assert_eq!(refusal.id, IntentId(9));
-                assert_eq!(refusal.name, IntentName::Exec);
-                assert!(!refusal.reason.is_empty(), "a refusal says why");
-            }
-            other => panic!("expected a refusal, got {other:?}"),
-        }
-
-        // Refused means nothing was delivered. An agent that is told "no" and
-        // has had something sent anyway cannot reason about the remote at all.
-        assert!(
-            rx.try_recv().is_err(),
-            "a refused intent must put nothing on the wire"
-        );
-    }
-
-    /// A disconnect releases every held key before the ultimatum. A key the
-    /// server believes is held repeats into the session forever
-    /// (PRDRDP/05 §2.11).
-    #[tokio::test]
-    async fn a_disconnect_releases_held_keys_before_it_hangs_up() {
-        use rdp_pdu::input::fastpath::{keyboard_flags, FastPathInputEvent, FastPathInputPdu};
-
-        let (tx, mut rx) = mpsc::channel(crate::transport::writer::WRITER_QUEUE);
-        let (events, _events_rx) = mpsc::channel(8);
-        let mut rl = loop_with(&[][..], tx);
-        rl.handle_command(
-            ClientCommand::Key {
-                keysym: 0,
-                keycode: Some(0x1e),
-                down: true,
-            },
-            &events,
-        )
-        .await
-        .expect("queued");
-        let _press = rx.recv().await.expect("the press");
-
-        let outcome = rl
-            .handle_command(ClientCommand::Disconnect, &events)
-            .await
-            .expect("queued");
-        assert_eq!(outcome, Some(RunOutcome::UserDisconnect));
-
-        let Some(Outbound::Frame(bytes)) = rx.recv().await else {
-            panic!("expected the release batch");
-        };
-        let pdu = FastPathInputPdu::decode(&mut Reader::new(&bytes)).expect("input pdu");
-        assert_eq!(
-            pdu.events,
-            vec![FastPathInputEvent::Scancode {
-                flags: keyboard_flags::RELEASE,
-                code: 0x1e
-            }]
-        );
-        // Then the ultimatum, then the shutdown.
-        assert!(matches!(rx.recv().await, Some(Outbound::Frame(_))));
-        assert!(matches!(rx.recv().await, Some(Outbound::Shutdown)));
-    }
-
-    /// Cancellation wins over a socket with data waiting, because `biased`
-    /// puts it first. A teardown that could be starved by a busy server is a
-    /// window that will not close.
-    #[tokio::test]
-    async fn cancellation_wins_over_a_busy_socket() {
-        // A frame is waiting, so the read arm would be ready immediately.
-        let mut wire = vec![0x03u8, 0x00];
-        wire.extend_from_slice(&11u16.to_be_bytes());
-        wire.resize(11, 0);
-        let leaked: &'static [u8] = Box::leak(wire.into_boxed_slice());
-
-        let (tx, mut rx) = mpsc::channel(crate::transport::writer::WRITER_QUEUE);
-        let mut rl = loop_with(leaked, tx);
-
-        let cancel = CancellationToken::new();
-        cancel.cancel();
-        let (events, _erx) = mpsc::channel(16);
-        let (_ctx, mut commands) = mpsc::channel(16);
-        let err = rl
-            .run(Vec::new(), &events, &mut commands, &cancel)
-            .await
-            .expect_err("cancelled");
-        assert!(matches!(err, RdpError::Cancelled));
-        // And it tore down rather than simply returning.
-        assert!(matches!(rx.recv().await, Some(Outbound::Frame(_))));
-        assert!(matches!(rx.recv().await, Some(Outbound::Shutdown)));
-    }
-
-    /// A dropped command channel means nobody can control this session any
-    /// more, which is the same situation as a cancellation.
-    #[tokio::test]
-    async fn a_dropped_handle_tears_the_session_down() {
-        let (tx, _rx) = mpsc::channel(crate::transport::writer::WRITER_QUEUE);
-        // An empty stream: the read arm is pending until EOF, and EOF on an
-        // empty buffer is a clean close. The command channel closing first is
-        // what this test is about, so it is closed before the loop starts.
-        let mut rl = loop_with(tokio::io::empty(), tx);
-        let (events, _erx) = mpsc::channel(16);
-        let (ctx, mut commands) = mpsc::channel::<ClientCommand>(16);
-        drop(ctx);
-        // The framer sees EOF first on an empty stream, which is also a
-        // correct end. Either way the loop returns rather than spinning.
-        let out = rl
-            .run(
-                Vec::new(),
-                &events,
-                &mut commands,
-                &CancellationToken::new(),
-            )
-            .await;
-        assert!(out.is_err(), "the loop ends when nothing can drive it");
-    }
-
-    /// Updates that overtook the end of the connection sequence are drawn
-    /// rather than dropped: a server is allowed to start painting before the
-    /// Font Map arrives, and losing those pixels is a stale region nobody can
-    /// explain.
-    #[tokio::test]
-    async fn pending_updates_from_the_connection_sequence_are_drawn_first() {
-        let mut body = Vec::new();
-        // A fast path body carries its own two octet `updateType` before the
-        // slow path body proper (MS-RDPBCGR 2.2.9.1.2.1.2), and
-        // `GraphicsUpdate::encode_body` writes the body without it. A real
-        // Windows host sends it; these fixtures have to as well or they are
-        // testing bytes no server produces.
-        Writer::new(&mut body).u16(rdp_pdu::update::slowpath::update_type::BITMAP);
-        rdp_pdu::update::slowpath::GraphicsUpdate::Bitmap(bitmap_update())
-            .encode_body(&mut Writer::new(&mut body))
-            .expect("encodes");
-        let mut wire = Vec::new();
-        encode_fastpath_update(
-            &mut Writer::new(&mut wire),
-            &[FpUpdate {
-                header: FpUpdateHeader::single(update_code::BITMAP),
-                data: Payload::new(&body),
-            }],
-        )
-        .expect("encodes");
-
-        let (tx, _rx) = mpsc::channel(crate::transport::writer::WRITER_QUEUE);
-        let mut rl = loop_with(tokio::io::empty(), tx);
-        let (events, mut erx) = mpsc::channel(16);
-        let (ctx, mut commands) = mpsc::channel::<ClientCommand>(16);
-        drop(ctx);
-        let _ = rl
-            .run(
-                vec![Framed {
-                    kind: FramedKind::FastPath,
-                    frame: Bytes::from(wire),
-                }],
-                &events,
-                &mut commands,
-                &CancellationToken::new(),
-            )
-            .await;
-        drop(events);
-
-        let first = erx.recv().await.expect("the parked update was drawn");
-        assert!(matches!(first, SessionEvent::FramebufferUpdate { .. }));
-    }
-
-    /// The liveness probe's whole life: it waits for a quiet tick, it is a
-    /// one pixel Refresh Rect (MS-RDPBCGR 2.2.11.2), any bytes answer it, and
-    /// the next quiet streak arms a fresh one.
-    #[tokio::test]
-    async fn a_probe_goes_out_when_the_stream_goes_quiet_and_any_bytes_answer_it() {
-        use rdp_pdu::rdp::control::Rectangle16;
-
-        let (tx, mut rx) = mpsc::channel(crate::transport::writer::WRITER_QUEUE);
-        let (events, _erx) = mpsc::channel(16);
-        let mut rl = loop_with(&[][..], tx);
-
-        // Nothing has been received since the last tick, so the probe goes
-        // out — and it asks about exactly one pixel, so the redraw a
-        // conforming server answers with is one pixel too (MS-RDPBCGR
-        // 3.3.5.11.1).
-        rl.tick(&events).await.expect("tick");
-        let Outbound::Frame(frame) = rx.try_recv().expect("one probe queued") else {
-            panic!("a probe is a frame");
-        };
-        let mut r = Reader::new(&frame);
-        let mut body = x224::read_data_tpdu(&mut r).expect("data tpdu");
-        let DomainMcsPdu::SendDataRequest { payload, .. } =
-            DomainMcsPdu::decode(&mut body).expect("mcs")
-        else {
-            panic!("a probe is a send data request");
-        };
-        match SharePdu::decode(&mut Reader::new(&payload.to_bytes(&frame))).expect("share pdu") {
-            SharePdu::Data {
-                pdu: ShareDataPdu::RefreshRect(pdu),
-                ..
-            } => assert_eq!(
-                pdu.areas,
-                vec![Rectangle16 {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0
-                }]
-            ),
-            other => panic!("expected a one pixel refresh rect, got {other:?}"),
-        }
-
-        // Any bytes at all are the answer, and the probe closes on them: a
-        // stream carrying traffic is a server that answers for itself.
-        rl.received
-            .fetch_add(64, std::sync::atomic::Ordering::Relaxed);
-        rl.tick(&events).await.expect("tick");
-        assert!(rx.try_recv().is_err(), "the answer closed the probe");
-        assert!(rl.probe_sent.is_none() && rl.probe_unanswered_since.is_none());
-
-        // A fresh quiet streak arms a fresh probe.
-        rl.tick(&events).await.expect("tick");
-        rx.try_recv()
-            .expect("a new probe once the stream is quiet again");
-    }
-
-    /// A peer that never answers a probe the specification says it MUST
-    /// answer (MS-RDPBCGR 3.3.5.11.1) is a wedged loop, and ends the session
-    /// as a TRANSIENT failure so the supervisor dials the machine again —
-    /// the same verdict the RFB loop reaches for an unanswered
-    /// FramebufferUpdateRequest.
-    #[tokio::test]
-    async fn an_unanswered_probe_ends_the_session_as_a_transient_timeout() {
-        let (tx, _rx) = mpsc::channel(crate::transport::writer::WRITER_QUEUE);
-        let (events, _erx) = mpsc::channel(16);
-        let mut rl = loop_with(&[][..], tx);
-        let stale = Instant::now()
-            .checked_sub(PROBE_TIMEOUT + Duration::from_secs(1))
-            .unwrap_or_else(Instant::now);
-        rl.probe_sent = Some((stale, 0));
-        rl.probe_unanswered_since = Some(stale);
-
-        let err = rl
-            .tick(&events)
-            .await
-            .expect_err("silence past the budget is a dead peer");
-        assert!(
-            matches!(
-                err,
-                RdpError::Timeout {
-                    stage: ConnectStage::Connected,
-                }
-            ),
-            "{err:?}"
-        );
-        assert!(err.is_transient(), "the ladder must redial: {err}");
-    }
-
-    /// A re-send buys a fresh ANSWER clock and nothing else. The dead-peer
-    /// anchor is the first unanswered probe of the streak, so a peer that
-    /// never answers is still declared dead at the budget and cannot be
-    /// probed for ever (see `PROBE_STALE`).
-    #[tokio::test]
-    async fn a_re_send_does_not_move_the_dead_peer_anchor() {
-        let (tx, mut rx) = mpsc::channel(crate::transport::writer::WRITER_QUEUE);
-        let (events, _erx) = mpsc::channel(16);
-        let mut rl = loop_with(&[][..], tx);
-
-        // The last probe went out long enough ago to be re-sent, and the
-        // streak is young: the tick asks again and the anchor stays put.
-        let anchor = Instant::now()
-            .checked_sub(Duration::from_secs(2))
-            .unwrap_or_else(Instant::now);
-        let stale_answer_clock = Instant::now()
-            .checked_sub(PROBE_STALE + Duration::from_secs(1))
-            .unwrap_or_else(Instant::now);
-        rl.probe_sent = Some((stale_answer_clock, 0));
-        rl.probe_unanswered_since = Some(anchor);
-        rl.tick(&events).await.expect("tick");
-        rx.try_recv().expect("the re-sent probe");
-        let Some((sent_at, baseline)) = rl.probe_sent else {
-            panic!("the probe is still out");
-        };
-        assert!(sent_at.elapsed() < PROBE_STALE, "a fresh answer clock");
-        assert_eq!(baseline, 0);
-        assert_eq!(
-            rl.probe_unanswered_since,
-            Some(anchor),
-            "the anchor is not moved"
-        );
-
-        // Now the anchor itself is past the budget while a re-send just went
-        // out: the verdict stands, because it was the streak and not the last
-        // probe that ran out of time.
-        let dead = Instant::now()
-            .checked_sub(PROBE_TIMEOUT + Duration::from_secs(1))
-            .unwrap_or_else(Instant::now);
-        rl.probe_unanswered_since = Some(dead);
-        let err = rl
-            .tick(&events)
-            .await
-            .expect_err("a re-send cannot buy a silent peer another budget");
-        assert!(matches!(err, RdpError::Timeout { .. }), "{err:?}");
-    }
-
-    /// A server that answers one pixel with a repaint of far more than that
-    /// makes every probe cost more than the detection it buys — the
-    /// measurement that switched the RFB probe off — so two such answers turn
-    /// it off for the session (see `PROBE_FULL_REPAINT_STRIKES`).
-    #[tokio::test]
-    async fn a_server_that_repaints_the_world_gets_no_more_probes() {
-        let (tx, mut rx) = mpsc::channel(crate::transport::writer::WRITER_QUEUE);
-        let (events, _erx) = mpsc::channel(16);
-        let mut rl = loop_with(&[][..], tx);
-
-        rl.tick(&events).await.expect("tick");
-        let _first = rx.try_recv().expect("the first probe");
-        rl.received.fetch_add(
-            PROBE_ANSWER_MAX_BYTES + 1,
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        rl.tick(&events).await.expect("tick");
-        assert!(!rl.probe_disabled, "one repaint is not a pattern yet");
-
-        rl.tick(&events).await.expect("tick");
-        let _second = rx.try_recv().expect("the second probe");
-        rl.received.fetch_add(
-            PROBE_ANSWER_MAX_BYTES + 1,
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        rl.tick(&events).await.expect("tick");
-        assert!(rl.probe_disabled, "two repaints in a row are enough");
-
-        rl.tick(&events).await.expect("tick");
-        assert!(
-            rx.try_recv().is_err(),
-            "no probe goes out once the server has proven each one a repaint"
-        );
-    }
-
-    /// The Refresh Rect PDU is only sent to a server that advertised
-    /// `refreshRectSupport` (MS-RDPBCGR 2.2.7.1.1): an unsolicited PDU at a
-    /// server that never claimed to speak it is not a probe, it is a hazard.
-    #[tokio::test]
-    async fn a_server_that_advertised_no_refresh_rect_support_is_never_probed() {
-        let (tx, mut rx) = mpsc::channel(crate::transport::writer::WRITER_QUEUE);
-        let (events, _erx) = mpsc::channel(16);
-        let mut rl = loop_with(&[][..], tx);
-        rl.activated.server_refresh_rect_support = false;
-
-        rl.tick(&events).await.expect("tick");
-        assert!(rx.try_recv().is_err());
-        assert!(rl.probe_sent.is_none());
-    }
-}
+mod tests;

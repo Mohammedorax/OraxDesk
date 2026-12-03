@@ -10,9 +10,10 @@
 //!   every connection, so a paired helper sends no password and there is no
 //!   secret to steal from it in transit or in a chat log.
 //! * **A password**, optional, for a first connection when pairing in person
-//!   was not possible. It is checked against an Argon2id hash, travels only
-//!   inside a connection to a key the helper already named, and five wrong
-//!   attempts lock password access for fifteen minutes.
+//!   was not possible. It is checked against an Argon2id hash and travels only
+//!   inside a connection to a key the helper already named. Three wrong
+//!   attempts pause that peer for fifteen minutes, so a mistyped helper cannot
+//!   lock everybody out; distributed guessing slows down after five failures.
 //!
 //! The machine keeps one identity for good, so its ID is something a helper
 //! can save, and it publishes its current address to the n0 address
@@ -20,7 +21,7 @@
 //! the ID. Only one session runs at a time.
 
 use crate::{
-    Approval, Desktop, Event, HostOptions, Session,
+    Approval, Desktop, Event, Grants, HostOptions, Session,
     session::{self, Lookup},
     wire::{self, Message},
 };
@@ -41,7 +42,9 @@ use tokio_util::sync::CancellationToken;
 
 /// The shortest unattended password accepted.
 pub const MIN_PASSWORD: usize = 10;
-const LOCKOUT_FAILURES: usize = 5;
+const GLOBAL_SOFT_FAILURES: usize = 5;
+/// One peer's own budget: a mistyped helper locks itself out, not the world.
+const PEER_LOCKOUT_FAILURES: usize = 3;
 const LOCKOUT: Duration = Duration::from_secs(15 * 60);
 // OWASP's Argon2id baseline: 19 MiB, two passes, one lane.
 const ARGON_MEMORY_KIB: u32 = 19_456;
@@ -92,9 +95,38 @@ pub struct Helper {
     /// before it existed.
     #[serde(default)]
     pub tools: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commands: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<bool>,
+    #[serde(default)]
+    pub clipboard: bool,
+    #[serde(default)]
+    pub audio: bool,
     /// Unix seconds.
     pub added: u64,
 }
+impl Helper {
+    pub fn grants(&self) -> Grants {
+        Grants {
+            tools: self.commands.unwrap_or(self.tools),
+            files: self.files.unwrap_or(self.tools),
+            clipboard: self.clipboard,
+            audio: self.audio,
+        }
+    }
+
+    pub fn set_grants(&mut self, grants: Grants) {
+        // A downgraded host knows only the combined flag. Never turn a
+        // one-sided grant into both permissions on that build.
+        self.tools = grants.legacy_allowed();
+        self.commands = Some(grants.tools);
+        self.files = Some(grants.files);
+        self.clipboard = grants.clipboard;
+        self.audio = grants.audio;
+    }
+}
+
 fn yes() -> bool {
     true
 }
@@ -127,6 +159,10 @@ impl Access {
             name: name.trim().to_string(),
             control,
             tools: false,
+            commands: None,
+            files: None,
+            clipboard: false,
+            audio: false,
             added: wire::now(),
         });
         Ok(())
@@ -136,7 +172,7 @@ impl Access {
     pub fn allow_tools(&mut self, id: &str, allowed: bool) -> bool {
         match self.helpers.iter_mut().find(|h| h.id == id.trim()) {
             Some(helper) => {
-                helper.tools = allowed;
+                helper.set_grants(Grants::legacy(allowed));
                 true
             }
             None => false,
@@ -217,6 +253,7 @@ pub struct Asked {
     pub approval: Approval,
     /// Let their tools run commands and copy files.
     pub tools: bool,
+    pub grants: Option<Grants>,
     /// Pair them, so they come in later without asking.
     pub pair: bool,
 }
@@ -247,6 +284,7 @@ pub enum Notice {
         peer: String,
         /// The helper can send commands and file requests.
         tools: bool,
+        separate_grants: bool,
         answer: tokio::sync::oneshot::Sender<Asked>,
     },
     /// A helper was turned away, and why.
@@ -382,15 +420,23 @@ where
         .map_err(|_| anyhow!("Nobody is listening for notices"))?;
     let mut throttle = Throttle::default();
     let seats = Arc::new(tokio::sync::Semaphore::new(MAX_HELPERS));
+    let resumable_uploads = Arc::new(crate::tools::ResumableUploads::default());
+    let mut cleanup = tokio::time::interval(Duration::from_secs(60));
     loop {
-        let incoming = endpoint.accept().await.context("The listener closed")?;
+        let incoming = tokio::select! {
+            incoming = endpoint.accept() => incoming.context("The listener closed")?,
+            _ = cleanup.tick() => {
+                resumable_uploads.expire();
+                continue;
+            }
+        };
         let knock = async {
             let connection = incoming.await?;
             let (send, mut recv) = connection.accept_bi().await?;
             let message: Message = wire::read(&mut recv).await?;
             Ok::<_, anyhow::Error>((connection, send, recv, message))
         };
-        let Ok(Ok((connection, send, recv, message))) =
+        let Ok(Ok((connection, mut send, recv, message))) =
             tokio::time::timeout(Duration::from_secs(5), knock).await
         else {
             continue;
@@ -402,6 +448,7 @@ where
             password,
             tools,
             jpeg,
+            separate_grants,
         } = message
         else {
             refuse(connection, send, "This computer accepts only unattended connections on this ID. Ask for an invitation instead".into());
@@ -421,11 +468,16 @@ where
             Decision::Ask if login => Decision::Refuse(
                 "Nobody has signed in on that computer, so nobody can approve you. Ask to be paired, or use its unattended password".into(),
             ),
-            Decision::Ask => ask(notices, access_path, &name, &peer, tools).await,
+            Decision::Ask => {
+                if separate_grants && wire::write(&mut send, &Message::Pending).await.is_err() {
+                    continue;
+                }
+                ask(notices, access_path, &name, &peer, tools, separate_grants).await
+            },
             other => other,
         };
         let tools = tools && !login;
-        let (control, allowed_tools) = match decision {
+        let (control, grants) = match decision {
             Decision::Grant(control, tools) => (control, tools),
             Decision::Ask => unreachable!("answered above"),
             Decision::Refuse(reason) => {
@@ -443,7 +495,12 @@ where
             continue;
         };
         let (session, mut worker) = session::channels();
-        worker.tools_tx.send_replace(tools && allowed_tools);
+        if !login {
+            worker.resumable_uploads = Some(resumable_uploads.clone());
+        }
+        worker
+            .tools_tx
+            .send_replace(if tools { grants } else { Grants::default() });
         let desktop = desktop.clone();
         // The session ends when whoever holds it lets go, or when this
         // listener stops: either cancels the same token.
@@ -466,7 +523,7 @@ where
             let result = tokio::select! {
                 _ = stop.cancelled() => Ok(()),
                 _ = ended.cancelled() => Ok(()),
-                result = session::serve(&mut worker, &connection, send, recv, peer, control, tools, jpeg, move || desktop()) => result,
+                result = session::serve(&mut worker, &connection, send, recv, peer, control, tools, jpeg, separate_grants, move || desktop()) => result,
             };
             connection.close(0u8.into(), b"Session ended");
             // Whoever holds the session hears that it ended, so a banner
@@ -513,7 +570,7 @@ fn refuse(
 #[derive(Debug, PartialEq, Eq)]
 enum Decision {
     /// In, with control or not, and with its tools allowed or not.
-    Grant(bool, bool),
+    Grant(bool, Grants),
     /// Not paired and no password: the person at the computer decides.
     Ask,
     Refuse(String),
@@ -526,6 +583,7 @@ async fn ask(
     name: &str,
     peer: &str,
     tools: bool,
+    separate_grants: bool,
 ) -> Decision {
     let (answer, reply) = tokio::sync::oneshot::channel();
     if notices
@@ -533,6 +591,7 @@ async fn ask(
             name: name.to_string(),
             peer: peer.to_string(),
             tools,
+            separate_grants,
             answer,
         })
         .await
@@ -552,13 +611,19 @@ async fn ask(
         Approval::View => false,
         Approval::Control => true,
     };
-    let tools = tools && asked.tools;
+    let grants = if tools {
+        asked.grants.unwrap_or_else(|| Grants::legacy(asked.tools))
+    } else {
+        Grants::default()
+    };
     if asked.pair {
         // A failed save still lets this session in; it only means the next
         // one asks again.
         let saved = Access::load(access_path).and_then(|mut access| {
             access.trust(peer, name, control)?;
-            access.allow_tools(peer, tools);
+            if let Some(helper) = access.helpers.iter_mut().find(|helper| helper.id == peer) {
+                helper.set_grants(grants);
+            }
             access.save(access_path)
         });
         if let Err(error) = saved {
@@ -567,7 +632,7 @@ async fn ask(
                 .await;
         }
     }
-    Decision::Grant(control, tools)
+    Decision::Grant(control, grants)
 }
 
 /// Let a helper in, and with what, or say why not: whether it may control,
@@ -585,11 +650,11 @@ async fn authorize(
         return Refuse("Unattended access is switched off on that computer".into());
     }
     if let Some(helper) = access.helper(peer) {
-        return Grant(helper.control, helper.tools);
+        return Grant(helper.control, helper.grants());
     }
     match password {
         Some(password) if access.has_password() => {
-            if throttle.locked() {
+            if throttle.locked(peer) {
                 return Refuse(
                     "Too many wrong passwords. Password access to that computer is paused for 15 minutes"
                         .into(),
@@ -602,11 +667,14 @@ async fn authorize(
                 .await
                 .unwrap_or(false);
             if matches {
-                Grant(true, false)
+                Grant(true, Grants::default())
             } else {
-                throttle.failed();
+                throttle.failed(peer);
                 // A wrong guess costs the guesser time as well as an attempt.
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                // The per-peer budget locks repeat offenders; the global count
+                // only adds progressive delay, so five different bad actors
+                // cannot pause a legitimate person out of their own machine.
+                tokio::time::sleep(throttle.failure_delay()).await;
                 Refuse("Wrong password for that computer".into())
             }
         }
@@ -616,29 +684,40 @@ async fn authorize(
     }
 }
 
-/// Wrong passwords over the last fifteen minutes, from anyone. Counted
-/// across helpers because a guesser can make a new key for every attempt.
+/// Wrong passwords over the last fifteen minutes.
+///
+/// The per-peer count is a hard lock: a mistyped helper or a buggy client
+/// retrying in a loop must not pause password access for everyone else. The
+/// global count is a soft brake against a guesser who makes a new key for every
+/// attempt; it increases delay instead of refusing a correct password.
 #[derive(Default)]
 struct Throttle {
-    failures: VecDeque<Instant>,
+    failures: VecDeque<(Instant, String)>,
 }
 impl Throttle {
     fn prune(&mut self) {
         while self
             .failures
             .front()
-            .is_some_and(|at| at.elapsed() > LOCKOUT)
+            .is_some_and(|(at, _)| at.elapsed() > LOCKOUT)
         {
             self.failures.pop_front();
         }
     }
-    fn locked(&mut self) -> bool {
+    fn locked(&mut self, peer: &str) -> bool {
         self.prune();
-        self.failures.len() >= LOCKOUT_FAILURES
+        let mine = self.failures.iter().filter(|(_, who)| who == peer).count();
+        mine >= PEER_LOCKOUT_FAILURES
     }
-    fn failed(&mut self) {
+    fn failed(&mut self, peer: &str) {
         self.prune();
-        self.failures.push_back(Instant::now());
+        self.failures.push_back((Instant::now(), peer.to_string()));
+    }
+    fn failure_delay(&mut self) -> Duration {
+        self.prune();
+        let over = self.failures.len().saturating_sub(GLOBAL_SOFT_FAILURES);
+        let seconds = 1u64 << over.min(4);
+        Duration::from_secs(seconds)
     }
 }
 
@@ -745,9 +824,12 @@ async fn run_connect(
     };
     let endpoint = session::endpoint_with(&options, Some(key), lookup).await?;
     let _close = Closing(endpoint.clone());
-    let dialed = tokio::time::timeout(Duration::from_secs(30), endpoint.connect(target, wire::ALPN))
-        .await
-        .context("The computer did not answer. It may be off, asleep, offline, or its unattended access may be switched off")?;
+    let dialed = tokio::time::timeout(
+        Duration::from_secs(30),
+        endpoint.connect(target, wire::ALPN),
+    )
+    .await
+    .context(crate::ConnectionFailure::TimedOut)?;
     let connection = match dialed {
         Ok(connection) => connection,
         Err(error) => {
@@ -768,13 +850,10 @@ async fn run_connect(
                     ..
                 }
             ) {
-                bail!(
-                    "This computer is registered, but it has not published an \
-                     address: switch on Unattended access there, or have the person \
-                     send an invitation instead"
-                );
+                return Err(anyhow::Error::new(error)
+                    .context(crate::ConnectionFailure::ReceiverUnavailable));
             }
-            bail!("Cannot reach the computer: {error}")
+            return Err(anyhow::Error::new(error).context(crate::ConnectionFailure::Unreachable));
         }
     };
     let (mut send, recv) = connection.open_bi().await?;
@@ -786,6 +865,7 @@ async fn run_connect(
             password,
             tools,
             jpeg: true,
+            separate_grants: tools,
         },
     )
     .await?;
@@ -845,4 +925,50 @@ pub fn validate_machine_id(text: &str) -> Result<()> {
         bail!("That is not a machine ID");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod throttle_tests {
+    use super::*;
+
+    #[test]
+    fn persisted_independent_grants_do_not_expand_in_older_builds() {
+        let mut helper: Helper = serde_json::from_value(serde_json::json!({
+            "id": "test", "name": "Helper", "tools": true, "added": 1
+        }))
+        .unwrap();
+        assert!(helper.grants().files && helper.grants().tools);
+        helper.set_grants(Grants {
+            tools: true,
+            ..Grants::default()
+        });
+        let saved = serde_json::to_value(&helper).unwrap();
+        assert_eq!(saved["tools"], false);
+        let reloaded: Helper = serde_json::from_value(saved).unwrap();
+        assert!(reloaded.grants().tools);
+        assert!(!reloaded.grants().files);
+    }
+
+    #[test]
+    fn one_peer_locks_itself_without_locking_the_world() {
+        let mut throttle = Throttle::default();
+        for peer in ["a", "b", "c", "d", "e"] {
+            throttle.failed(peer);
+        }
+        assert!(!throttle.locked("a"));
+        assert!(!throttle.locked("legitimate"));
+        assert_eq!(throttle.failure_delay(), Duration::from_secs(1));
+        throttle.failed("f");
+        assert_eq!(throttle.failure_delay(), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn three_failures_lock_only_the_repeat_peer() {
+        let mut throttle = Throttle::default();
+        for _ in 0..3 {
+            throttle.failed("guesser");
+        }
+        assert!(throttle.locked("guesser"));
+        assert!(!throttle.locked("someone-else"));
+    }
 }

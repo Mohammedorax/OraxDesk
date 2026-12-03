@@ -3,16 +3,20 @@ import { createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { act } from "react";
 import { HostDialog, draftFromHost, type HostDraft } from "./HostDialog";
+import { UnlockVaultPrompt } from "./UnlockVaultPrompt";
 import { blankHostProfile } from "../lib/types";
 import { vncCredentialPayload, vncTakesUsername } from "../lib/hostDraft";
 import { translatorFor } from "../lib/i18n";
+import { listHostHistory, mustInvoke } from "../lib/tauri";
 
 // The editor asks the keychain for saved names and whether a password is
 // there. Those answers are what a host saved by 0.29.0 would give.
 vi.mock("../lib/tauri", async (orig) => ({
   ...(await orig<typeof import("../lib/tauri")>()),
+  mustInvoke: vi.fn(),
   savedUserNames: vi.fn(async () => ({ vncUser: "alice", rdpUser: null, rdpDomain: null, sshUser: null })),
   hasSavedPassword: vi.fn(async () => true),
+  listHostHistory: vi.fn(async () => []),
 }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -82,10 +86,45 @@ function button(text: string): HTMLButtonElement {
   return b as HTMLButtonElement;
 }
 
+describe("unlocking before saving credentials", () => {
+  it("keeps the pending save open through unlock and confirms only after success", async () => {
+    let finishUnlock!: () => void;
+    const pending = new Promise<void>((resolve) => { finishUnlock = resolve; });
+    vi.mocked(mustInvoke).mockReturnValueOnce(pending);
+    const onDone = vi.fn();
+    const onCancel = vi.fn();
+    await act(async () => root.render(
+      createElement(UnlockVaultPrompt, { pendingSave: true, onDone, onCancel }),
+    ));
+    expect(host.textContent).toContain(t("vault.pendingHostSave"));
+    type(field(t("vault.masterPassword")), "test-password");
+    await act(async () => button(t("vault.unlock")).click());
+
+    expect(mustInvoke).toHaveBeenLastCalledWith("unlock_credentials", { masterPassword: "test-password" });
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      button(t("host.cancel")).click();
+    });
+    expect(onCancel).not.toHaveBeenCalled();
+    expect(onDone).not.toHaveBeenCalled();
+
+    await act(async () => finishUnlock());
+    expect(onDone).toHaveBeenCalledOnce();
+    expect(field(t("vault.masterPassword")).value).toBe("");
+  });
+});
+
 async function open(onSave: (d: HostDraft) => void): Promise<void> {
   await act(async () => {
     root.render(
-      createElement(HostDialog, { draft: savedMac(), groups: [], tags: [], onSave, onClose: () => {} }),
+      createElement(HostDialog, {
+        draft: savedMac(),
+        groups: [],
+        tags: [],
+        existingHosts: [],
+        onSave,
+        onClose: () => {},
+      }),
     );
   });
   // let the keychain answers land
@@ -99,6 +138,24 @@ describe("editing a saved Mac", () => {
     await open(() => {});
     expect(field(t("host.userName")).value).toBe("alice");
     expect(field(t("host.password")).placeholder).toContain(t("host.unchanged"));
+  });
+
+  it("shows the saved connection history for an existing host", async () => {
+    vi.mocked(listHostHistory).mockResolvedValueOnce([
+      {
+        id: 1,
+        hostId: "mac-1",
+        connectedAt: 1_700_000_000,
+        durationS: 42,
+        securityType: "apple-dh",
+        disconnectReason: null,
+        protocol: "vnc",
+      },
+    ]);
+    await open(() => {});
+    expect(listHostHistory).toHaveBeenCalledWith("mac-1", 10);
+    expect(host.textContent).toContain(t("host.history"));
+    expect(host.textContent).toContain(t("host.historyDuration", { seconds: 42 }));
   });
 
   it("saves a new user name and password typed over the old ones", async () => {
@@ -128,5 +185,39 @@ describe("editing a saved Mac", () => {
     expect(d.password).toBe("");
     // Only the name goes back, and the Rust merge keeps the stored password.
     expect(vncCredentialPayload(d.vncUser, d.password, true)).toEqual({ vencryptUser: "alice" });
+  });
+});
+
+describe("duplicate endpoints", () => {
+  it("requires an explicit override before saving another copy", async () => {
+    const onSave = vi.fn();
+    await act(async () => {
+      root.render(
+        createElement(HostDialog, {
+          draft: savedMac(),
+          groups: [],
+          tags: [],
+          existingHosts: [
+            {
+              ...blankHostProfile(),
+              id: "another-mac",
+              friendlyName: "Another Mac",
+              address: "192.168.1.3",
+              port: 5900,
+            },
+          ],
+          onSave,
+          onClose: () => {},
+        }),
+      );
+    });
+    expect(host.textContent).toContain(
+      t("host.duplicateWarning", { name: "Another Mac" }),
+    );
+    await act(async () => button(t("host.saveChanges")).click());
+    expect(onSave).not.toHaveBeenCalled();
+    await act(async () => field(t("host.saveDuplicate")).click());
+    await act(async () => button(t("host.saveChanges")).click());
+    expect(onSave).toHaveBeenCalledOnce();
   });
 });

@@ -22,6 +22,8 @@ pub enum SessionState {
         attempt: u32,
         next_retry_ms: u64,
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        symbol: Option<String>,
     },
     Disconnected {
         reason: String,

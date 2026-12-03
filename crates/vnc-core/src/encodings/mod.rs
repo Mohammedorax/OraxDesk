@@ -114,7 +114,12 @@ impl ZlibStream {
     /// output for this rect is flushed even though the stream stays open.
     ///
     /// `size_hint` pre-sizes the output; `cap` bounds it (server-derived
-    /// expectations, additionally clamped by [`MAX_INFLATED_LEN`]).
+    /// expectations, additionally clamped by [`MAX_INFLATED_LEN`]). The
+    /// pre-size is `size_hint.min(cap)` and nothing smaller: `cap` is
+    /// already the bomb ceiling (the `out.len() > cap` check below is the
+    /// enforcement), and clamping the pre-size under it turned every
+    /// full-frame inflate into a chain of 1 MiB `reserve` growths, each one
+    /// a realloc-and-copy of a multi-megabyte buffer on the decode path.
     pub(crate) fn decompress(
         &mut self,
         input: &[u8],
@@ -123,7 +128,7 @@ impl ZlibStream {
         enc: &'static str,
     ) -> Result<Vec<u8>> {
         let cap = cap.min(MAX_INFLATED_LEN);
-        let mut out: Vec<u8> = Vec::with_capacity(size_hint.min(cap).min(4 * 1024 * 1024));
+        let mut out: Vec<u8> = Vec::with_capacity(size_hint.min(cap));
         let mut consumed = 0usize;
         loop {
             if out.len() == out.capacity() {

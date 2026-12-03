@@ -59,7 +59,10 @@ use super::prompt::Prompt;
 /// an account after three to five bad passwords, and a client that keeps
 /// asking is a client that helps the user lock themselves out of their own
 /// laptop.
-pub const MAX_CREDENTIAL_PROMPTS: u32 = 3;
+///
+/// Protocol-local alias; the shared value lives in
+/// [`remote_core::MAX_CREDENTIAL_ATTEMPTS`].
+pub const MAX_CREDENTIAL_PROMPTS: u32 = remote_core::MAX_CREDENTIAL_ATTEMPTS;
 
 /// The `method` the prompt names, which is what the UI puts in its title.
 ///

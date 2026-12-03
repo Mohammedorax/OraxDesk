@@ -1,0 +1,23 @@
+[package]
+name = "keychain-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The OS keychain seam shared by every crate that keeps secrets"
+
+# One place for the per-target keyring feature selection and the
+# availability probe. `vnc-store` and `orax-registry` each carried their own
+# copy of both, and a change to keyring's feature names (or to the macOS
+# signed-build fallback policy) had to be made twice, once for each secret
+# the app keeps.
+
+[dependencies]
+keyring = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { workspace = true, features = ["windows-native-keyring-store"] }
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { workspace = true, features = ["apple-native-keyring-store"] }
+[target.'cfg(not(any(target_os = "windows", target_os = "macos")))'.dependencies]
+keyring = { workspace = true, features = ["zbus-secret-service-keyring-store"] }

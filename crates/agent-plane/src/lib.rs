@@ -90,8 +90,5 @@ pub use perception::{
 };
 pub use registry::{Attach, AttachedLimb, LimbRegistry};
 
-pub use agent_lease;
-/// The contract this runtime serves, re-exported so a caller needs one
-/// dependency line rather than three. The same courtesy `limb-core` already
-/// does for `remote-core`.
-pub use limb_core;
+// Callers import `agent-lease` and `limb-core` directly: re-exporting them here
+// only created a second path to the same crates with no in-workspace user.

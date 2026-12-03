@@ -48,6 +48,7 @@ import {
   restoreLayout,
   saveGroupLayout,
 } from "../lib/groupLayout";
+import { diagnoseStartFailure } from "../lib/diagnose";
 import { classNames, describeError, formatBps, fuzzyMatch, modKeyLabel, timeAgo } from "../lib/util";
 import { radioMove } from "../lib/radioGroup";
 import { useI18n, useLang, useT } from "../lib/i18n";
@@ -173,6 +174,10 @@ export function Library({
   const inFront = activeTabId === null;
   const { push } = useToasts();
   const { t } = useI18n();
+  function connectionError(error: unknown) {
+    const { key, args } = diagnoseStartFailure(error);
+    return t(key, args);
+  }
 
   const [selection, setSelection] = useState<SidebarSelection>({ kind: "all" });
   const [search, setSearch] = useState("");
@@ -249,7 +254,7 @@ export function Library({
         // no way to tell that from a machine that is simply not answering.
         push(
           "danger",
-          t("library.connectFailed", { name: label, reason: describeError(err) }),
+          t("library.connectFailed", { name: label, reason: connectionError(err) }),
         );
         return;
       }
@@ -268,7 +273,7 @@ export function Library({
           if (propagateError) throw err;
           push(
             "danger",
-            t("library.connectFailed", { name: label, reason: describeError(err) }),
+            t("library.connectFailed", { name: label, reason: connectionError(err) }),
           );
           return;
         }
@@ -508,7 +513,7 @@ export function Library({
                     "danger",
                     t("library.connectFailed", {
                       name: host.friendlyName,
-                      reason: describeError(err),
+                      reason: connectionError(err),
                     }),
                   );
                   return;
@@ -543,7 +548,7 @@ export function Library({
               "danger",
               t("library.connectFailed", {
                 name: host.friendlyName,
-                reason: describeError(err),
+                reason: connectionError(err),
               }),
             );
           });
@@ -642,8 +647,17 @@ export function Library({
 
   // ------------------------------------------------------------ filtering
 
+  const orderedHosts = useMemo(
+    () => [...hosts].sort((a, b) => a.friendlyName.localeCompare(b.friendlyName)),
+    [hosts],
+  );
+  const savedEndpoints = useMemo(
+    () => new Set(hosts.map(({ address, port }) => `${address}:${port}`)),
+    [hosts],
+  );
+
   const visibleHosts = useMemo((): HostProfile[] => {
-    let list = hosts;
+    let list = orderedHosts;
     switch (selection.kind) {
       case "favorites":
         list = list.filter((h) => h.favorite);
@@ -673,14 +687,10 @@ export function Library({
     // The library is now always ordered by host name. The sort chooser was
     // removed from the toolbar; "Recents" still means most recently connected
     // first, which is what that section is for.
-    const sorted = [...list].sort((a, b) =>
-      a.friendlyName.localeCompare(b.friendlyName),
-    );
-    if (selection.kind === "recents") {
-      sorted.sort((a, b) => (b.lastConnected ?? 0) - (a.lastConnected ?? 0));
-    }
-    return sorted;
-  }, [hosts, groups, tags, selection, search]);
+    return selection.kind === "recents"
+      ? [...list].sort((a, b) => (b.lastConnected ?? 0) - (a.lastConnected ?? 0))
+      : list;
+  }, [orderedHosts, groups, tags, selection, search]);
 
   /**
    * Badge every tile, or none.
@@ -700,10 +710,10 @@ export function Library({
       discovered.filter(
         (d) =>
           d.savedHostId === null &&
-          !hosts.some((h) => h.address === d.address && h.port === d.port) &&
+          !savedEndpoints.has(`${d.address}:${d.port}`) &&
           (!search.trim() || fuzzyMatch(search, `${d.name} ${d.address}`)),
       ),
-    [discovered, hosts, search],
+    [discovered, savedEndpoints, search],
   );
 
   const showNearbyBand =
@@ -1723,29 +1733,31 @@ export function Library({
         native menu for a new host, the palette and the Nearby empty state for
         a scan), they are simply not the first thing offered.
       */}
-      {/* One calm toolbar: the machine's number and the single help/requests
-          entry point lead, search takes the free space, and the display
-          controls sit together at the far end. The two deleted toggles (live
-          previews and tabs) still live in Preferences for anyone who needs
-          them; they no longer compete for attention here. */}
+      {/* One calm toolbar: the machine's number leads, search takes the free
+          space, and the display controls sit together at the far end. Help and
+          the support inbox moved to the sidebar's foot, where the other
+          support actions already live; they no longer compete with connecting.
+          The two deleted toggles (live previews and tabs) still live in
+          Preferences for anyone who needs them. */}
       <header className="flex min-h-14 flex-wrap items-center gap-2 border-b border-subtle bg-surface/80 px-4 py-2">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <DeviceIdentityChip />
-          <HelpCenter />
+          <DeviceIdentityChip toolbar />
         </div>
-        <QuickConnect
-          hosts={hosts}
-          discovered={discovered}
-          recents={settings.quickConnectHistory}
-          inputRef={quickConnectRef}
-          onConnectHost={connectHost}
-          onConnectAddress={connectAdHocResolved}
-          onRemember={rememberQuickConnect}
-          onSearch={setSearch}
-          embedded
-          showSupport={false}
-        />
-        <div className="flex flex-1 flex-wrap items-center justify-end gap-2">
+        <div className="flex min-w-0 flex-1 basis-[17rem]">
+          <QuickConnect
+            hosts={hosts}
+            discovered={discovered}
+            recents={settings.quickConnectHistory}
+            inputRef={quickConnectRef}
+            onConnectHost={connectHost}
+            onConnectAddress={connectAdHocResolved}
+            onRemember={rememberQuickConnect}
+            onSearch={setSearch}
+            embedded
+            showSupport={false}
+          />
+        </div>
+        <div className="ms-auto flex shrink-0 flex-wrap items-center justify-end gap-2">
           <div className="flex overflow-hidden rounded-sm border border-subtle" role="group" aria-label={t("library.viewMode")}>
             <button
               type="button"
@@ -1812,6 +1824,7 @@ export function Library({
               onAsk={() => setDeleteAsk(deletion.targets)}
             />
           }
+          footer={<HelpCenter />}
         />
 
         <main

@@ -27,6 +27,7 @@
 
 export const MSG_FRAMEBUFFER = 1;
 export const MSG_CURSOR = 2;
+export const MSG_RGBA_HEADER = 5;
 
 export const enum RectFormat {
   Rgba = 0,
@@ -87,6 +88,28 @@ const RECT_HEADER_LEN = 14;
 /** `[u32 flags][u32 context_id][u32 ctx_flags]` ahead of the Annex-B data. */
 const H264_HEADER_LEN = 12;
 const CURSOR_HEADER_LEN = 10;
+
+/** Large RGBA frames use an ordered descriptor and a separate pixel buffer. */
+export function bindDetachedRgba(header: ArrayBuffer, pixels: ArrayBuffer): FrameMessage | null {
+  if (header.byteLength !== HEADER_LEN + RECT_HEADER_LEN) return null;
+  const view = new DataView(header);
+  if (view.getUint8(0) !== MSG_RGBA_HEADER || view.getUint16(2, true) !== 1 ||
+      view.getUint8(20) !== RectFormat.Rgba) return null;
+  const w = view.getUint16(16, true);
+  const h = view.getUint16(18, true);
+  const expected = view.getUint32(22, true);
+  if (w === 0 || h === 0 || expected !== w * h * 4 || expected !== pixels.byteLength) return null;
+  return {
+    damageX: view.getUint16(4, true),
+    damageY: view.getUint16(6, true),
+    damageW: view.getUint16(8, true),
+    damageH: view.getUint16(10, true),
+    rects: [{
+      x: view.getUint16(12, true), y: view.getUint16(14, true),
+      w, h, format: RectFormat.Rgba, payload: new Uint8Array(pixels), srcX: 0, srcY: 0,
+    }],
+  };
+}
 
 /** The msg_type byte of a channel message, or -1 if the buffer is empty. */
 export function messageType(buffer: ArrayBuffer): number {

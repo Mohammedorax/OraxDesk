@@ -610,7 +610,7 @@ pub fn rfx_message_region(
     tiles: &[(u16, u16, Vec<[u8; 3]>)],
     w: u16,
     h: u16,
-    rects: &[crate::remotefx::Rect],
+    rects: &[crate::remotefx::RfxRect],
 ) -> Vec<u8> {
     rfx_build(mode, tiles, w, h, Some(rects), &RFX_QUANT_FINE)
 }
@@ -620,7 +620,7 @@ fn rfx_build(
     tiles: &[(u16, u16, Vec<[u8; 3]>)],
     w: u16,
     h: u16,
-    rects: Option<&[crate::remotefx::Rect]>,
+    rects: Option<&[crate::remotefx::RfxRect]>,
     quant: &[u8; 10],
 ) -> Vec<u8> {
     use crate::remotefx::Entropy;
@@ -1608,7 +1608,7 @@ mod tests {
 pub mod progressive {
     use super::{blockt, rfx_quantized_planes, rlgr, BitWriter};
     use crate::remotefx::quant::{BANDS, COEFS, LL3};
-    use crate::remotefx::{Entropy, Rect};
+    use crate::remotefx::{Entropy, RfxRect};
 
     /// The adaptation constants, mirrored from the decoder because an encoder
     /// that adapts differently produces a stream only it can read.
@@ -1828,7 +1828,7 @@ pub mod progressive {
         tiles: &[Vec<u8>],
         quant: &[u8; 10],
         progs: &[[u8; 10]],
-        rects: Option<&[Rect]>,
+        rects: Option<&[RfxRect]>,
     ) -> Vec<u8> {
         let mut out = Vec::new();
 

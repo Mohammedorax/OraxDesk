@@ -3,9 +3,15 @@ name: Release
 # Installers are slow and large, so they are not built on every push.
 #
 #   workflow_dispatch  build installers on demand and keep them as artifacts
-#   push tag v*        the same, plus a draft GitHub release with the files
+#   dispatch a tag    build all platforms and publish the signed release
 on:
   workflow_dispatch:
+    inputs:
+      platform:
+        description: Platform to package when running from a branch
+        type: choice
+        default: all
+        options: [all, windows, linux, macos]
 
 env:
   CARGO_TERM_COLOR: always
@@ -26,7 +32,28 @@ jobs:
       contents: write
     outputs:
       id: ${{ steps.draft.outputs.id }}
+      targets: ${{ steps.targets.outputs.targets }}
     steps:
+      - id: targets
+        shell: bash
+        env:
+          REQUESTED_PLATFORM: ${{ inputs.platform || 'all' }}
+        run: |
+          set -euo pipefail
+          platform="$REQUESTED_PLATFORM"
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then platform=all; fi
+          # Ubuntu 24.04 supplies the PipeWire 1.x headers. The macOS build
+          # lipo-merges the Intel and Apple Silicon slices on one runner.
+          targets=$(jq -c --arg platform "$platform" \
+            '[.[] | select($platform == "all" or .platform == $platform)]' <<'JSON'
+          [
+            {"platform":"windows","os":"windows-latest","label":"Windows (x64 installer)","bundle-target":"x86_64-pc-windows-msvc","toolchain-targets":"x86_64-pc-windows-msvc","artifact":"windows-x64"},
+            {"platform":"linux","os":"ubuntu-24.04","label":"Linux (deb + rpm + AppImage)","bundle-target":"x86_64-unknown-linux-gnu","toolchain-targets":"x86_64-unknown-linux-gnu","artifact":"linux-x64"},
+            {"platform":"macos","os":"macos-latest","label":"macOS (universal)","bundle-target":"universal-apple-darwin","toolchain-targets":"aarch64-apple-darwin,x86_64-apple-darwin","artifact":"macos-universal"}
+          ]
+          JSON
+          )
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
       - id: draft
         shell: bash
         env:
@@ -78,30 +105,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # NSIS produces the setup .exe, WiX produces the .msi. `targets: all`
-          # in tauri.conf.json builds both on Windows.
-          - os: windows-latest
-            label: Windows (x64 installer)
-            bundle-target: x86_64-pc-windows-msvc
-            toolchain-targets: x86_64-pc-windows-msvc
-            artifact: windows-x64
-          - os: ubuntu-22.04
-            label: Linux (deb + AppImage)
-            bundle-target: x86_64-unknown-linux-gnu
-            toolchain-targets: x86_64-unknown-linux-gnu
-            artifact: linux-x64
-          # One universal binary rather than two per-architecture jobs. GitHub
-          # retired the Intel macOS image, so a `macos-13` job simply never gets
-          # a runner: it sits queued until the 6 hour timeout and then reports
-          # a failure. `universal-apple-darwin` is a Tauri pseudo-target that
-          # lipo's both real targets together, so this covers Apple Silicon and
-          # Intel from a single Apple Silicon runner.
-          - os: macos-latest
-            label: macOS (universal)
-            bundle-target: universal-apple-darwin
-            toolchain-targets: aarch64-apple-darwin,x86_64-apple-darwin
-            artifact: macos-universal
+        include: ${{ fromJSON(needs.draft.outputs.targets) }}
 
     steps:
       # A release tag ships a signed Windows build or nothing.
@@ -124,7 +128,8 @@ jobs:
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf \
             libssl-dev libdbus-1-dev pkg-config libasound2-dev \
-          libclang-dev libpipewire-0.3-dev libspa-0.2-dev libxdo-dev libxkbcommon-dev libgbm-dev
+            libclang-dev libpipewire-0.3-dev libspa-0.2-dev libxdo-dev libxkbcommon-dev libgbm-dev \
+            libfuse2t64 rpm
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -136,13 +141,22 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
           cache-dependency-path: ui/package-lock.json
 
       - name: Install frontend dependencies
         run: npm ci
         working-directory: ui
+
+      - name: Verify macOS keyboard capture stops cleanly
+        if: runner.os == 'macOS'
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          target=$(rustc -vV | sed -n 's/^host: //p')
+          cargo test --locked --release --target "$target" -p vnc-input-capture --lib \
+            macos::tests::lifecycle_without_permission_is_harmless -- --exact
 
       - name: Build universal dvv for macOS
         if: runner.os == 'macOS'
@@ -185,6 +199,42 @@ jobs:
             echo "::error::Release inputs differ from the checked out commit"
             exit 1
           }
+
+      - name: Prepare macOS signing configuration
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$APPLE_CERTIFICATE" ]]; then
+            if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+              echo "::error::A stable macOS release requires a Developer ID certificate and notarization."
+              exit 1
+            fi
+            echo "APPLE_SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
+            echo "Building a local macOS test artifact with ad-hoc signing."
+            exit 0
+          fi
+          for key in APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            if [[ -z "${!key}" ]]; then
+              echo "::error::Missing macOS signing setting $key."
+              exit 1
+            fi
+          done
+          # Tauri treats even an empty APPLE_CERTIFICATE as an import request.
+          # Pass only configured values to the bundler.
+          for key in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            if [[ -n "${!key}" ]]; then
+              marker="$(uuidgen)"
+              printf '%s<<%s\n%s\n%s\n' "$key" "$marker" "${!key}" "$marker" >> "$GITHUB_ENV"
+            fi
+          done
 
       # notarytool rejects bad credentials instantly, whereas the bundler only
       # discovers them after compiling and signing. Fail in seconds instead.
@@ -259,9 +309,7 @@ jobs:
       # (not just the disk image) is what lets it launch offline after being
       # dragged to /Applications.
       #
-      # Secrets are absent on pull requests from forks, which GitHub enforces.
-      # The bundler falls back to an ad-hoc signature there instead of failing,
-      # so contributor PRs still build.
+      # Branch tests use an ad-hoc signature when no credentials are supplied.
       #
       # Windows is signed by the two steps above when the Certum secrets are
       # set, and Linux is unsigned. The macOS secrets come from
@@ -270,12 +318,8 @@ jobs:
         env:
           DESKVNC_REQUIRE_CLEAN: "1"
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           args: --target ${{ matrix.bundle-target }} --config src-tauri/tauri.release.conf.json ${{ env.WINDOWS_SIGN_CONFIG }} -- --locked
           releaseId: ${{ needs.draft.outputs.id }}
@@ -311,7 +355,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${APPLE_CERTIFICATE:-}" ]; then
-            echo "No certificate configured; the support app step will refuse to ship."
+            echo "No Developer ID certificate configured for this branch build."
             exit 0
           fi
           KEYCHAIN="$RUNNER_TEMP/boundary-signing.keychain-db"
@@ -343,14 +387,13 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         env:
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           # On a tag the app must be shippable or the build fails. Elsewhere a
           # degraded build is still useful, and fork PRs have no secrets at all.
           BOUNDARY_REQUIRE_SIGNING: ${{ (startsWith(github.ref, 'refs/tags/') && secrets.APPLE_CERTIFICATE != '') && '1' || '0' }}
-        run: scripts/build-boundary-macos.sh
+        run: bash scripts/build-boundary-macos.sh
 
       - name: Package the OraxDesk Support recipient app
         if: runner.os == 'macOS'
@@ -359,6 +402,8 @@ jobs:
           set -euo pipefail
           # Zipped after the script stapled the ticket, so the download carries
           # its own notarization rather than needing Apple on first launch.
+          lipo "dist/OraxDesk Support.app/Contents/MacOS/boundary" -verify_arch arm64 x86_64
+          codesign --verify --deep --strict "dist/OraxDesk Support.app"
           ditto -c -k --sequesterRsrc --keepParent \
             "dist/OraxDesk Support.app" "OraxDesk-Support-macOS.zip"
           shasum -a 256 "OraxDesk-Support-macOS.zip" | tee SHA256SUMS-OraxDesk-Support-macOS.txt
@@ -439,16 +484,19 @@ jobs:
           lipo "$APP/Contents/MacOS/dvv" -verify_arch arm64
           lipo "$APP/Contents/MacOS/dvv" -verify_arch x86_64
           codesign --verify --strict "$APP/Contents/MacOS/dvv"
+          executable=$(plutil -extract CFBundleExecutable raw "$APP/Contents/Info.plist")
+          lipo "$APP/Contents/MacOS/$executable" -verify_arch arm64 x86_64
+          codesign --verify --strict --deep "$APP"
+          image=(target/${{ matrix.bundle-target }}/release/bundle/dmg/*.dmg)
+          test -s "${image[0]}"
+          hdiutil verify "${image[0]}"
           echo "== signature =="
           codesign -dvv "$APP" 2>&1 | grep -E '^Authority|^TeamIdentifier' || true
 
-          if [ -z "${{ secrets.APPLE_CERTIFICATE }}" ]; then
-            echo "No signing certificate configured; skipping the strict check."
-            echo "This build is ad-hoc signed and will NOT run on other Macs."
+          if [ -z "${APPLE_CERTIFICATE:-}" ]; then
+            echo "Ad-hoc signature verified for this test artifact."
             exit 0
           fi
-
-          codesign --verify --strict --deep "$APP"
           codesign -dvv "$APP" 2>&1 | grep -q 'Authority=Developer ID Application' \
             || { echo "not signed with a Developer ID"; exit 1; }
           xcrun stapler validate "$APP" \
@@ -511,7 +559,9 @@ jobs:
           # Copy whatever this platform produced; each pattern is optional.
           for p in \
             "target/${{ matrix.bundle-target }}/release/bundle/nsis"/*-setup.exe \
+            "target/${{ matrix.bundle-target }}/release/bundle/nsis"/*-setup.exe.sig \
             "target/${{ matrix.bundle-target }}/release/bundle/msi"/*.msi \
+            "target/${{ matrix.bundle-target }}/release/bundle/msi"/*.msi.sig \
             "target/${{ matrix.bundle-target }}/release/bundle/deb"/*.deb \
             "target/${{ matrix.bundle-target }}/release/bundle/rpm"/*.rpm \
             "target/${{ matrix.bundle-target }}/release/bundle/appimage"/*.AppImage \
@@ -519,6 +569,30 @@ jobs:
             for f in $p; do [ -e "$f" ] && cp "$f" dist/ ; done
           done
           echo "Collected:"; ls -la dist
+
+      - name: Verify Linux packages
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          deb=(dist/*.deb)
+          rpm=(dist/*.rpm)
+          appimage=(dist/*.AppImage)
+          test -s "${deb[0]}" && test -s "${rpm[0]}" && test -s "${appimage[0]}"
+          linux_root="$(mktemp -d)"
+          dpkg-deb --info "${deb[0]}"
+          dpkg-deb --extract "${deb[0]}" "$linux_root"
+          test -x "$linux_root/usr/bin/deskvncviewer"
+          "$linux_root/usr/bin/dvv" version
+          rpm -qpl "${rpm[0]}" > "$linux_root/rpm-contents"
+          grep -Eq '/deskvncviewer$' "$linux_root/rpm-contents"
+          grep -Eq '/dvv$' "$linux_root/rpm-contents"
+          image="$PWD/${appimage[0]}"
+          chmod +x "$image"
+          cd "$linux_root"
+          "$image" --appimage-extract > /dev/null
+          test -x squashfs-root/AppRun
+          find squashfs-root -type f -name dvv -print -quit | grep -q .
 
       # Every Windows file a user runs, checked against the Windows trust
       # chain. When signing is configured a missing signature fails the build
@@ -570,7 +644,8 @@ jobs:
         shell: bash
         run: |
           cd dist
-          if command -v sha256sum >/dev/null; then sha256sum ./*; else shasum -a 256 ./*; fi \
+          files=(./*)
+          if command -v sha256sum >/dev/null; then sha256sum "${files[@]}"; else shasum -a 256 "${files[@]}"; fi \
             | tee "SHA256SUMS-${{ matrix.artifact }}.txt"
 
       - uses: actions/upload-artifact@v4
@@ -584,11 +659,10 @@ jobs:
   # accounts with push access. Every earlier tag stopped there, which is why
   # v0.27.3 sat with a support app nobody outside the repo could download.
   #
-  # The support app for Linux: one x86_64 binary in a tarball. Its own job,
-  # on Ubuntu 24.04, because its Wayland screen capture binds PipeWire 1.0 and
-  # the viewer stays on 22.04 for the older glibc its installers promise.
+  # The standalone Linux Support app ships as a separate x86_64 tarball.
   support-linux:
     name: Linux (OraxDesk Support)
+    if: github.ref_type == 'tag' || inputs.platform == 'linux' || inputs.platform == 'all' || inputs.platform == ''
     needs: draft
     runs-on: ubuntu-24.04
     permissions:

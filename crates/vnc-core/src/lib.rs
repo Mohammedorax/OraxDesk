@@ -46,6 +46,14 @@ pub mod security;
 pub mod session;
 pub mod types;
 
+/// JPEG rect pre-decode for consumers that want pixels rather than JPEG.
+///
+/// On the shipping path: the shell's framing layer measured WebView2's
+/// `createImageBitmap` at 89–116 ms per frame against 2–3 ms for this
+/// decoder (`src-tauri/src/framing.rs`). Re-exported at the crate root so
+/// the shell calls the contract instead of naming `encodings::tight`, whose
+/// module layout is this crate's business alone.
+pub use encodings::tight::{decode_jpeg_to_rgba, decode_jpeg_to_rgba_limited};
 pub use error::{Result, VncError};
 pub use session::{Session, SessionHandle, VncDriver};
 pub use types::*;

@@ -1,7 +1,7 @@
 //! Tray icon with recent hosts and Quit.
 //!
-//! The recent-hosts list is a snapshot taken at startup (rebuilt via
-//! [`install`] if we ever want live refresh); clicking one focuses the main
+//! The recent-hosts list is rebuilt on every connect (see [`refresh`]), and
+//! [`install`] builds the first one; clicking a host focuses the main
 //! window and emits `tray://connect` with the host id so the frontend starts
 //! the connection through its normal path.
 //!
@@ -46,6 +46,13 @@ pub fn set_language(app: &AppHandle, lang: Lang) {
         }
         Err(e) => tracing::warn!("could not rebuild the tray menu: {e}"),
     }
+}
+
+/// Rebuild the menu in the current language, so the recent-hosts list is
+/// never a startup snapshot. Cheap (one store query) and called only on the
+/// paths that change `last_connected`.
+pub fn refresh(app: &AppHandle) {
+    set_language(app, menu::stored_language(app));
 }
 
 fn build_menu(app: &AppHandle, lang: Lang) -> tauri::Result<Menu<Wry>> {

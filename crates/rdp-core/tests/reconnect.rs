@@ -295,6 +295,51 @@ async fn a_dropped_connection_is_retried_and_the_second_one_serves() {
     assert!(saw_reconnecting, "the UI was told a retry was in progress");
 }
 
+#[tokio::test]
+async fn repeated_transient_drops_eventually_restore_a_picture() {
+    const DROPS: u32 = 8;
+    let mut configs: Vec<_> = (0..DROPS)
+        .map(|_| MockConfig {
+            session: SessionBehaviour::CookieThenDrop,
+            ..MockConfig::default()
+        })
+        .collect();
+    configs.push(MockConfig::default());
+    let server = MockRdpServer::start_sequence(configs).await;
+    let mut options = options_for(server.addr);
+    fast_ladder(&mut options, Some(DROPS + 1));
+    let (events_tx, mut events_rx) = mpsc::channel(256);
+    let (commands_tx, commands_rx) = mpsc::channel(16);
+    let supervisor = tokio::spawn(remote_core::reconnect::supervise(
+        "repeated-reconnect".into(),
+        MockConnect::new(options),
+        events_tx,
+        commands_rx,
+        CancellationToken::new(),
+    ));
+
+    tokio::time::timeout(DEFAULT_TIMEOUT, async {
+        loop {
+            let event = events_rx
+                .recv()
+                .await
+                .expect("session ended before drawing");
+            if matches!(event, SessionEvent::FramebufferUpdate { .. }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("RDP did not recover within the timeout");
+    commands_tx.send(ClientCommand::Disconnect).await.unwrap();
+    tokio::time::timeout(DEFAULT_TIMEOUT, drain(&mut events_rx))
+        .await
+        .expect("RDP did not disconnect within the timeout");
+    supervisor.await.unwrap();
+    let recorded = server.wait_until(|r| r.connections > DROPS as usize).await;
+    assert_eq!(recorded.connections, DROPS as usize + 1);
+}
+
 /// MS-RDPBCGR 2.2.4: the cookie the first connection was given goes out in the
 /// second connection's Client Info PDU, with the logon id echoed and the
 /// verifier derived per 5.5 step 4.

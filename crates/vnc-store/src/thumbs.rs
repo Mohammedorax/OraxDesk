@@ -1,6 +1,7 @@
 //! Thumbnail cache: PNG files under `data_dir/thumbnails/<host_id>.png`,
 //! downscaled with `fast_image_resize` and capped by an LRU (mtime) policy.
 
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
 use fast_image_resize::images::{Image, ImageRef};
@@ -58,6 +59,7 @@ impl Store {
         width: u32,
         height: u32,
     ) -> Result<()> {
+        self.ensure_writable()?;
         if host_id.is_empty() {
             return Err(Error::InvalidData("empty thumbnail key".into()));
         }
@@ -98,15 +100,19 @@ impl Store {
         let dir = self.data_dir().join("thumbnails");
         std::fs::create_dir_all(&dir)?;
         let path = self.thumbnail_path(host_id);
-        let tmp = dir.join(format!("{}.png.tmp", encode_key(host_id)));
+        // Multiple sessions can capture the same host concurrently.
+        let tmp = dir.join(format!("{}.png.tmp", uuid::Uuid::new_v4()));
+        let mut output = BufWriter::new(std::fs::File::create_new(&tmp)?);
+        let encoded = PngEncoder::new(&mut output)
+            .write_image(png_pixels, out_w, out_h, ExtendedColorType::Rgba8)
+            .map_err(|e| Error::Image(format!("png encode failed: {e}")))
+            .and_then(|()| output.flush().map_err(Error::from));
+        drop(output);
+        if let Err(error) = encoded.and_then(|()| std::fs::rename(&tmp, &path).map_err(Error::from))
         {
-            let file = std::fs::File::create(&tmp)?;
-            let encoder = PngEncoder::new(std::io::BufWriter::new(file));
-            encoder
-                .write_image(png_pixels, out_w, out_h, ExtendedColorType::Rgba8)
-                .map_err(|e| Error::Image(format!("png encode failed: {e}")))?;
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error);
         }
-        std::fs::rename(&tmp, &path)?;
 
         // Flag the profile. A `discovered:` key matches no row, which is fine:
         // the PNG on disk is the source of truth for whether a tile has an
@@ -229,6 +235,25 @@ mod tests {
             }
         }
         buf
+    }
+
+    #[test]
+    #[ignore = "manual thumbnail timing, includes a write to a temporary directory"]
+    fn measure_thumbnail_resize_encode_and_store() {
+        let (_dir, store) = temp_store();
+        for (width, height) in [(1920, 1080), (3840, 2160)] {
+            let rgba = gradient_rgba(width, height);
+            let started = std::time::Instant::now();
+            for _ in 0..10 {
+                store
+                    .save_thumbnail("discovered:benchmark:5900", &rgba, width, height)
+                    .unwrap();
+            }
+            eprintln!(
+                "{width}x{height} thumbnail: {:?} per capture",
+                started.elapsed() / 10
+            );
+        }
     }
 
     #[test]

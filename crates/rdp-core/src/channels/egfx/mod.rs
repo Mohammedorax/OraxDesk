@@ -41,7 +41,9 @@
 //! that reaches the shell — converted into a `bytes::Bytes` without a copy,
 //! so every later clone of the same pixels is a refcount — and the
 //! `Vec<DecodedRect>` that carries them. That is the same cost the legacy
-//! bitmap path pays at `crates/rdp-core/src/session/graphics.rs:205`.
+//! bitmap path pays at `crates/rdp-core/src/session/graphics.rs`. Both are
+//! owned by the shell event, so pooling them would need a return path and an
+//! API change; the copy-command destination vector is reused instead.
 
 pub mod cache;
 pub mod decode;
@@ -114,6 +116,9 @@ pub struct Egfx {
     frames_decoded: u32,
     /// Rectangles drawn since the last flush, waiting for the frame to end.
     pending: Vec<DecodedRect>,
+    /// Destination rectangles from the copy commands below, reused: these are
+    /// small (usually one or two) but a scrolling frame issues many commands.
+    painted: Vec<RectExclusive>,
 }
 
 /// Hand written for the same reason [`decode::Decoders`]'s is: the ZGFX
@@ -156,6 +161,7 @@ impl Egfx {
             open_frame: None,
             frames_decoded: 0,
             pending: Vec::new(),
+            painted: Vec::new(),
         }
     }
 
@@ -431,7 +437,8 @@ impl Egfx {
                 } = self;
                 let entry = cache.get(cache_slot)?;
                 let surface = surfaces.get_mut(surface_id, "a cache to surface command")?;
-                let mut painted = Vec::with_capacity(dest_pts.len());
+                let mut painted = std::mem::take(&mut self.painted);
+                painted.reserve(dest_pts.len());
                 for point in &dest_pts {
                     painted.push(surface.write_packed(
                         *point,
@@ -440,10 +447,15 @@ impl Egfx {
                         &entry.pixels,
                     )?);
                 }
-                for rect in painted {
-                    self.damaged(surface_id, rect)?;
+                let mut result = Ok(());
+                for rect in painted.iter().copied() {
+                    if let Err(e) = self.damaged(surface_id, rect) {
+                        result = Err(e);
+                        break;
+                    }
                 }
-                Ok(())
+                self.painted = painted;
+                result
             }
             EgfxPdu::EvictCacheEntry { cache_slot } => {
                 self.cache.evict(cache_slot);
@@ -538,7 +550,8 @@ impl Egfx {
         rect_src: RectExclusive,
         dest_pts: &[rdp_pdu::update::Point16],
     ) -> Result<()> {
-        let mut painted = Vec::with_capacity(dest_pts.len());
+        let mut painted = std::mem::take(&mut self.painted);
+        painted.reserve(dest_pts.len());
         match self
             .surfaces
             .pair(src, dest, "a surface to surface command")?
@@ -570,10 +583,15 @@ impl Egfx {
                 write?;
             }
         }
-        for rect in painted {
-            self.damaged(dest, rect)?;
+        let mut result = Ok(());
+        for rect in painted.iter().copied() {
+            if let Err(e) = self.damaged(dest, rect) {
+                result = Err(e);
+                break;
+            }
         }
-        Ok(())
+        self.painted = painted;
+        result
     }
 
     /// `RDPGFX_RESET_GRAPHICS_PDU` (MS-RDPEGFX 2.2.2.14).

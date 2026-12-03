@@ -26,11 +26,26 @@ export type NetworkProfile =
   | { mode: "Private"; address: string }
   | { mode: "Relay"; url: string };
 
+export interface BoundaryGrants {
+  tools: boolean;
+  files: boolean;
+  clipboard: boolean;
+  audio: boolean;
+}
+
+export const noBoundaryGrants: BoundaryGrants = {
+  tools: false, files: false, clipboard: false, audio: false,
+};
+
 export interface PairedHelper {
   id: string;
   name: string;
   control: boolean;
   tools: boolean;
+  commands?: boolean | null;
+  files?: boolean | null;
+  clipboard?: boolean;
+  audio?: boolean;
   added: number;
 }
 
@@ -49,12 +64,16 @@ export interface SupportView {
   codesAvailable: boolean;
   codeMessage: string;
   codeService: string;
-  pending: { name: string; peer: string; tools: boolean } | null;
+  pending: { name: string; peer: string; tools: boolean; separateGrants: boolean } | null;
   helper: { name: string; peer: string; paired: boolean } | null;
   control: boolean;
   toolsOffered: boolean;
+  grants: BoundaryGrants;
+  audioAvailable: boolean;
+  separateGrants: boolean;
   tools: boolean;
   activity: string[];
+  clipboardTooLong?: boolean;
   route: string | null;
   warning: string | null;
   network: NetworkProfile;
@@ -71,9 +90,9 @@ export interface SupportView {
     message: string;
     error: boolean;
     /** Every helper connected unattended right now. */
-    active: { id: number; name: string; control: boolean; tools: boolean; activity: string[] }[];
+    active: { id: number; name: string; control: boolean; tools: boolean; grants: BoundaryGrants; activity: string[]; clipboardTooLong?: boolean }[];
     /** A helper that is not paired asking to come in by this computer's ID. */
-    ask: { name: string; peer: string; tools: boolean } | null;
+    ask: { name: string; peer: string; tools: boolean; separateGrants: boolean } | null;
   };
 }
 
@@ -131,21 +150,21 @@ export const support = {
   fullInvitation: () => mustInvoke("support_full_invitation"),
   refreshDisplays: () => mustInvoke("support_refresh_displays"),
   setDisplay: (id: number) => mustInvoke("support_set_display", { id }),
-  answer: (decision: "control" | "view" | "deny", allowTools: boolean) =>
-    mustInvoke("support_answer", { decision, allowTools }),
-  answerAsk: (decision: "control" | "view" | "deny", allowTools: boolean, pair: boolean) =>
-    mustInvoke("support_answer_ask", { decision, allowTools, pair }),
+  answer: (decision: "control" | "view" | "deny", allowTools: boolean, grants?: BoundaryGrants) =>
+    mustInvoke("support_answer", { decision, allowTools, grants }),
+  answerAsk: (decision: "control" | "view" | "deny", allowTools: boolean, pair: boolean, grants?: BoundaryGrants) =>
+    mustInvoke("support_answer_ask", { decision, allowTools, pair, grants }),
   setControl: (allowed: boolean) => mustInvoke("support_set_control", { allowed }),
-  setTools: (allowed: boolean) => mustInvoke("support_set_tools", { allowed }),
+  setTools: (allowed: boolean, grants?: BoundaryGrants) => mustInvoke("support_set_tools", { allowed, grants }),
   pair: () => mustInvoke("support_pair"),
   setUnattended: (enabled: boolean) => mustInvoke("support_set_unattended", { enabled }),
-  setHelper: (id: string, control: boolean, tools: boolean) =>
-    mustInvoke("support_set_helper", { id, control, tools }),
+  setHelper: (id: string, control: boolean, grants: BoundaryGrants) =>
+    mustInvoke("support_set_helper", { id, control, tools: grants.tools, grants }),
   removeHelper: (id: string) => mustInvoke("support_remove_helper", { id }),
   setPassword: (password: string | null) => mustInvoke("support_set_password", { password }),
   setAutostart: (enabled: boolean) => mustInvoke("support_set_autostart", { enabled }),
   endUnattended: (id: number) => mustInvoke("support_end_unattended", { id }),
-  stopUnattendedTools: (id: number) => mustInvoke("support_stop_unattended_tools", { id }),
+  stopUnattendedTools: (id: number, permission?: keyof BoundaryGrants) => mustInvoke("support_stop_unattended_tools", { id, permission }),
   requestScreenPermission: () => mustInvoke("support_request_screen_permission"),
   openInputSettings: () => mustInvoke("support_open_input_settings"),
   openTimeSettings: () => mustInvoke("support_open_time_settings"),

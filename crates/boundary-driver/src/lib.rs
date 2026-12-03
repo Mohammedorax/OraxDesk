@@ -7,6 +7,7 @@ use boundary_session::{
     Button, Event, HostOptions, Input, Invitation, Key, Session,
 };
 use parking_lot::Mutex;
+use remote_core::options::QualityPreset;
 use remote_core::reconnect::{classify, Decision, RetryClassify, STABLE_UPTIME};
 use remote_core::{
     ClientCommand, ConnectOptions, DecodedRect, OptionsMismatch, ProtocolDriver, ProtocolKind,
@@ -146,6 +147,7 @@ impl ProtocolDriver for BoundaryDriver {
             let mut invitation = pending;
             let policy = options.reconnect;
             let mut attempts_made: u32 = 0;
+            let mut quality = options.quality;
             let result: Result<()> = loop {
                 // When this attempt first reached `Connected`, which is both
                 // what the ladder's stability reset measures from and the
@@ -207,7 +209,7 @@ impl ProtocolDriver for BoundaryDriver {
                         &mut session,
                         &mut receiver,
                         &events,
-                        options.view_only,
+                        (options.view_only, &mut quality),
                         paired.clone(),
                         Tools {
                             registry: registry.clone(),
@@ -254,6 +256,7 @@ impl ProtocolDriver for BoundaryDriver {
                                 attempt: attempts_made,
                                 next_retry_ms: delay.as_millis() as u64,
                                 reason: failure.error.to_string(),
+                                symbol: failure.symbol().map(str::to_owned),
                             }),
                         )
                         .await
@@ -263,22 +266,22 @@ impl ProtocolDriver for BoundaryDriver {
                         }
                         let sleep = tokio::time::sleep(delay);
                         tokio::pin!(sleep);
-                        let stop = tokio::select! {
-                            biased;
-                            _ = token.cancelled() => true,
-                            _ = &mut sleep => false,
-                            command = receiver.recv() => match command {
-                                // The three the shared supervisor takes here
-                                // (`remote_core::reconnect::wait_backoff`):
-                                // the handle is gone, or the user hung up, or
-                                // "retry now" skips the remaining backoff.
-                                None | Some(ClientCommand::Disconnect) => true,
-                                Some(ClientCommand::ReconnectNow) => { attempts_made = 0; false }
-                                // Input and agent intents addressed to a
-                                // session that no longer exists are dropped;
-                                // the session they were for is over.
-                                Some(_) => false,
-                            },
+                        let stop = loop {
+                            tokio::select! {
+                                biased;
+                                _ = token.cancelled() => break true,
+                                _ = &mut sleep => break false,
+                                command = receiver.recv() => match command {
+                                    None | Some(ClientCommand::Disconnect) => break true,
+                                    Some(ClientCommand::ReconnectNow) => {
+                                        attempts_made = 0;
+                                        break false;
+                                    }
+                                    Some(ClientCommand::SetQuality(preset)) => quality = preset,
+                                    // Discard input targeting the previous connection.
+                                    Some(_) => {}
+                                },
+                            }
                         };
                         if stop {
                             break Ok(());
@@ -287,6 +290,13 @@ impl ProtocolDriver for BoundaryDriver {
                 }
             };
             let failed = result.is_err();
+            let symbol = terminal_symbol(unattended, failed).or_else(|| {
+                result
+                    .as_ref()
+                    .err()
+                    .and_then(boundary_session::failure_symbol)
+                    .map(str::to_owned)
+            });
             let reason = match result {
                 Ok(()) => "Support session ended".into(),
                 Err(error) => error.to_string(),
@@ -295,7 +305,7 @@ impl ProtocolDriver for BoundaryDriver {
                 .send(SessionEvent::StateChanged(SessionState::Disconnected {
                     reason,
                     can_retry: unattended,
-                    symbol: terminal_symbol(unattended, failed),
+                    symbol,
                 }))
                 .await;
         });
@@ -377,6 +387,9 @@ impl RetryClassify for Failure {
     fn user_message(&self) -> String {
         self.error.to_string()
     }
+    fn symbol(&self) -> Option<&'static str> {
+        boundary_session::failure_symbol(&self.error)
+    }
 }
 
 /// What one failed attempt deserves: the ladder's own verdict for a saved
@@ -430,12 +443,21 @@ fn jitter_unit() -> f64 {
         .unwrap_or(0);
     f64::from(nanos) / 1_000_000_000.0
 }
-async fn permission(events: &mpsc::Sender<SessionEvent>, allowed: bool, tools: bool) -> Result<()> {
+async fn permission(
+    events: &mpsc::Sender<SessionEvent>,
+    allowed: bool,
+    grants: boundary_session::Grants,
+    screen_quality: bool,
+) -> Result<()> {
     emit(
         events,
         SessionEvent::Protocol(remote_core::ProtocolEvent::Boundary {
             control: allowed,
-            tools,
+            tools: grants.tools,
+            files: grants.files,
+            clipboard: grants.clipboard,
+            audio: grants.audio,
+            screen_quality,
         }),
     )
     .await
@@ -576,7 +598,7 @@ async fn drive(
     session: &mut Session,
     commands: &mut mpsc::Receiver<ClientCommand>,
     events: &mpsc::Sender<SessionEvent>,
-    mut view_only: bool,
+    (mut view_only, quality): (bool, &mut QualityPreset),
     paired: Option<OnPaired>,
     published: Tools,
     connected_at: &mut Option<Instant>,
@@ -584,36 +606,47 @@ async fn drive(
     let mut size = (0u16, 0u16);
     let mut input = InputState::default();
     let mut allowed = false;
-    let mut tools_allowed = false;
+    let mut grants = boundary_session::Grants::default();
+    let mut quality_available = false;
+    set_screen_quality(session, *quality);
+    let mut monitor_open = true;
+    let mut frames_received = 0u32;
+    let mut last_sample = None::<Instant>;
     emit(events, SessionEvent::StateChanged(SessionState::Connecting)).await?;
     loop {
         tokio::select! {
             event = session.events.recv() => match event {
                 Some(Event::Status(status)) => emit(events, SessionEvent::StateChanged(SessionState::Authenticating { method: status })).await?,
-                Some(Event::Connected { control, .. }) => {
+                Some(Event::Connected { control, screen_quality, .. }) => {
                     // The first `Connected` is when this attempt became a live
                     // link: the ladder measures stability from it and
                     // classifies this attempt's failures by it (see
                     // [`Failure`]).
                     connected_at.get_or_insert_with(Instant::now);
                     allowed = control;
+                    quality_available = screen_quality;
                     if let Some(client) = session.tools() {
-                        tools_allowed = client.allowed();
+                        grants = client.grants();
+                        grants.files &= client.supports_file_panel();
                         published.registry.lock().insert(published.session_id.clone(), client);
                     }
                     emit(events, SessionEvent::DesktopName("Boundary support".into())).await?;
-                    permission(events, allowed, tools_allowed).await?;
+                    permission(events, allowed, grants, quality_available).await?;
                     emit(events, SessionEvent::StateChanged(SessionState::Connected)).await?;
                 }
                 Some(Event::Control(control)) => {
                     allowed = control;
                     input = InputState::default();
                     session.input(Input::Release)?;
-                    permission(events, allowed, tools_allowed).await?;
+                    permission(events, allowed, grants, quality_available).await?;
                 }
-                Some(Event::Tools(value)) => {
-                    tools_allowed = value;
-                    permission(events, allowed, tools_allowed).await?;
+                Some(Event::Tools(_)) => {
+                    grants = session.grants();
+                    grants.files &= session.tools().is_some_and(|client| client.supports_file_panel());
+                    permission(events, allowed, grants, quality_available).await?;
+                }
+                Some(Event::Clipboard(text)) if grants.clipboard => {
+                    emit(events, SessionEvent::ClipboardText(text)).await?;
                 }
                 Some(Event::Paired { machine, name }) => {
                     if let Some(paired) = paired.as_ref() { paired(machine, name); }
@@ -622,10 +655,45 @@ async fn drive(
                 None => return Ok(()),
                 _ => {},
             },
-            frame = session.frames.changed() => {
+            changed = session.connectivity.changed(), if monitor_open => {
+                monitor_open = changed.is_ok();
+                if monitor_open && connected_at.is_some() {
+                    let info = session.connectivity.borrow_and_update().clone();
+                    if let Some(route) = info.route {
+                        let now = Instant::now();
+                        let received_fps = last_sample.replace(now).map(|previous| {
+                            f64::from(frames_received) / (now - previous).as_secs_f64().max(0.001)
+                        });
+                        frames_received = 0;
+                        use remote_core::events::BoundaryRoute;
+                        let route = match route {
+                            boundary_session::Route::Direct => BoundaryRoute::Direct,
+                            boundary_session::Route::Relay => BoundaryRoute::Relay,
+                            boundary_session::Route::Unknown => BoundaryRoute::Unknown,
+                        };
+                        // Telemetry can be skipped if the UI falls behind.
+                        let _ = events.try_send(SessionEvent::Protocol(remote_core::ProtocolEvent::BoundaryNetwork {
+                            route,
+                            rtt_ms: info.rtt.map(|rtt| rtt.as_secs_f64() * 1000.0),
+                            screen_slow: info.screen_slow,
+                            received_fps,
+                        }));
+                    }
+                }
+            }
+            Some(packet) = session.audio.recv() => {
+                if session.grants().audio {
+                    emit(events, SessionEvent::Audio(remote_core::AudioPacket {
+                        pcm: packet.pcm, sample_rate: packet.sample_rate,
+                        channels: packet.channels, timestamp_ms: packet.timestamp_ms,
+                    })).await?;
+                }
+            }
+            frame = session.frames.changed(), if connected_at.is_some() => {
                 frame?;
                 let frame = session.frames.borrow_and_update().clone();
                 if let Some(frame) = frame {
+                    frames_received += 1;
                     let current = (frame.width as u16, frame.height as u16);
                     if size != current {
                         size = current;
@@ -646,6 +714,11 @@ async fn drive(
                 Some(command @ (ClientCommand::Pointer { .. } | ClientCommand::Key { .. })) if allowed && !view_only => {
                     for event in input.translate(command, size) { session.input(event)?; }
                 }
+                Some(ClientCommand::ClipboardText(text)) => session.send_clipboard(text),
+                Some(ClientCommand::SetQuality(preset)) => {
+                    *quality = preset;
+                    set_screen_quality(session, preset);
+                }
                 Some(ClientCommand::Agent(intent)) => {
                     let is_exec = matches!(intent.kind, remote_core::intent::IntentKind::Exec { .. });
                     match session.tools() {
@@ -664,6 +737,17 @@ async fn drive(
             }
         }
     }
+}
+
+fn set_screen_quality(session: &Session, preset: QualityPreset) {
+    use boundary_session::ScreenQuality;
+    session.set_screen_quality(match preset {
+        QualityPreset::Auto => ScreenQuality::Auto,
+        QualityPreset::High => ScreenQuality::High,
+        QualityPreset::Medium => ScreenQuality::Medium,
+        QualityPreset::Low => ScreenQuality::Low,
+        QualityPreset::BlackAndWhite => ScreenQuality::BlackAndWhite,
+    });
 }
 #[derive(Default)]
 struct InputState {

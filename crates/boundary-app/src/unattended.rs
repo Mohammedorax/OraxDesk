@@ -21,6 +21,7 @@ use crate::theme;
 /// computer can see it and end it.
 pub struct Active {
     pub name: String,
+    peer: String,
     pub control: bool,
     /// Whether their tools may run commands and copy files.
     pub tools: bool,
@@ -35,6 +36,8 @@ pub struct Ask {
     peer: String,
     tools: bool,
     allow_tools: bool,
+    separate_grants: bool,
+    grants: boundary_session::Grants,
     pair: bool,
     answer: tokio::sync::oneshot::Sender<Asked>,
 }
@@ -205,12 +208,19 @@ impl Unattended {
     }
     /// Let the helper of the current attended session in any time, and tell
     /// them this computer's ID so they can save it.
-    pub fn pair(&mut self, session: &Session, peer: &str, name: &str, tools: bool) {
-        if let Err(error) = self.access.trust(peer, name, true) {
+    pub fn pair(&mut self, session: &Session, peer: &str, name: &str, control: bool) {
+        if let Err(error) = self.access.trust(peer, name, control) {
             self.fail(format!("{error:#}"));
             return;
         }
-        self.access.allow_tools(peer, tools);
+        if let Some(helper) = self
+            .access
+            .helpers
+            .iter_mut()
+            .find(|helper| helper.id == peer)
+        {
+            helper.set_grants(session.grants());
+        }
         self.access.enabled = true;
         if !self.save() {
             return;
@@ -262,6 +272,7 @@ impl Unattended {
                     }
                     Notice::Connected {
                         name,
+                        peer,
                         control,
                         session,
                         ..
@@ -269,6 +280,7 @@ impl Unattended {
                         log(&self.access_path, &format!("{name} connected"));
                         self.active.push(Active {
                             name,
+                            peer,
                             control,
                             tools: session.tools_allowed(),
                             activity: Vec::new(),
@@ -281,6 +293,7 @@ impl Unattended {
                         name,
                         peer,
                         tools,
+                        separate_grants,
                         answer,
                     } => {
                         self.ask = Some(Ask {
@@ -288,6 +301,8 @@ impl Unattended {
                             peer,
                             tools,
                             allow_tools: false,
+                            separate_grants,
+                            grants: boundary_session::Grants::default(),
                             pair: false,
                             answer,
                         });
@@ -368,7 +383,10 @@ impl Unattended {
                 ui.add_space(6.0);
                 theme::caption(ui, "Helper connection identity");
                 ui.monospace(&ask.peer);
-                if ask.tools {
+                if ask.tools && ask.separate_grants {
+                    ui.add_space(10.0);
+                    theme::boundary_permissions(ui, &mut ask.grants);
+                } else if ask.tools {
                     ui.add_space(10.0);
                     ui.checkbox(
                         &mut ask.allow_tools,
@@ -405,6 +423,7 @@ impl Unattended {
         {
             let allowed = !matches!(approval, Approval::Deny);
             let _ = ask.answer.send(Asked {
+                grants: (allowed && ask.separate_grants).then_some(ask.grants),
                 approval,
                 tools: allowed && ask.allow_tools,
                 pair: allowed && ask.pair,
@@ -425,7 +444,7 @@ impl Unattended {
         let mut stop_tools = None;
         for (index, active) in self.active.iter().enumerate() {
             let name = &active.name;
-            let tools = active.tools;
+            let tools = active.session.grants() != boundary_session::Grants::default();
             egui::Frame::new()
                 .fill(theme::pal(ui.ctx()).danger)
                 .inner_margin(14.0)
@@ -448,7 +467,7 @@ impl Unattended {
                             if ui.button("End their session").clicked() {
                                 end = Some(index);
                             }
-                            if tools && ui.button("Stop their commands").clicked() {
+                            if tools && ui.button("Stop additional permissions").clicked() {
                                 stop_tools = Some(index);
                             }
                         });
@@ -456,7 +475,7 @@ impl Unattended {
                     if tools {
                         ui.label(
                             egui::RichText::new(
-                                "Their tools can run commands and copy files on this computer.",
+                                "This helper has additional permissions on this computer.",
                             )
                             .color(egui::Color32::WHITE),
                         );
@@ -557,22 +576,37 @@ impl Unattended {
                 ui.label(&helper.name);
                 ui.small(short(&helper.id));
                 changed |= ui.checkbox(&mut helper.control, "may control").changed();
-                changed |= ui
-                    .checkbox(&mut helper.tools, "may run commands and copy files")
-                    .on_hover_text("For a helper whose tools, such as OraxDesk's agents, work on this computer while you are away. Commands run as you.")
-                    .changed();
+
                 if ui.button("Remove").clicked() {
                     remove = Some(index);
                 }
             });
+            let mut grants = helper.grants();
+            if theme::boundary_permissions(ui, &mut grants) {
+                helper.set_grants(grants);
+                changed = true;
+            }
         }
         if let Some(index) = remove {
             let gone = self.access.helpers.remove(index);
+            self.active.retain(|active| active.peer != gone.id);
             changed = true;
             self.say(format!("{} can no longer connect unattended", gone.name));
         }
-        if changed {
-            self.save();
+        if changed && self.save() {
+            for active in &mut self.active {
+                if let Some(helper) = self
+                    .access
+                    .helpers
+                    .iter()
+                    .find(|helper| helper.id == active.peer)
+                {
+                    active.session.set_grants(helper.grants());
+                    active.session.set_control(helper.control);
+                    active.control = helper.control;
+                    active.tools = helper.grants().tools;
+                }
+            }
         }
         ui.add_space(10.0);
         theme::caption(ui, "Unattended password");

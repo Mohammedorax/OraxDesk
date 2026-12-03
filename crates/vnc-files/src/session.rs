@@ -18,12 +18,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use russh_sftp::client::SftpSession as RawSftp;
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use ssh_transport::connect::{connect_and_authenticate, ClientHandler};
+use ssh_transport::host_port;
 use ssh_transport::hostkey::HostKeyVerifier;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{host_port, FileTransferConfig};
+use crate::config::FileTransferConfig;
 use crate::error::{Error, Result};
 use crate::path;
 use crate::transfer::{

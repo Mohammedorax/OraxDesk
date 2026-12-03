@@ -61,18 +61,23 @@ impl RegistryKey {
     /// identity material, with owner-only permissions where the platform has
     /// them.
     pub fn load_or_create(account: &str, fallback_dir: PathBuf) -> Result<Self, Error> {
+        let path = fallback_dir.join(format!("registry-{account}.key"));
         if let Some(secret) = read_keychain(account) {
+            // The keychain already answers. A fallback file beside it is the
+            // weaker copy of the same key (or a stale one this machine no
+            // longer signs with); either way it must not be left behind.
+            remove_fallback(&path);
             return Ok(Self {
                 secret,
                 storage: Storage::Keychain,
             });
         }
-        let path = fallback_dir.join(format!("registry-{account}.key"));
         if let Some(secret) = read_file(&path) {
             // The key exists on disk but not in the keychain: a machine that
             // had no keychain once, or one whose keychain became available
             // later. Move it up rather than leaving the weaker copy behind.
             if write_keychain(account, &secret).is_ok() {
+                remove_fallback(&path);
                 return Ok(Self {
                     secret,
                     storage: Storage::Keychain,
@@ -116,18 +121,35 @@ impl RegistryKey {
     }
 }
 
+/// Drop the on-disk fallback now that the key lives in the keychain.
+///
+/// Best effort: failing to remove it is logged, never fatal — the key is
+/// already safe, and a locked-down directory must not block startup.
+fn remove_fallback(path: &std::path::Path) {
+    if !path.exists() {
+        return;
+    }
+    if let Err(e) = std::fs::remove_file(path) {
+        tracing::warn!(
+            "registry key is in the keychain but {} could not be removed: {e}",
+            path.display()
+        );
+    }
+}
+
+fn keychain() -> keychain_store::KeychainStore {
+    // The probe account is unused here (nothing calls `is_available` on this
+    // store); it exists because the shared seam names one.
+    keychain_store::KeychainStore::new(KEYRING_SERVICE, "__orax_registry_probe__")
+}
+
 fn read_keychain(account: &str) -> Option<SecretKey> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, account).ok()?;
-    let text = match entry.get_password() {
-        Ok(text) => text,
-        Err(_) => return None,
-    };
+    let text = keychain().get(account).ok().flatten()?;
     parse_secret(&text)
 }
 
-fn write_keychain(account: &str, secret: &SecretKey) -> Result<(), keyring::Error> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, account)?;
-    entry.set_password(&hex::encode(secret.to_bytes()))
+fn write_keychain(account: &str, secret: &SecretKey) -> Result<(), keychain_store::keyring::Error> {
+    keychain().set(account, &hex::encode(secret.to_bytes()))
 }
 
 fn read_file(path: &PathBuf) -> Option<SecretKey> {
@@ -139,22 +161,31 @@ fn write_file(path: &PathBuf, secret: &SecretKey) -> Result<(), Error> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| Error::Keychain(e.to_string()))?;
     }
-    std::fs::write(path, hex::encode(secret.to_bytes()))
+    // tmp + fsync + rename: a crash mid-write must not leave a truncated key,
+    // and the secret is born owner-only rather than chmodded after the fact
+    // (a window a `std::fs::write` + `set_permissions` leaves open).
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    write_private(&tmp, hex::encode(secret.to_bytes()).as_bytes())
         .map_err(|e| Error::Keychain(e.to_string()))?;
-    restrict(path);
+    std::fs::rename(&tmp, path).map_err(|e| Error::Keychain(e.to_string()))?;
     Ok(())
 }
 
-/// Owner-only where the platform has such a thing. Windows inherits the
-/// profile directory's own ACL, which is per-user already.
-fn restrict(path: &PathBuf) {
+fn write_private(path: &PathBuf, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    #[cfg(not(unix))]
-    let _ = path;
+    let mut f = opts.open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    Ok(())
 }
 
 fn parse_secret(text: &str) -> Option<SecretKey> {
@@ -184,5 +215,41 @@ mod tests {
         assert!(parse_secret("not hex").is_none());
         assert!(parse_secret("00").is_none());
         assert!(parse_secret("").is_none());
+    }
+
+    /// Touches the real OS keychain, so it is `#[ignore]`d like every other
+    /// keychain test in the workspace. Run it with `cargo test -- --ignored`.
+    ///
+    /// The invariant: once the key is in the keychain, no plaintext copy is
+    /// left on disk — neither after the migration nor on a later run.
+    #[test]
+    #[ignore = "touches the real OS keychain"]
+    fn migration_to_the_keychain_leaves_no_file_behind() {
+        let account = format!("__orax_registry_migration_{}", std::process::id());
+        let dir = std::env::temp_dir().join(format!("orax-registry-mig-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("registry-{account}.key"));
+
+        // A machine whose key is on disk only: the fallback of a headless box.
+        let secret = SecretKey::generate();
+        write_file(&path, &secret).unwrap();
+        assert!(path.exists());
+
+        let loaded = RegistryKey::load_or_create(&account, dir.clone()).unwrap();
+        assert_eq!(loaded.storage(), "keychain");
+        assert_eq!(loaded.secret().to_bytes(), secret.to_bytes());
+        assert!(
+            !path.exists(),
+            "the weaker copy must not survive the migration"
+        );
+
+        // A second run finds the key in the keychain and still refuses to
+        // leave a file behind, even if one has reappeared.
+        write_file(&path, &secret).unwrap();
+        let again = RegistryKey::load_or_create(&account, dir.clone()).unwrap();
+        assert_eq!(again.storage(), "keychain");
+        assert!(!path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

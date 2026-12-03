@@ -484,6 +484,54 @@ fn a_rectangle_goes_into_the_cache_and_comes_back_twice() {
     }
 }
 
+/// Two copy commands must grow the destination rectangle vector only once.
+#[test]
+fn copy_destinations_are_reused_across_commands() {
+    let (mut egfx, mut events, mut replies) = confirmed();
+    mapped_surface(&mut egfx, 1, 16, 16, 0, 0);
+    egfx.message(
+        &message(&[
+            EgfxPdu::WireToSurface1 {
+                surface_id: 1,
+                codec_id: codec_id::UNCOMPRESSED,
+                pixel_format: pixel_format::XRGB_8888,
+                dest_rect: rect(0, 0, 2, 1),
+                bitmap_data: rdp_pdu::Payload::new(TWO_PIXELS),
+            },
+            EgfxPdu::SurfaceToCache {
+                surface_id: 1,
+                cache_key: 0xDEAD_BEEF,
+                cache_slot: 4,
+                rect_src: rect(0, 0, 2, 1),
+            },
+        ]),
+        ctx(),
+        &mut events,
+        &mut replies,
+    )
+    .expect("caches");
+
+    let paste = || {
+        message(&[EgfxPdu::CacheToSurface {
+            cache_slot: 4,
+            surface_id: 1,
+            dest_pts: vec![Point16 { x: 4, y: 4 }, Point16 { x: 8, y: 9 }],
+        }])
+    };
+    egfx.message(&paste(), ctx(), &mut events, &mut replies)
+        .expect("pastes");
+    let capacity = egfx.painted.capacity();
+    assert!(capacity >= 2);
+
+    egfx.message(&paste(), ctx(), &mut events, &mut replies)
+        .expect("pastes again");
+    assert_eq!(
+        egfx.painted.capacity(),
+        capacity,
+        "the destination vector is reused"
+    );
+}
+
 /// A paste from a slot nobody filled means the server and the client disagree
 /// about what is cached, and painting whatever is nearby would hide it.
 #[test]

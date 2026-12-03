@@ -58,6 +58,25 @@ impl RetryClassify for VncError {
     fn user_message(&self) -> String {
         VncError::user_message(self)
     }
+
+    /// A stable identifier for the failures that have a specific remedy, so
+    /// the UI matches on this rather than on the English sentence (the same
+    /// contract `rdp-core` fills from its NTLM/Kerberos status symbols).
+    fn symbol(&self) -> Option<&'static str> {
+        match self {
+            VncError::AuthFailed(_) => Some("auth-failed"),
+            VncError::ConnectionRefused(_) => Some("connect-refused"),
+            VncError::Timeout => Some("timed-out"),
+            VncError::ResolveFailed(_) => Some("dns-failed"),
+            VncError::ConnectionClosed => Some("peer-reset"),
+            VncError::CertificateMismatch { .. } => Some("certificate-changed"),
+            VncError::CertificateUntrusted(_) => Some("certificate-untrusted"),
+            VncError::NoSupportedSecurityType(_) | VncError::UnsupportedSecurityType(_) => {
+                Some("security-refused")
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Classify a connection failure against the reconnect policy.

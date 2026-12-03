@@ -2,8 +2,9 @@
  * Live tile previews, the session-window half (item 7 of the live-thumbs
  * contract). While the Library's "Live previews" toggle is on and this session
  * is connected, publish a small JPEG of the framebuffer every 500 ms on the
- * app-wide `library://preview` event; the Library's SessionsContext puts it on
- * the matching tile.
+ * a raw binary IPC body; the shell relays it on a channel subscribed by the
+ * `main` Library window only, so session windows do not all receive and
+ * deserialize each other's previews. No base64 copy of the JPEG is made.
  *
  * Hard guards, all of them (PRD/03 §3.2, never leak a login screen):
  *   enabled  AND  state === connected  AND  renderer.hasFrame()  AND  no
@@ -11,14 +12,9 @@
  *   last publish is skipped entirely.
  */
 import { useEffect, useRef, useState } from "react";
-import { emit } from "@tauri-apps/api/event";
+import { invoke } from "@tauri-apps/api/core";
 import { inTauri, safeInvoke, safeListen } from "../lib/tauri";
-import {
-  LIVE_PREVIEWS_EVENT,
-  LIVE_PREVIEWS_KEY,
-  PREVIEW_EVENT,
-  type PreviewPayload,
-} from "../state/SessionsContext";
+import { LIVE_PREVIEWS_EVENT, LIVE_PREVIEWS_KEY } from "../state/SessionsContext";
 import type { WebGLRenderer } from "../render/WebGLRenderer";
 import type { SessionParams } from "./useSession";
 
@@ -27,15 +23,6 @@ const PREVIEW_INTERVAL_MS = 500;
 /** Longest edge constraint: previews are downscaled to at most this wide. */
 const PREVIEW_MAX_WIDTH = 360;
 const PREVIEW_JPEG_QUALITY = 0.6;
-
-function blobToDataUrl(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result as string);
-    reader.onerror = () => reject(reader.error ?? new Error("could not read preview blob"));
-    reader.readAsDataURL(blob);
-  });
-}
 
 export function useLivePreview({
   params,
@@ -83,12 +70,11 @@ export function useLivePreview({
 
   useEffect(() => {
     if (!enabled || !connected || !inTauri()) return;
-    const { address, port } = params;
+    const { address } = params;
     // The shell always puts the endpoint in the window URL; without it there
     // is no tile key to publish under.
     if (!address) return;
     const sessionId = params.sessionId ?? "";
-    const key = params.profileId ?? `discovered:${address}:${port}`;
 
     let disposed = false;
     /** One capture at a time, a slow encode must not stack up behind itself. */
@@ -125,21 +111,21 @@ export function useLivePreview({
           type: "image/jpeg",
           quality: PREVIEW_JPEG_QUALITY,
         });
-        const dataUrl = await blobToDataUrl(blob);
+        // Raw JPEG, no base64: 33% fewer bytes over IPC, and no JSON string
+        // allocation per frame. Geometry travels in headers; the tile key is
+        // resolved by the shell from the session id, never from this webview.
+        const bytes = new Uint8Array(await blob.arrayBuffer());
         // Re-check the guards after the async work: a prompt that appeared
         // mid-encode means these pixels may already be stale, and worse.
         if (disposed || promptUpRef.current) return;
         lastPublishedFrame = frameCount;
-        const payload: PreviewPayload = {
-          sessionId,
-          key,
-          address,
-          port,
-          dataUrl,
-          width: canvas.width,
-          height: canvas.height,
-        };
-        await emit(PREVIEW_EVENT, payload);
+        await invoke("publish_live_preview", bytes, {
+          headers: {
+            "x-session-id": sessionId,
+            "x-width": String(canvas.width),
+            "x-height": String(canvas.height),
+          },
+        });
       } catch (err: unknown) {
         // A preview is decorative; it must never disturb the session.
         console.warn("live preview publish failed:", err);

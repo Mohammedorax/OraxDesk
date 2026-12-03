@@ -8,7 +8,7 @@
  *
  *   `sessions://event`, session lifecycle (started / state / ended), Rust
  *   `sessions://stats`, 1 Hz per connected session, Rust
- *   `library://preview`, ~2 fps JPEG data-URL frames, emitted by the session
+ *   a binary preview channel, ~2 fps JPEG frames published by each session
  *                          window's JS (see hooks/useLivePreview.ts)
  *
  * Tiles look themselves up by the SAME key the thumbnail store uses: a saved
@@ -32,14 +32,17 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { Channel } from "@tauri-apps/api/core";
 import { emit } from "@tauri-apps/api/event";
 import type { ProtocolKind, SessionStats } from "../lib/types";
 import { isProtocolKind } from "../lib/types";
 import { inTauri, safeInvoke, safeListen } from "../lib/tauri";
+import { parsePreviewMessage, type PreviewMessage } from "../render/previewProtocol";
 import {
   EMPTY_ACTIVITY,
   buildActivityLookup,
   sameActivity,
+  sessionKeyOf,
   type ActivityPreview,
   type BandwidthSample,
   type TileActivity,
@@ -51,27 +54,11 @@ import {
 export const LIVE_PREVIEWS_KEY = "livePreviews";
 /** App-wide JS event the Library emits when the toggle changes: `{ enabled }`. */
 export const LIVE_PREVIEWS_EVENT = "library://live-previews";
-/** App-wide JS event carrying one downscaled preview frame per publish tick. */
-export const PREVIEW_EVENT = "library://preview";
-
 const SESSIONS_EVENT = "sessions://event";
 const SESSIONS_STATS_EVENT = "sessions://stats";
 
 /** Ring buffer length: ~60 s of 1 Hz samples per session. */
 const MAX_SAMPLES = 60;
-
-/** Payload of `library://preview` (JS → JS, emitted from the session window). */
-export interface PreviewPayload {
-  sessionId: string;
-  /** profileId if the session has one, else `discovered:<address>:<port>`. */
-  key: string;
-  address: string;
-  port: number;
-  /** "data:image/jpeg;base64,…", downscaled to ≤360 px wide. */
-  dataUrl: string;
-  width: number;
-  height: number;
-}
 
 /** Flat payloads of `sessions://event` (Rust `app.emit`, camelCase). */
 type SessionsEventPayload =
@@ -116,9 +103,7 @@ interface LiveSession {
   lastStatsAt: number;
 }
 
-interface PreviewFrame extends ActivityPreview {
-  sessionId: string;
-}
+type PreviewFrame = ActivityPreview;
 
 /**
  * The subscription surface a tile uses.
@@ -171,6 +156,20 @@ export function SessionsProvider({ children }: { children: ReactNode }): ReactNo
   const [sessions, setSessions] = useState<Record<string, LiveSession>>({});
   const [previews, setPreviews] = useState<Record<string, PreviewFrame>>({});
 
+  // Blob URLs are owned here, not in React state: replacing a frame must
+  // revoke the previous object URL or the browser keeps every decoded JPEG
+  // for the life of the window. Keys follow the same tile convention as the
+  // thumbnails; session ids are tracked only so `ended` can find the key.
+  const previewUrls = useRef(new Map<string, string>());
+  const sessionKeys = useRef(new Map<string, string>());
+  const revokePreview = useCallback((key?: string): void => {
+    if (!key) return;
+    const url = previewUrls.current.get(key);
+    if (!url) return;
+    URL.revokeObjectURL(url);
+    previewUrls.current.delete(key);
+  }, []);
+
   // ------------------------------------------------------- live-previews toggle
 
   const [livePreviews, setLivePreviewsState] = useState(false);
@@ -221,6 +220,7 @@ export function SessionsProvider({ children }: { children: ReactNode }): ReactNo
     if (!ev || typeof ev !== "object" || typeof ev.sessionId !== "string" || !ev.sessionId) return;
     switch (ev.type) {
       case "started":
+        sessionKeys.current.set(ev.sessionId, sessionKeyOf(ev));
         // A seed row or an earlier stats event may already have the entry;
         // never wipe accumulated samples with a blank.
         setSessions((prev) =>
@@ -236,7 +236,10 @@ export function SessionsProvider({ children }: { children: ReactNode }): ReactNo
           return { ...prev, [ev.sessionId]: { ...cur, state: ev.state } };
         });
         break;
-      case "ended":
+      case "ended": {
+        const endedKey = sessionKeys.current.get(ev.sessionId);
+        sessionKeys.current.delete(ev.sessionId);
+        revokePreview(endedKey);
         setSessions((prev) => {
           if (!(ev.sessionId in prev)) return prev;
           const next = { ...prev };
@@ -246,14 +249,17 @@ export function SessionsProvider({ children }: { children: ReactNode }): ReactNo
         // Drop the session's frozen last frame too, or a closed session would
         // leave its tile stuck on a stale "live" picture.
         setPreviews((prev) => {
-          const keep = Object.entries(prev).filter(([, p]) => p.sessionId !== ev.sessionId);
-          return keep.length === Object.keys(prev).length ? prev : Object.fromEntries(keep);
+          if (!endedKey || !(endedKey in prev)) return prev;
+          const next = { ...prev };
+          delete next[endedKey];
+          return next;
         });
         break;
+      }
       default:
         break;
     }
-  }, []);
+  }, [revokePreview]);
 
   const onStats = useCallback((ev: SessionsStatsPayload): void => {
     if (!ev || typeof ev !== "object" || typeof ev.sessionId !== "string" || !ev.sessionId) return;
@@ -263,6 +269,7 @@ export function SessionsProvider({ children }: { children: ReactNode }): ReactNo
       tx: num(ev.stats.throughput_up_bps),
     };
     const now = Date.now();
+    sessionKeys.current.set(ev.sessionId, sessionKeyOf(ev));
     setSessions((prev) => {
       // Stats can outrun the seed and the `started` event, upsert.
       const cur = prev[ev.sessionId] ?? blankSession(ev, "connected");
@@ -301,28 +308,32 @@ export function SessionsProvider({ children }: { children: ReactNode }): ReactNo
   previewsWanted.current = livePreviews;
   const lookupRef = useRef<Map<string, TileActivity>>(new Map());
 
-  const onPreview = useCallback((ev: PreviewPayload): void => {
-    if (!ev || typeof ev !== "object") return;
-    if (typeof ev.key !== "string" || !ev.key) return;
-    // The data URL is rendered as an <img src>; accept only what the publisher
-    // actually produces, never an arbitrary string from a stray event.
-    if (typeof ev.dataUrl !== "string" || !ev.dataUrl.startsWith("data:image/")) return;
+  const onPreview = useCallback((ev: PreviewMessage): void => {
     if (!previewsWanted.current) return;
-    // Nobody has this key on screen, so there is nothing to repaint and
-    // nothing worth keeping: dropping the frame here is what stops a preview
-    // for a host in a filtered-out group from re-rendering the grid.
+    // Nobody has this key on screen, so there is nothing to repaint and no
+    // object URL worth creating: dropping the frame here is what stops a
+    // preview for a host in a filtered-out group from re-rendering the grid.
     if (!watchers.current.has(ev.key)) return;
+    // The channel hands us an ArrayBuffer; keep the view typed as backed by
+    // one so it is a valid BlobPart (TS otherwise widens to ArrayBufferLike).
+    const jpeg = new Uint8Array(
+      ev.jpeg.buffer as ArrayBuffer,
+      ev.jpeg.byteOffset,
+      ev.jpeg.byteLength,
+    );
+    const url = URL.createObjectURL(new Blob([jpeg], { type: "image/jpeg" }));
+    revokePreview(ev.key);
+    previewUrls.current.set(ev.key, url);
     setPreviews((prev) => ({
       // One stored frame per key, each publish replaces the last.
       ...prev,
       [ev.key]: {
-        sessionId: typeof ev.sessionId === "string" ? ev.sessionId : "",
-        dataUrl: ev.dataUrl,
-        width: num(ev.width),
-        height: num(ev.height),
+        dataUrl: url,
+        width: ev.width,
+        height: ev.height,
       },
     }));
-  }, []);
+  }, [revokePreview]);
 
   useEffect(() => {
     let cancelled = false;
@@ -337,7 +348,6 @@ export function SessionsProvider({ children }: { children: ReactNode }): ReactNo
     };
     hook<SessionsEventPayload>(SESSIONS_EVENT, onEvent);
     hook<SessionsStatsPayload>(SESSIONS_STATS_EVENT, onStats);
-    hook<PreviewPayload>(PREVIEW_EVENT, onPreview);
 
     // Seed with whatever is already connected (this window may have been
     // reopened mid-session). The command lands with the Rust side of this
@@ -360,7 +370,27 @@ export function SessionsProvider({ children }: { children: ReactNode }): ReactNo
       cancelled = true;
       for (const fn of unlisteners) fn();
     };
-  }, [onEvent, onStats, onPreview]);
+  }, [onEvent, onStats]);
+
+  // Binary preview lane: the shell relays raw JPEG from session windows to this
+  // one channel. A stale shell that has no such command simply leaves tiles on
+  // their saved thumbnails; it never breaks the Library.
+  useEffect(() => {
+    if (!inTauri()) return;
+    let cancelled = false;
+    const channel = new Channel<ArrayBuffer>();
+    channel.onmessage = (data: ArrayBuffer) => {
+      if (cancelled) return;
+      const preview = parsePreviewMessage(data);
+      if (preview) onPreview(preview);
+    };
+    void safeInvoke("subscribe_live_previews", { onEvent: channel }, null);
+    return () => {
+      cancelled = true;
+      for (const url of previewUrls.current.values()) URL.revokeObjectURL(url);
+      previewUrls.current.clear();
+    };
+  }, [onPreview]);
 
   // -------------------------------------------------------------- lookups
 

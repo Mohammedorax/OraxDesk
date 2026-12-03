@@ -26,14 +26,10 @@ tokio.workspace = true
 tracing.workspace = true
 
 # The registry key lives in the OS keychain, so it is not in a file beside
-# the peer-to-peer identity. The platform store is chosen per target, the
-# same way `vnc-store` chooses it.
-[target.'cfg(target_os = "windows")'.dependencies]
-keyring = { workspace = true, features = ["windows-native-keyring-store"] }
-[target.'cfg(target_os = "macos")'.dependencies]
-keyring = { workspace = true, features = ["apple-native-keyring-store"] }
-[target.'cfg(not(any(target_os = "windows", target_os = "macos")))'.dependencies]
-keyring = { workspace = true, features = ["zbus-secret-service-keyring-store"] }
+# the peer-to-peer identity. The platform store seam is shared with
+# `vnc-store` (`keychain-store`), so both secrets fall back for the same
+# reasons and the per-target feature choice lives in one manifest.
+keychain-store = { path = "../keychain-store" }
 
 [dev-dependencies]
 # The live test drives the async client, so it needs a runtime of its own.

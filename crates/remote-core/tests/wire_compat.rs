@@ -49,10 +49,21 @@ fn session_state_keeps_its_tag_and_its_inner_field_names() {
         attempt: 2,
         next_retry_ms: 500,
         reason: "x".into(),
+        symbol: None,
     };
     assert_eq!(
         to_json(&s),
         r#"{"state":"reconnecting","attempt":2,"next_retry_ms":500,"reason":"x"}"#
+    );
+    let with_reason = SessionState::Reconnecting {
+        attempt: 2,
+        next_retry_ms: 500,
+        reason: "x".into(),
+        symbol: Some("timed-out".into()),
+    };
+    assert_eq!(
+        serde_json::to_value(with_reason).unwrap()["symbol"],
+        "timed-out"
     );
     let d = SessionState::Disconnected {
         reason: "x".into(),

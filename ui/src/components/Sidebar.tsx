@@ -2,6 +2,7 @@
 import { useState, type ReactNode } from "react";
 import type { HostGroup, HostProfile } from "../lib/types";
 import { useI18n } from "../lib/i18n";
+import { useSettings } from "../state/SettingsContext";
 import { classNames } from "../lib/util";
 import {
   IconChevronDown,
@@ -97,6 +98,7 @@ export function Sidebar({
    * (an agent through `dvv_job`, or the person in a terminal on the machine).
    */
   const [runbooksOpen, setRunbooksOpen] = useState(false);
+  const { settings } = useSettings();
 
   return (
     <>
@@ -172,12 +174,12 @@ export function Sidebar({
         Preferences → AI now, which is the only way in.
       */}
       <div className="mt-auto pt-2">
-        <SidebarRow
+        {settings.showRunbooks && <SidebarRow
           icon={<IconTerminal size={16} />}
           label={translate("common.runbooks")}
           active={runbooksOpen}
           onClick={() => setRunbooksOpen(true)}
-        />
+        />}
         <SidebarRow
           icon={<IconGear size={16} />}
           label={translate("common.preferences")}
@@ -199,7 +201,7 @@ export function Sidebar({
       </div>
     ) : null}
     </div>
-    {runbooksOpen ? <RunbooksDialog onClose={() => setRunbooksOpen(false)} /> : null}
+    {settings.showRunbooks && runbooksOpen ? <RunbooksDialog onClose={() => setRunbooksOpen(false)} /> : null}
     </>
   );
 }

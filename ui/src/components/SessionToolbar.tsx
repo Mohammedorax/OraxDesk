@@ -14,6 +14,8 @@ import {
   useMemo,
   useRef,
   useState,
+  type FocusEvent as ReactFocusEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from "react";
 import type {
@@ -28,16 +30,17 @@ import { useT, type Translate } from "../lib/i18n";
 import type { LocalCursor } from "../state/SettingsContext";
 import type { CaptureStatus } from "../lib/tauri";
 import { classNames, formatBps, fullscreenHint, isMac, modKeyLabel } from "../lib/util";
+import type { ConnectionQuality } from "../lib/connectionQuality";
 import { safeInvoke } from "../lib/tauri";
 import {
   collapseToolbarGroups,
-  TOOLBAR_MENU_GROUPS,
   type ToolbarGroupId,
 } from "../lib/toolbarLayout";
+import { PREF_AUTO_HIDE_TOOLBAR, PREF_CHANGED_EVENT, prefStorageKey, readBoolPref, type PrefChanged } from "../lib/prefs";
 import { usePaneVisible } from "./Pane";
 import {
-  IconActivity, IconCamera, IconChevronDown, IconClipboard, IconCommand, IconDisconnect, IconEye,
-  IconFile, IconGripVertical, IconKeyboard, IconMaximize, IconMonitor, IconMore, IconPin,
+  IconCamera, IconChevronDown, IconClipboard, IconDisconnect, IconEye,
+  IconFile, IconVolume, IconGripVertical, IconKeyboard, IconMaximize, IconMonitor, IconMore, IconPin,
   IconCursor, IconRefresh, IconSearch, IconSplitDown, IconSplitRight, IconTerminal,
 } from "./icons";
 
@@ -148,11 +151,14 @@ export interface SessionToolbarProps {
   protocol: ProtocolKind;
   state: SessionState;
   stats: SessionStats | null;
-  /** The renderer's queue, so the shedding is visible. */
-  queueStats?: { depth: number; bytes: number; droppedRects: number; droppedUpdates: number } | null;
+  connectionQuality: ConnectionQuality | null;
+  localOffline: boolean;
+  connectionInfoOpen: boolean;
+  onConnectionInfo: () => void;
   scalingMode: ScalingMode;
   zoom: number;
   quality: QualityPreset;
+  boundaryScreenQuality: boolean;
   bwLevels: number;
   passthrough: boolean;
   /** Live native-capture state from the shell (PRD/06 §3 Tier 2). */
@@ -203,8 +209,13 @@ export interface SessionToolbarProps {
   onCapturePermission: () => void;
   onSendCombo: (combo: "ctrl-alt-del" | "cmd-tab" | "win" | "alt-f4" | "escape") => void;
   onClipboardSend: () => void;
+  clipboardAvailable?: boolean;
+  boundaryFiles?: boolean;
+  hostViewOnly?: boolean;
+  audio?: { available: boolean; muted: boolean; busy: boolean; onToggle: () => void };
   /** Open the dual-pane file manager (PRD/08 §3.2). */
   onFiles: () => void;
+  activeTransfers?: number;
   /**
    * `null` while the SSH probe is still running, `false` when SSH is
    * unreachable, the button is then disabled with an explanation rather than
@@ -269,6 +280,27 @@ export function SessionToolbar(props: SessionToolbarProps): ReactNode {
    * bar that folded itself back out on the next render.
    */
   const [collapsed, setCollapsed] = useState(props.hidden);
+  const [autoHide, setAutoHide] = useState(() => readBoolPref(PREF_AUTO_HIDE_TOOLBAR, true));
+  useEffect(() => {
+    const changed = (event: Event) => {
+      const detail = (event as CustomEvent<PrefChanged>).detail;
+      if (detail?.key === PREF_AUTO_HIDE_TOOLBAR) setAutoHide(detail.value);
+    };
+    const stored = (event: StorageEvent) => {
+      if (event.key === null || event.key === prefStorageKey(PREF_AUTO_HIDE_TOOLBAR)) {
+        setAutoHide(readBoolPref(PREF_AUTO_HIDE_TOOLBAR, true));
+      }
+    };
+    window.addEventListener(PREF_CHANGED_EVENT, changed);
+    window.addEventListener("storage", stored);
+    return () => {
+      window.removeEventListener(PREF_CHANGED_EVENT, changed);
+      window.removeEventListener("storage", stored);
+    };
+  }, []);
+  useEffect(() => {
+    if (!autoHide && !props.hidden) setCollapsed(false);
+  }, [autoHide, props.hidden]);
   useEffect(() => {
     setCollapsed(props.hidden);
   }, [props.hidden]);
@@ -276,6 +308,18 @@ export function SessionToolbar(props: SessionToolbarProps): ReactNode {
   const onHiddenChangeRef = useRef(props.onHiddenChange);
   onHiddenChangeRef.current = props.onHiddenChange;
   const [openMenu, setOpenMenu] = useState<string | null>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const menuTrigger = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    if (!openMenu) {
+      menuTrigger.current = null;
+      return;
+    }
+    if (!menuTrigger.current && document.activeElement instanceof HTMLElement) {
+      menuTrigger.current = document.activeElement;
+    }
+    (menuRef.current?.querySelector<HTMLElement>("button:not(:disabled), input") ?? menuRef.current)?.focus();
+  }, [openMenu]);
   const idleTimer = useRef(0);
   const dragging = useRef(false);
   /**
@@ -426,11 +470,9 @@ export function SessionToolbar(props: SessionToolbarProps): ReactNode {
   const maxBarWidth = Math.max(0, viewport.w - 2 * MARGIN);
   const room = Math.max(0, maxBarWidth - ROW_INSET_PX);
   const collapsedGroups = useMemo(
-    () => collapseToolbarGroups(groupWidths, room),
+    () => collapseToolbarGroups(groupWidths, room, true),
     [groupWidths, room],
   );
-  /** The folded groups that get an entry in the overflow menu. */
-  const overflowGroups = TOOLBAR_MENU_GROUPS.filter((id) => collapsedGroups.has(id));
 
   /**
    * Fold to the chevron because nobody is using it.
@@ -475,14 +517,15 @@ export function SessionToolbar(props: SessionToolbarProps): ReactNode {
 
   const armIdle = useCallback((): void => {
     window.clearTimeout(idleTimer.current);
+    if (!autoHide || props.connectionInfoOpen) return;
     idleTimer.current = window.setTimeout(() => {
       // Still in the grace period after the session opened: leave the bar
       // where it is. Activity re-arms this, and so does the timer below when
       // the grace period ends.
       if (freshRef.current) return;
-      if (!pinned && !dragging.current && !hovering.current) fold();
+      if (!pinned && !dragging.current && !hovering.current && !rootRef.current?.contains(document.activeElement)) fold();
     }, IDLE_MS);
-  }, [pinned, fold]);
+  }, [autoHide, pinned, fold, props.connectionInfoOpen]);
 
   // The grace period ends on its own, and the bar starts behaving normally
   // from there whether the person has touched anything or not.
@@ -710,10 +753,18 @@ export function SessionToolbar(props: SessionToolbarProps): ReactNode {
   // Zero means "never measured", not "instant": the core leaves it at 0 until
   // a probe completes, and a session showing a confident "0ms" while the real
   // round trip was ~290ms is worse than showing nothing (issue #1).
-  const rtt = props.stats?.rtt_ms ?? null;
+  const rtt = props.connectionQuality?.sample.rttMs ?? props.stats?.rtt_ms ?? null;
   const latency = rtt !== null && rtt > 0 ? rtt : null;
-  const latencyColor =
-    latency === null ? "bg-tertiary/50" : latency < 40 ? "bg-success" : latency < 120 ? "bg-warning" : "bg-danger";
+  const pictureDelay = props.stats?.rtt_source === "update-pipeline";
+  const boundaryQualityDisabled = props.protocol === "boundary" &&
+    (props.state.state !== "connected" || !props.boundaryScreenQuality);
+  const latencyColor = props.localOffline ? "bg-danger"
+    : props.connectionQuality?.weak ? "bg-warning"
+    : latency === null || pictureDelay ? "bg-tertiary/50"
+    : latency < 120 ? "bg-success" : "bg-warning";
+  const connectionLabel = t(props.localOffline ? "session.connectionInfoOffline"
+    : props.connectionQuality?.weak ? "session.connectionInfoWeak"
+    : "session.connectionInfoHint");
 
   const capturing = props.captureStatus.state === "active";
 
@@ -724,10 +775,10 @@ export function SessionToolbar(props: SessionToolbarProps): ReactNode {
    */
   const filesLabel =
     props.filesAvailable === true
-      ? t("session.fileTransfer")
+      ? props.activeTransfers ? t("session.openActiveTransfers", { count: props.activeTransfers }) : t("session.sendFile")
       : props.filesAvailable === null
         ? t("session.checkingSsh")
-        : t("session.filesNeedSsh");
+        : t(props.boundaryFiles ? "session.filesNeedPermission" : "session.filesNeedSsh");
   const terminalLabel =
     props.terminalAvailable === true
       ? t("session.terminal")
@@ -736,7 +787,11 @@ export function SessionToolbar(props: SessionToolbarProps): ReactNode {
         : t("session.terminalNeedSsh");
   const splitRightLabel = `${t("about.shortcut.splitRight")} (${modKeyLabel}⌥D)`;
   const splitDownLabel = `${t("about.shortcut.splitDown")} (${modKeyLabel}⌥⇧D)`;
-  const viewOnlyLabel = props.viewOnly ? t("session.viewOnlyOn") : t("session.viewOnlyOff");
+  const viewOnlyLabel = props.hostViewOnly ? t("session.hostViewOnly") :
+    props.viewOnly ? t("session.viewOnlyOn") : t("session.viewOnlyOff");
+  const audioLabel = props.audio?.available
+    ? t(props.audio.muted ? "session.unmuteAudio" : "session.muteAudio")
+    : t(props.boundaryFiles ? "session.audioNeedsPermission" : "session.audioWaiting");
 
   if (collapsed) {
     // The capture indicator survives collapse on purpose: PRD/06 §3 requires
@@ -768,6 +823,8 @@ export function SessionToolbar(props: SessionToolbarProps): ReactNode {
       <div
         role="toolbar"
         aria-label={t("session.controls")}
+        onKeyDown={roveToolbar}
+        onFocus={roveToolbarFocus}
         onPointerEnter={() => {
           hovering.current = true;
           window.clearTimeout(idleTimer.current);
@@ -812,23 +869,12 @@ export function SessionToolbar(props: SessionToolbarProps): ReactNode {
             <IconGripVertical size={14} />
           </button>
 
-          {/*
-            The two things a person does in the first minute of a session, first.
-
-            Fullscreen was the twelfth control and Ctrl+Alt+Del was two menus
-            deep, which meant the two most common requests were the two hardest
-            to find. They are here now, at the front, with the rest of the bar
-            unchanged behind them.
-          */}
           <ToolButton label={t("session.fullscreen", { hint: fullscreenHint })} onClick={props.onFullscreen}>
             <IconMaximize size={15} />
           </ToolButton>
-
-          <ToolButton
-            label={t("session.sendCtrlAltDel", { combo: "Ctrl+Alt+Del" })}
-            onClick={() => props.onSendCombo("ctrl-alt-del")}
-          >
-            <IconCommand size={15} />
+          <ToolButton label={viewOnlyLabel} toggled={props.viewOnly} disabled={props.hostViewOnly}
+            onClick={() => props.onViewOnly(!props.viewOnly)}>
+            <IconEye size={15} />
           </ToolButton>
 
           <Divider />
@@ -842,16 +888,17 @@ export function SessionToolbar(props: SessionToolbarProps): ReactNode {
         {collapsedGroups.has("status") ? null : (
           <span ref={setGroupEl("status")} className="flex shrink-0 items-center gap-0.5">
             <ToolButton
-              label={t("session.connectionStatus")}
-              active={openMenu === "status"}
-              onClick={() => setOpenMenu(openMenu === "status" ? null : "status")}
+              label={connectionLabel}
+              hasDialog
+              focusHint={menuBelow ? "below" : "above"}
+              onClick={props.onConnectionInfo}
             >
-              <span className={`h-2 w-2 rounded-full ${latencyColor}`} />
+              <span aria-hidden="true" className={`h-2 w-2 rounded-full ${latencyColor}`} />
               {/* Fixed width, right-aligned: the figure changes every second, and
                   letting it size itself made the whole toolbar twitch sideways as
                   the reading moved between "-", "9ms" and "290ms". */}
-              <span className="inline-block w-[5ch] text-end text-xs tabular-nums text-secondary">
-                {latency !== null ? `${Math.round(latency)}ms` : "-"}
+              <span dir="ltr" className="inline-block min-w-[5ch] text-end text-xs tabular-nums text-secondary">
+                {latency !== null && !props.localOffline ? `${Math.round(latency)}ms` : "—"}
               </span>
             </ToolButton>
 
@@ -887,53 +934,28 @@ export function SessionToolbar(props: SessionToolbarProps): ReactNode {
           </span>
         )}
 
-        {/*
-          Quality and keyboard stay whatever happens: they are the two answers
-          to "this session feels wrong" — the picture is slow, or the keyboard
-          is not going through — and both report their state on the button.
-        */}
         <span ref={setGroupEl("tuning")} className="flex shrink-0 items-center gap-0.5">
-          <ToolButton label={t("host.quality")} active={openMenu === "quality"} onClick={() => setOpenMenu(openMenu === "quality" ? null : "quality")}>
-            <IconActivity size={15} />
-            <span className="text-xs uppercase text-secondary">{qualityBadge(props.quality, t)}</span>
-          </ToolButton>
-
-          <ToolButton
-            label={captureButtonLabel(props.captureStatus, props.passthrough, t)}
-            active={openMenu === "keyboard"}
-            toggled={capturing}
-            onClick={() => setOpenMenu(openMenu === "keyboard" ? null : "keyboard")}
-          >
-            <IconKeyboard size={15} />
-            {props.passthrough ? (
-              <span
-                className={classNames(
-                  "h-1.5 w-1.5 rounded-full",
-                  capturing
-                    ? "bg-accent"
-                    : props.captureStatus.state === "inactive"
-                      ? "bg-tertiary"
-                      : "bg-warning",
-                )}
-              />
+          <ToolButton label={filesLabel} disabled={props.filesAvailable !== true} onClick={props.onFiles}>
+            <IconFile size={15} />
+            {props.activeTransfers ? (
+              <span aria-hidden="true" className="text-xs font-medium tabular-nums text-accent">
+                {props.activeTransfers}
+              </span>
             ) : null}
           </ToolButton>
-
-          {capturing ? <CaptureIndicator /> : null}
+          {props.audio && props.protocol !== "vnc" && (
+            <ToolButton label={audioLabel} disabled={!props.audio.available || props.audio.busy}
+              toggled={props.audio.muted} onClick={props.audio.onToggle}>
+              <IconVolume size={15} muted={props.audio.muted || !props.audio.available} />
+            </ToolButton>
+          )}
+          {capturing ? <CaptureIndicator compact /> : null}
         </span>
 
         {collapsedGroups.has("transfer") ? null : (
           <span ref={setGroupEl("transfer")} className="flex shrink-0 items-center gap-0.5">
-            <ToolButton label={t("session.sendClipboard")} onClick={props.onClipboardSend}>
+            <ToolButton label={t(props.clipboardAvailable === false ? "session.clipboardNeedsPermission" : "session.sendClipboard")} disabled={props.clipboardAvailable === false} onClick={props.onClipboardSend}>
               <IconClipboard size={15} />
-            </ToolButton>
-
-            <ToolButton
-              label={filesLabel}
-              disabled={props.filesAvailable !== true}
-              onClick={props.onFiles}
-            >
-              <IconFile size={15} />
             </ToolButton>
 
             <ToolButton
@@ -967,14 +989,6 @@ export function SessionToolbar(props: SessionToolbarProps): ReactNode {
                 </ToolButton>
               </>
             ) : null}
-
-            <ToolButton
-              label={viewOnlyLabel}
-              toggled={props.viewOnly}
-              onClick={() => props.onViewOnly(!props.viewOnly)}
-            >
-              <IconEye size={15} />
-            </ToolButton>
 
             <ToolButton label={t("session.saveScreenshot")} onClick={props.onScreenshot}>
               <IconCamera size={15} />
@@ -1037,32 +1051,44 @@ export function SessionToolbar(props: SessionToolbarProps): ReactNode {
           while some group is folded. Its label is the catalogue's, so it
           reads the same as every other control's tooltip.
         */}
-        {overflowGroups.length > 0 ? (
-          <ToolButton
+        <ToolButton
             label={t("session.more")}
             active={openMenu === "more"}
             onClick={() => setOpenMenu(openMenu === "more" ? null : "more")}
           >
             <IconMore size={15} />
-            <span className="text-xs text-secondary">{t("session.more")}</span>
           </ToolButton>
-        ) : null}
       </div>
 
       {/* menus */}
       {openMenu ? (
         <div
           className={classNames(
-            "absolute left-1/2 min-w-52 -translate-x-1/2 rounded-md border border-subtle bg-raised p-1.5 shadow-(--shadow-pop)",
+            "absolute left-1/2 max-h-[min(55vh,28rem)] w-max min-w-48 max-w-[calc(100vw-1rem)] -translate-x-1/2 overflow-y-auto rounded-md border border-subtle bg-raised p-1.5 shadow-(--shadow-pop)",
             menuBelow ? "top-full mt-2" : "bottom-full mb-2",
           )}
           role="menu"
+          ref={menuRef}
+          tabIndex={-1}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.preventDefault();
+              event.stopPropagation();
+              menuTrigger.current?.focus();
+              setOpenMenu(null);
+              return;
+            }
+            if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key) ||
+                event.target instanceof HTMLInputElement) return;
+            const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));
+            if (!items.length) return;
+            event.preventDefault();
+            const index = items.indexOf(document.activeElement as HTMLButtonElement);
+            const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 :
+              (Math.max(index, 0) + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+            items[next]?.focus();
+          }}
         >
-          {openMenu === "status" ? (
-            <div className="w-60 px-2.5 py-1.5">
-              <SessionStatusDetails stats={props.stats} queueStats={props.queueStats} desktopName={props.desktopName} />
-            </div>
-          ) : null}
           {openMenu === "scale" ? (
             <div>
               {(["fit", "aspect-fit", "actual"] as ScalingMode[]).map((m) => (
@@ -1204,20 +1230,22 @@ export function SessionToolbar(props: SessionToolbarProps): ReactNode {
                 real one, the menu you right-click for went from 2208 ms to
                 346 ms because Auto dropped the quality on its own.
               */}
-              <p className="px-2.5 py-1 text-2xs text-tertiary">{t("session.pictureVsResponse")}</p>
-              <MenuRow selected={props.quality === "auto"} onClick={() => props.onQuality("auto")}>
-                {t("session.qualityAuto")}
+              <p className="max-w-60 px-2.5 py-1 text-2xs text-tertiary">{t(boundaryQualityDisabled
+                ? props.state.state === "connected" ? "session.boundaryQualityUnsupported" : "session.boundaryQualityWaiting"
+                : "session.pictureVsResponse")}</p>
+              <MenuRow disabled={boundaryQualityDisabled} selected={props.quality === "auto"} onClick={() => props.onQuality("auto")}>
+                {t(props.protocol === "boundary" ? "session.boundaryQualityAuto" : "session.qualityAuto")}
               </MenuRow>
-              <MenuRow selected={props.quality === "high"} onClick={() => props.onQuality("high")}>
+              <MenuRow disabled={boundaryQualityDisabled} selected={props.quality === "high"} onClick={() => props.onQuality("high")}>
                 {t("session.qualitySharp")}
               </MenuRow>
-              <MenuRow selected={props.quality === "medium"} onClick={() => props.onQuality("medium")}>
+              <MenuRow disabled={boundaryQualityDisabled} selected={props.quality === "medium"} onClick={() => props.onQuality("medium")}>
                 {t("host.qualityBalanced")}
               </MenuRow>
-              <MenuRow selected={props.quality === "low"} onClick={() => props.onQuality("low")}>
+              <MenuRow disabled={boundaryQualityDisabled} selected={props.quality === "low"} onClick={() => props.onQuality("low")}>
                 {t("session.qualityResponsive")}
               </MenuRow>
-              <MenuRow selected={props.quality === "bw"} onClick={() => props.onQuality("bw")}>
+              <MenuRow disabled={boundaryQualityDisabled} selected={props.quality === "bw"} onClick={() => props.onQuality("bw")}>
                 {t("host.qualityBw")}
               </MenuRow>
               {/*
@@ -1233,7 +1261,7 @@ export function SessionToolbar(props: SessionToolbarProps): ReactNode {
                 than no switch, and "disabled with a reason" would still be
                 claiming the problem exists.
               */}
-              {props.protocol === "rdp" ? null : (
+              {props.protocol === "vnc" ? (
                 <div className="mt-1 border-t border-subtle pt-1">
                   <MenuRow
                     selected={props.alwaysRefresh}
@@ -1245,8 +1273,8 @@ export function SessionToolbar(props: SessionToolbarProps): ReactNode {
                     {t("session.alwaysFreshHint")}
                   </p>
                 </div>
-              )}
-              {props.quality === "bw" ? (
+              ) : null}
+              {props.quality === "bw" && props.protocol !== "boundary" ? (
                 <div className="mt-1 border-t border-subtle pt-1">
                   <p className="px-2.5 py-1 text-2xs text-tertiary">{t("session.grayLevels")}</p>
                   {[256, 16, 8, 4, 2, 1].map((n) => (
@@ -1290,6 +1318,17 @@ export function SessionToolbar(props: SessionToolbarProps): ReactNode {
           */}
           {openMenu === "more" ? (
             <div>
+              <MenuRow onClick={() => {
+                menuTrigger.current?.focus();
+                setOpenMenu(null);
+                props.onConnectionInfo();
+              }}>{t("session.connectionInfo")}</MenuRow>
+              <MenuRow onClick={() => setOpenMenu("quality")}>
+                {t("host.quality")}{boundaryQualityDisabled ? "" : ` · ${qualityBadge(props.quality, t)}`}
+              </MenuRow>
+              <MenuRow onClick={() => setOpenMenu("keyboard")}>
+                {captureButtonLabel(props.captureStatus, props.passthrough, t)}
+              </MenuRow>
               {collapsedGroups.has("view") ? (
                 <div>
                   <MenuRow onClick={() => setOpenMenu("scale")}>{t("host.scaling")}</MenuRow>
@@ -1300,21 +1339,13 @@ export function SessionToolbar(props: SessionToolbarProps): ReactNode {
               {collapsedGroups.has("transfer") ? (
                 <div>
                   <MenuRow
+                    disabled={props.clipboardAvailable === false}
                     onClick={() => {
                       setOpenMenu(null);
                       props.onClipboardSend();
                     }}
                   >
                     {t("session.sendClipboard")}
-                  </MenuRow>
-                  <MenuRow
-                    disabled={props.filesAvailable !== true}
-                    onClick={() => {
-                      setOpenMenu(null);
-                      props.onFiles();
-                    }}
-                  >
-                    {filesLabel}
                   </MenuRow>
                   <MenuRow
                     disabled={props.terminalAvailable !== true}
@@ -1349,15 +1380,6 @@ export function SessionToolbar(props: SessionToolbarProps): ReactNode {
                       </MenuRow>
                     </>
                   ) : null}
-                  <MenuRow
-                    selected={props.viewOnly}
-                    onClick={() => {
-                      setOpenMenu(null);
-                      props.onViewOnly(!props.viewOnly);
-                    }}
-                  >
-                    {viewOnlyLabel}
-                  </MenuRow>
                   <MenuRow
                     onClick={() => {
                       setOpenMenu(null);
@@ -1533,6 +1555,51 @@ function cursorLabel(mode: LocalCursor, t: Translate): string {
   }
 }
 
+/**
+ * WAI-ARIA toolbar keyboard pattern: one tab stop, arrows move within.
+ *
+ * The remote key hook swallows arrows aimed at the canvas, so this only
+ * works because `isActivationTarget` in `render/input.ts` keeps toolbar nav
+ * keys local — the same rule that lets Enter/Space activate a button here.
+ * Menu interiors are excluded: they own their own keys.
+ */
+function toolbarButtons(root: HTMLElement): HTMLButtonElement[] {
+  return Array.from(root.querySelectorAll<HTMLButtonElement>("button:not([disabled])")).filter(
+    (b) => b.closest('[role="menu"]') === null,
+  );
+}
+
+function roveToolbar(e: ReactKeyboardEvent<HTMLDivElement>): void {
+  const root = e.currentTarget;
+  const rtl = getComputedStyle(root).direction === "rtl";
+  const forwardKey = rtl ? "ArrowLeft" : "ArrowRight";
+  const backwardKey = rtl ? "ArrowRight" : "ArrowLeft";
+  const forward = e.key === forwardKey || e.key === "ArrowDown";
+  const backward = e.key === backwardKey || e.key === "ArrowUp";
+  if (!forward && !backward && e.key !== "Home" && e.key !== "End") return;
+  const items = toolbarButtons(root);
+  if (items.length === 0) return;
+  e.preventDefault();
+  const current = items.findIndex((b) => b === document.activeElement);
+  let target: number;
+  if (e.key === "Home") target = 0;
+  else if (e.key === "End") target = items.length - 1;
+  else if (forward) target = current < 0 ? 0 : (current + 1) % items.length;
+  else target = current < 0 ? items.length - 1 : (current - 1 + items.length) % items.length;
+  for (const b of items) b.tabIndex = -1;
+  items[target].tabIndex = 0;
+  items[target].focus();
+}
+
+function roveToolbarFocus(e: ReactFocusEvent<HTMLDivElement>): void {
+  const el = e.target;
+  if (!(el instanceof HTMLButtonElement)) return;
+  if (el.closest('[role="menu"]') !== null) return;
+  for (const b of toolbarButtons(e.currentTarget)) {
+    b.tabIndex = b === el ? 0 : -1;
+  }
+}
+
 function ToolButton({
   label,
   onClick,
@@ -1541,6 +1608,8 @@ function ToolButton({
   toggled,
   danger,
   disabled,
+  hasDialog,
+  focusHint,
 }: {
   label: string;
   onClick: () => void;
@@ -1549,16 +1618,20 @@ function ToolButton({
   toggled?: boolean;
   danger?: boolean;
   disabled?: boolean;
+  hasDialog?: boolean;
+  focusHint?: "below" | "above";
 }): ReactNode {
   return (
     <button
       type="button"
       aria-label={label}
       title={label}
-      disabled={disabled}
+      aria-disabled={disabled || undefined}
+      aria-haspopup={hasDialog ? "dialog" : undefined}
       aria-pressed={toggled}
       className={classNames(
-        "flex items-center gap-1 rounded-pill px-2 py-1.5",
+        "flex min-h-8 items-center gap-1 rounded-pill px-2 py-1.5 focus-visible:outline-2 focus-visible:outline-accent",
+        focusHint && "group relative",
         disabled
           ? "cursor-default text-tertiary/50"
           : danger
@@ -1567,9 +1640,20 @@ function ToolButton({
               ? "bg-accent/15 text-accent"
               : "text-secondary hover:bg-inset hover:text-primary",
       )}
-      onClick={onClick}
+      onClick={disabled ? undefined : onClick}
     >
       {children}
+      {focusHint ? (
+        <span
+          aria-hidden="true"
+          className={classNames(
+            "pointer-events-none absolute start-0 z-10 hidden w-max max-w-[min(18rem,60vw)] rounded-md border border-subtle bg-raised px-2 py-1 text-start text-xs text-primary shadow-(--shadow-pop) group-focus-visible:block",
+            focusHint === "below" ? "top-full mt-1" : "bottom-full mb-1",
+          )}
+        >
+          {label}
+        </span>
+      ) : null}
     </button>
   );
 }
@@ -1592,7 +1676,7 @@ function MenuRow({
   return (
     <button
       type="button"
-      role="menuitemradio"
+      role={selected === undefined ? "menuitem" : "menuitemradio"}
       aria-checked={selected}
       disabled={disabled}
       className={classNames(
@@ -1620,11 +1704,17 @@ function MenuRow({
 export function SessionStatusDetails({
   stats,
   queueStats,
+  connectionQuality,
+  localOffline,
   desktopName,
+  pictureSize,
 }: {
   stats: SessionStats | null;
   queueStats?: { depth: number; bytes: number; droppedRects: number; droppedUpdates: number } | null;
+  connectionQuality: ConnectionQuality | null;
+  localOffline: boolean;
   desktopName: string;
+  pictureSize?: { w: number; h: number } | null;
 }): ReactNode {
   const t = useT();
   const [viaProxy, setViaProxy] = useState(false);
@@ -1639,16 +1729,55 @@ export function SessionStatusDetails({
       cancelled = true;
     };
   }, []);
+  const route = connectionQuality?.sample.route;
+  const rtt = connectionQuality?.sample.rttMs ?? stats?.rtt_ms ?? null;
+  const pictureDelay = stats?.rtt_source === "update-pipeline";
+  const receivedFps = connectionQuality?.sample.receivedFps;
   return (
     <div className="text-sm">
-      <p className="mb-2 truncate font-medium text-primary">{desktopName}</p>
+      <p className="mb-2 break-words font-medium text-primary">{desktopName}</p>
       {viaProxy ? <p className="mb-2 text-xs text-secondary">{t("session.viaProxy")}</p> : null}
+      {localOffline || connectionQuality?.weak ? (
+        <p role="status" className="mb-3 rounded-md bg-inset px-3 py-2 text-xs text-warning">
+          {t(localOffline ? "diagnose.localOffline" : connectionQuality?.cause === "screen"
+            ? "session.networkScreenSlow" : connectionQuality?.cause === "both"
+              ? "session.networkBothSlow" : "session.networkWeakDetails")}
+        </p>
+      ) : null}
+      {!localOffline && connectionQuality?.weak ? (
+        <p className="mb-2 text-xs text-secondary">{t("session.networkSourceUnknown")}</p>
+      ) : null}
+      <dl className="mb-2 grid grid-cols-2 gap-x-2 gap-y-1 text-xs">
+        {route ? (
+          <>
+            <dt className="text-tertiary">{t("session.networkRoute")}</dt>
+            <dd className="text-primary">{t(route === "direct" ? "session.routeDirect"
+              : route === "relay" ? "session.routeRelay" : "session.routeUnknown")}</dd>
+          </>
+        ) : null}
+        <dt className="text-tertiary">{t(pictureDelay ? "session.pictureDelay" : "session.latency")}</dt>
+        <dd className="tabular-nums text-primary">
+          {rtt !== null && rtt > 0 ? <bdi>{Math.round(rtt)} ms</bdi> : t("session.latencyUnavailable")}
+        </dd>
+        {pictureSize ? (
+          <>
+            <dt className="text-tertiary">{t("session.receivedPictureSize")}</dt>
+            <dd className="tabular-nums text-primary"><bdi>{pictureSize.w} × {pictureSize.h}</bdi></dd>
+          </>
+        ) : null}
+        {typeof receivedFps === "number" && Number.isFinite(receivedFps) && receivedFps >= 0 ? (
+          <>
+            <dt className="text-tertiary">{t("session.receivedFrameRate")}</dt>
+            <dd className="tabular-nums text-primary"><bdi>{receivedFps.toFixed(1)} fps</bdi></dd>
+          </>
+        ) : null}
+      </dl>
+      {receivedFps === 0 && !connectionQuality?.sample.screenSlow ? (
+        <p className="mb-2 text-xs text-secondary">{t("session.idleFrameRate")}</p>
+      ) : null}
+      {pictureDelay ? <p className="mb-2 text-xs text-secondary">{t("session.pictureDelayHint")}</p> : null}
       {stats ? (
         <dl className="grid grid-cols-2 gap-y-1 text-xs">
-          <dt className="text-tertiary">{t("session.latency")}</dt>
-          <dd className="tabular-nums text-primary">
-            {stats.rtt_ms > 0 ? `${Math.round(stats.rtt_ms)} ms` : "-"}
-          </dd>
           <dt className="text-tertiary">{t("session.throughput")}</dt>
           <dd className="tabular-nums text-primary">{formatBps(stats.throughput_bps)}</dd>
           <dt className="text-tertiary">{t("session.frameRate")}</dt>
@@ -1680,9 +1809,9 @@ export function SessionStatusDetails({
             </>
           ) : null}
         </dl>
-      ) : (
+      ) : !connectionQuality ? (
         <p className="text-xs text-tertiary">{t("session.statsLater")}</p>
-      )}
+      ) : null}
     </div>
   );
 }

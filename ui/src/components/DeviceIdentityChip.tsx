@@ -73,7 +73,7 @@ function snapshot(): SharedDeviceState {
  * nobody is reading. The strip and the sentence are two carriers of the same
  * fact, deliberately: colour alone is unreadable to some people.
  */
-export function DeviceIdentityChip(): ReactNode {
+export function DeviceIdentityChip({ toolbar = false }: { toolbar?: boolean }): ReactNode {
   const { t } = useI18n();
   const view = useSupport();
   const [enabling, setEnabling] = useState(false);
@@ -164,7 +164,10 @@ export function DeviceIdentityChip(): ReactNode {
 
   return (
     <div
-      className="flex min-w-0 flex-wrap items-stretch rounded-md border border-subtle bg-inset/50"
+      className={classNames(
+        "flex min-w-0 flex-wrap items-stretch overflow-hidden rounded-md border border-subtle bg-inset/50",
+        toolbar && "max-w-full",
+      )}
       aria-busy={checking || undefined}
     >
       {/* The inline-start edge states the colour. It is the second carrier,
@@ -182,10 +185,11 @@ export function DeviceIdentityChip(): ReactNode {
         // somebody else, so it is the largest text in the header rather than a
         // label beside an icon. The vertical padding is what keeps the two
         // lines (digits, state) inside a 48-pixel bar without clipping.
-        className="group flex min-w-0 flex-col items-start gap-0.5 rounded-md bg-inset/40 px-4 py-1 text-start transition-colors hover:bg-inset"
+        className={classNames("group flex min-w-0 flex-col items-start gap-0.5 bg-inset/40 py-1 text-start transition-colors hover:bg-inset",
+          toolbar ? "px-2.5" : "px-4")}
       >
-        <span className="flex items-center gap-2.5">
-          <IconMonitor size={18} className="shrink-0 text-accent" />
+        <span className={classNames("flex items-center", toolbar ? "gap-1.5" : "gap-2.5")}>
+          <IconMonitor size={toolbar ? 14 : 18} className="shrink-0 text-accent" />
           {/*
             The spaces between the groups are bidi neutrals: in an Arabic
             paragraph "123 456 789" would be laid out right to left. The run is
@@ -196,21 +200,22 @@ export function DeviceIdentityChip(): ReactNode {
           <span
             dir="ltr"
             style={{ unicodeBidi: "isolate" }}
-            className="mono shrink-0 whitespace-nowrap text-2xl font-extrabold leading-none tabular-nums tracking-[0.04em] text-primary"
+            className={classNames("mono shrink-0 whitespace-nowrap font-extrabold leading-none tabular-nums tracking-[0.04em] text-primary",
+              toolbar ? "text-base" : "text-2xl")}
           >
             {groupDigits(identity.number)}
           </span>
           {copied ? (
-            <IconCheck size={18} className="shrink-0 text-success" />
+            <IconCheck size={toolbar ? 14 : 18} className="shrink-0 text-success" />
           ) : (
             <IconClipboard
-              size={18}
+              size={toolbar ? 14 : 18}
               className="shrink-0 text-tertiary group-hover:text-primary"
             />
           )}
         </span>
         <span
-          className="max-w-[22rem] text-xs text-secondary"
+          className={toolbar ? "w-full max-w-40 truncate text-xs text-secondary" : "max-w-[22rem] text-xs text-secondary"}
           title={sentence}
         >
           {sentence}

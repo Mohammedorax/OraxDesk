@@ -46,10 +46,10 @@ async fn main() -> anyhow::Result<()> {
             }
             event = session.events.recv() => match event {
                 Some(Event::Status(s)) => println!("{:.1}s status: {s}", started.elapsed().as_secs_f32()),
-                Some(Event::Connected { peer, control }) => {
+                Some(Event::Connected { peer, control, .. }) => {
                     println!("{:.1}s CONNECTED peer={peer} control={control}", started.elapsed().as_secs_f32());
-                    let route = session.connectivity.borrow().route;
-                    println!("{:.1}s route: {route:?}", started.elapsed().as_secs_f32());
+                    let metrics = session.connectivity.borrow().clone();
+                    println!("{:.1}s route: {:?} RTT: {:?}", started.elapsed().as_secs_f32(), metrics.route, metrics.rtt);
                 }
                 Some(Event::Finished(result)) => {
                     println!("{:.1}s FINISHED: {result:?}", started.elapsed().as_secs_f32());
