@@ -120,8 +120,20 @@ impl Desktop for NativeDesktop {
     }
 
     fn set_clipboard(&mut self, text: String) -> bool {
-        self.clipboard_device()
-            .is_some_and(|clipboard| clipboard.set_text(text).is_ok())
+        let Some(clipboard) = self.clipboard_device() else {
+            return false;
+        };
+        let mut result = clipboard.set_text(text.as_str());
+        // A Windows application can briefly hold the clipboard open.
+        // Finish the write before the desktop loop processes the paste keys.
+        for _ in 0..4 {
+            if !matches!(result, Err(arboard::Error::ClipboardOccupied)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            result = clipboard.set_text(text.as_str());
+        }
+        result.is_ok()
     }
 
     fn stop_clipboard(&mut self) {

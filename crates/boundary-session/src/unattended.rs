@@ -80,6 +80,8 @@ pub struct Access {
     /// Argon2id, as `salt$hash` in hex. Never the password itself.
     #[serde(default)]
     password: Option<String>,
+    #[serde(default)]
+    password_full_access: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Helper {
@@ -183,11 +185,8 @@ impl Access {
     }
     /// Set the unattended password, or remove it with `None`.
     pub fn set_password(&mut self, password: Option<&str>) -> Result<()> {
-        let Some(password) = password else {
-            self.password = None;
-            return Ok(());
-        };
-        self.password = Some(Self::hash_password(password)?);
+        let stored = password.map(Self::hash_password).transpose()?;
+        self.apply_password_hash(stored, false);
         Ok(())
     }
     /// The stored form of a password: `salt$hash`, both hex.
@@ -213,8 +212,12 @@ impl Access {
     /// Only the password is touched. Everything else in the access list is
     /// whatever it is at the moment this is called, so a helper removed while
     /// the derivation was running stays removed.
-    pub fn apply_password_hash(&mut self, stored: Option<String>) {
+    pub fn apply_password_hash(&mut self, stored: Option<String>, full_access: bool) {
+        self.password_full_access = stored.is_some() && full_access;
         self.password = stored;
+    }
+    pub fn password_full_access(&self) -> bool {
+        self.has_password() && self.password_full_access
     }
     pub fn has_password(&self) -> bool {
         self.password.is_some()
@@ -677,9 +680,8 @@ async fn ask(
 }
 
 /// Let a helper in, and with what, or say why not: whether it may control,
-/// and whether its tools may run commands and copy files. A password never
-/// grants the second; only a paired helper's own entry, or the person at the
-/// computer, can.
+/// and whether it has additional permissions. A password gets those permissions
+/// only when the owner opted in while setting it.
 async fn authorize(
     access: &Access,
     peer: &str,
@@ -690,8 +692,11 @@ async fn authorize(
     if !access.enabled {
         return Refuse("Unattended access is switched off on that computer".into());
     }
-    if let Some(helper) = access.helper(peer) {
-        return Grant(helper.control, helper.grants());
+    let full_access = access.password_full_access();
+    if !(full_access && password.is_some()) {
+        if let Some(helper) = access.helper(peer) {
+            return Grant(helper.control, helper.grants());
+        }
     }
     match password {
         Some(password) if access.has_password() => {
@@ -708,7 +713,17 @@ async fn authorize(
                 .await
                 .unwrap_or(false);
             if matches {
-                Grant(true, Grants::default())
+                let grants = if full_access {
+                    Grants {
+                        tools: true,
+                        files: true,
+                        clipboard: true,
+                        audio: true,
+                    }
+                } else {
+                    Grants::default()
+                };
+                Grant(true, grants)
             } else {
                 throttle.failed(peer);
                 // A wrong guess costs the guesser time as well as an attempt.
@@ -988,6 +1003,50 @@ mod throttle_tests {
         let reloaded: Helper = serde_json::from_value(saved).unwrap();
         assert!(reloaded.grants().tools);
         assert!(!reloaded.grants().files);
+    }
+
+    #[tokio::test]
+    async fn full_access_code_is_opt_in_and_removal_stops_new_code_sign_ins() {
+        let mut access = Access::default();
+        access.enabled = true;
+        let password = "the-test-access-code";
+        access.set_password(Some(password)).unwrap();
+        let mut throttle = Throttle::default();
+        assert!(matches!(
+            authorize(&access, "guest", Some(password), &mut throttle).await,
+            Decision::Grant(true, grants) if grants == Grants::default()
+        ));
+        let stored = access.password.clone();
+        access.apply_password_hash(stored, true);
+        let mut access: Access =
+            serde_json::from_str(&serde_json::to_string(&access).unwrap()).unwrap();
+        assert!(matches!(
+            authorize(&access, "guest", None, &mut throttle).await,
+            Decision::Ask
+        ));
+        assert!(matches!(
+            authorize(&access, "guest", Some("wrong"), &mut throttle).await,
+            Decision::Refuse(_)
+        ));
+        assert!(matches!(
+            authorize(&access, "guest", Some(password), &mut throttle).await,
+            Decision::Grant(
+                true,
+                Grants {
+                    tools: true,
+                    files: true,
+                    clipboard: true,
+                    audio: true
+                }
+            )
+        ));
+        assert!(access.helpers.is_empty());
+        access.apply_password_hash(None, true);
+        assert!(!access.password_full_access());
+        assert!(matches!(
+            authorize(&access, "guest", Some(password), &mut throttle).await,
+            Decision::Ask
+        ));
     }
 
     #[test]

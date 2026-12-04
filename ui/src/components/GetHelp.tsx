@@ -471,6 +471,7 @@ function UnattendedSettings({ view, run }: { view: SupportView; run: Run }): Rea
   const issue = unattendedIssue(u);
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
+  const [fullAccess, setFullAccess] = useState(u.passwordFullAccess ?? false);
   const [local, setLocal] = useState("");
   const setNewPassword = () => {
     setLocal("");
@@ -483,7 +484,7 @@ function UnattendedSettings({ view, run }: { view: SupportView; run: Run }): Rea
     // refused threw away a password the person could not see and could not
     // write down again.
     run(() =>
-      support.setPassword(password).then(() => {
+      support.setPassword(password, fullAccess).then(() => {
         setPassword("");
         setConfirm("");
       }),
@@ -544,7 +545,14 @@ function UnattendedSettings({ view, run }: { view: SupportView; run: Run }): Rea
         </ul>
       )}
       <p className="mt-2 text-xs text-secondary">{t("gethelp.unattendedPassword")}</p>
-      <p className="text-xs text-secondary">{t("gethelp.unattendedPasswordHint", { min: u.minPassword })}</p>
+      <p className="text-xs text-secondary">{t("gethelp.unattendedPasswordHint", { min: fullAccess ? 16 : u.minPassword })}</p>
+      <label className="flex items-start gap-2 text-sm">
+        <input type="checkbox" checked={fullAccess} onChange={(event) => setFullAccess(event.target.checked)} />
+        <span>{t("gethelp.fullAccessCode")}</span>
+      </label>
+      {fullAccess || u.passwordFullAccess ? (
+        <p className="text-xs text-secondary">{t(u.passwordFullAccess ? "gethelp.fullAccessCodeActive" : "gethelp.fullAccessCodeHint")}</p>
+      ) : null}
       <div className="flex flex-wrap gap-2">
         <input
           type="password"
@@ -568,7 +576,7 @@ function UnattendedSettings({ view, run }: { view: SupportView; run: Run }): Rea
           // Both boxes, not just the first: a password that was typed once
           // and never repeated is not a password anybody can set, and the
           // button said it was ready.
-          disabled={password === "" || confirm === ""}
+          disabled={Array.from(password).length < (fullAccess ? 16 : u.minPassword) || confirm === ""}
           onClick={setNewPassword}
         >
           {t("gethelp.setPassword")}

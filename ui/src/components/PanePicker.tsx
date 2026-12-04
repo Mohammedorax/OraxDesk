@@ -19,7 +19,7 @@ import { useHosts } from "../state/HostsContext";
 import { useTabs } from "../state/TabsContext";
 import { useToasts } from "../state/ToastContext";
 import { hostProtocol, protocolName, type ProtocolKind } from "../lib/types";
-import { inTauri, openSessionWindow, safeInvoke } from "../lib/tauri";
+import { inTauri, openSessionWindow } from "../lib/tauri";
 import { addressErrorText, parseConnectTarget, presetProtocol } from "../lib/address";
 import { useT } from "../lib/i18n";
 import { diagnoseStartFailure } from "../lib/diagnose";
@@ -143,7 +143,6 @@ export function PanePicker({
           },
           { tabId, paneId },
         );
-        void safeInvoke("touch_connected", { hostId: profileId }, null);
       }
     } catch (err) {
       const { key, args } = diagnoseStartFailure(err);

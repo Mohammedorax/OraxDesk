@@ -681,6 +681,7 @@ export function useSession(
           address: params.address,
           port: params.port,
           protocol: params.protocol,
+          displayName: params.name,
           // Retrying after a rejected password must not replay it, ask.
           ignoreStoredCredentials: repromptRef.current,
           // Answers a previous ssh-host-key-prompt outcome, once.

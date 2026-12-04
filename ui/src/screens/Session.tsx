@@ -312,6 +312,8 @@ function SessionView({
    */
   const painted = !embedded || onScreenProp;
   const owns = !embedded || focusedProp;
+  const ownsKeyboardRef = useRef(owns);
+  ownsKeyboardRef.current = owns;
 
   /**
    * The pane's box, pinned to its numbers rather than to the object carrying
@@ -649,9 +651,14 @@ function SessionView({
         // An explicit paste must never be deduped away.
         const outcome = await pushClipboardRef.current(true);
         if (outcome === "unreadable") {
-          push("warning", t(isBoundary && sessionRef.current.boundaryFiles
-            ? "session.clipboardFileHint"
-            : "session.clipboardUnreadable"));
+          if (isBoundary && sessionRef.current.boundaryFiles) {
+            push("info", t("session.clipboardFileHint"), {
+              label: t("session.fileTransfer"),
+              run: () => setFilesOpen(true),
+            });
+          } else {
+            push("warning", t("session.clipboardUnreadable"));
+          }
         }
         return outcome === "sent" || outcome === "unchanged";
       },
@@ -1424,19 +1431,16 @@ function SessionView({
   const warnedAboutClipboardSize = useRef(false);
   const pushClipboard = useCallback(
     async (force: boolean): Promise<"sent" | "unchanged" | "unreadable" | "failed"> => {
-      if (isBoundary && !session.boundaryClipboard) {
+      if (!ownsKeyboardRef.current || sessionRef.current.state.state !== "connected") return "failed";
+      if (isBoundary && !sessionRef.current.boundaryClipboard) {
         warnedAboutClipboardSize.current = false;
         if (force) push("warning", t("session.clipboardNeedsPermission"));
         return force ? "failed" : "unchanged";
       }
       const text = await readClipboard();
-      if (text === null) return "unreadable";
-      if (force && text.length === 0) {
-        push("warning", t(isBoundary && session.boundaryFiles
-          ? "session.clipboardFileHint"
-          : "session.clipboardNoText"));
-        return "failed";
-      }
+      if (!ownsKeyboardRef.current || sessionRef.current.state.state !== "connected"
+        || (isBoundary && !sessionRef.current.boundaryClipboard)) return "failed";
+      if (text === null || text.length === 0) return force ? "unreadable" : "unchanged";
       if (isBoundary && (text.length > 8192
         || new TextEncoder().encode(JSON.stringify({ Clipboard: text })).length > 8192)) {
         if (force || !warnedAboutClipboardSize.current) push("warning", t("session.clipboardTooLong"));
@@ -1492,10 +1496,10 @@ function SessionView({
     if (clipboardReady) clipboardEcho.connected();
   }, [clipboardReady, clipboardEcho]);
   useEffect(() => {
-    if (!clipboardReady || !owns || isBoundary) return;
+    if (!clipboardReady || !owns || (isBoundary && !session.boundaryClipboard)) return;
     const sync = (): void => {
       if (!readBoolPref(PREF_CLIPBOARD_AUTO, true)) return;
-      if (!readBoolPref(PREF_CLIPBOARD_ON_FOCUS, true)) return;
+      if (!document.hasFocus() || !readBoolPref(PREF_CLIPBOARD_ON_FOCUS, true)) return;
       void pushClipboardRef.current(false);
     };
     // Connecting, or switching to this tab, counts as arriving: whatever was
@@ -1503,7 +1507,7 @@ function SessionView({
     sync();
     window.addEventListener("focus", sync);
     return () => window.removeEventListener("focus", sync);
-  }, [clipboardReady, owns, isBoundary]);
+  }, [clipboardReady, owns, isBoundary, session.boundaryClipboard]);
 
   // The library can delete the machine under a live session. The window keeps
   // running (it captured the address at connect time), but the person must
@@ -2039,9 +2043,14 @@ function SessionView({
   const clipboardSend = useCallback(async (): Promise<void> => {
     const outcome = await pushClipboard(true);
     if (outcome === "unreadable") {
-      push("warning", t(isBoundary && session.boundaryFiles
-        ? "session.clipboardFileHint"
-        : "session.clipboardUnreadable"));
+      if (isBoundary && session.boundaryFiles) {
+        push("info", t("session.clipboardFileHint"), {
+          label: t("session.fileTransfer"),
+          run: () => setFilesOpen(true),
+        });
+      } else {
+        push("warning", t("session.clipboardUnreadable"));
+      }
       return;
     }
     if (outcome === "sent") push("success", t("session.clipboardSent"));

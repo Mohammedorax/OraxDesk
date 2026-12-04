@@ -8,6 +8,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 For releases below 1.0, minor releases could contain breaking changes
 to stored data and to the IPC contract between the Rust core and the frontend.
 
+## 1.3.1 — 2026-12-05
+
+- Sync local text to a permitted remote session when returning to it, and retry clipboard writes when the OS clipboard is busy.
+- Record successful connections under Recents, including unsaved endpoints.
+- Let device owners explicitly grant full session permissions to holders of an unattended access code.
+
 ## 1.3.0 — 2026-12-04
 
 - Publish a single stable desktop release under the OraxDesk 1.3 name.

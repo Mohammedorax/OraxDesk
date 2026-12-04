@@ -1229,3 +1229,43 @@ fn no_secrets_in_db_file() {
         .any(|w| w == b"CORP.EXAMPLE"));
     let _ = secret;
 }
+
+#[test]
+fn recent_connections_are_persistent_and_separate_from_saved_hosts() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(Some(directory.path().to_owned())).unwrap();
+    let record = |id: &str, address: Option<&str>, protocol| crate::RecentConnection {
+        id: id.into(),
+        name: "Work device".into(),
+        address: address.map(str::to_owned),
+        port: 0,
+        protocol,
+        connected_at: 123,
+    };
+    for (id, address, protocol) in [
+        ("old", Some("MACHINE."), ProtocolKind::Boundary),
+        ("new", Some("machine"), ProtocolKind::Boundary),
+        ("manual", Some("machine"), ProtocolKind::Vnc),
+        ("invited", None, ProtocolKind::Boundary),
+    ] {
+        store
+            .record_recent_connection(record(id, address, protocol))
+            .unwrap();
+    }
+    assert!(store.list_hosts().unwrap().is_empty());
+    drop(store);
+    let reopened = Store::open(Some(directory.path().to_owned())).unwrap();
+    let raw = reopened
+        .get_setting("library.recent_connections")
+        .unwrap()
+        .unwrap();
+    let recent: Vec<crate::RecentConnection> = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        recent
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        ["invited", "manual", "new"]
+    );
+    assert!(recent[0].address.is_none());
+}

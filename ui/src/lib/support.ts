@@ -88,6 +88,7 @@ export interface SupportView {
     autostartAvailable?: boolean;
     helpers: PairedHelper[];
     hasPassword: boolean;
+    passwordFullAccess?: boolean;
     minPassword: number;
     message: string;
     error: boolean;
@@ -178,7 +179,8 @@ export const support = {
   setHelper: (id: string, control: boolean, grants: BoundaryGrants) =>
     mustInvoke("support_set_helper", { id, control, tools: grants.tools, grants }),
   removeHelper: (id: string) => mustInvoke("support_remove_helper", { id }),
-  setPassword: (password: string | null) => mustInvoke("support_set_password", { password }),
+  setPassword: (password: string | null, fullAccess = false) =>
+    mustInvoke("support_set_password", { password, fullAccess }),
   setAutostart: (enabled: boolean) => mustInvoke("support_set_autostart", { enabled }),
   endUnattended: (id: number) => mustInvoke("support_end_unattended", { id }),
   stopUnattendedTools: (id: number, permission?: keyof BoundaryGrants) => mustInvoke("support_stop_unattended_tools", { id, permission }),

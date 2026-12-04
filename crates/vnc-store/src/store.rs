@@ -911,6 +911,44 @@ impl Store {
         Ok(entries)
     }
 
+    /// Keep the ad-hoc connection list separate from saved hosts and credentials.
+    pub fn record_recent_connection(&self, entry: crate::RecentConnection) -> Result<()> {
+        const KEY: &str = "library.recent_connections";
+        const LIMIT: usize = 50;
+        self.ensure_writable()?;
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let saved: Option<String> = tx
+            .query_row("SELECT value FROM settings WHERE key = ?1", [KEY], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        let mut entries: Vec<crate::RecentConnection> = saved
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
+            .unwrap_or_default();
+        let address = entry.address.as_deref().map(normalize_address);
+        entries.retain(|other| {
+            other.id != entry.id
+                && (address.is_none()
+                    || (
+                        other.protocol,
+                        other.address.as_deref().map(normalize_address).as_deref(),
+                        other.port,
+                    ) != (entry.protocol, address.as_deref(), entry.port))
+        });
+        entries.insert(0, entry);
+        entries.truncate(LIMIT);
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![KEY, serde_json::to_string(&entries)?],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     // ---- settings (simple KV) ------------------------------------------
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {

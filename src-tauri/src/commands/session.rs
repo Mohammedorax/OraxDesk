@@ -609,6 +609,7 @@ struct SessionEndpoint {
     address: String,
     port: u16,
     protocol: ProtocolKind,
+    display_name: Option<String>,
 }
 
 /// The "this machine is opening" claim, released when it goes out of scope.
@@ -865,6 +866,62 @@ mod event_budget_tests {
     }
 }
 
+fn record_successful_connection(
+    app: &AppHandle,
+    store: &Arc<vnc_store::Store>,
+    session_id: &str,
+    endpoint: &SessionEndpoint,
+) {
+    let app = app.clone();
+    let store = store.clone();
+    let profile = endpoint.profile_id.clone();
+    let attended =
+        endpoint.protocol == ProtocolKind::Boundary && endpoint.address.starts_with("boundary-");
+    let recent = vnc_store::RecentConnection {
+        id: session_id.to_owned(),
+        name: if attended {
+            String::new()
+        } else {
+            endpoint
+                .display_name
+                .clone()
+                .unwrap_or_else(|| endpoint.address.clone())
+        },
+        address: (!attended).then(|| endpoint.address.clone()),
+        port: endpoint.port,
+        protocol: endpoint.protocol,
+        connected_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64,
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = (|| {
+            if let Some(profile) = profile {
+                return store.touch_connected(&profile);
+            }
+            if let Some(address) = recent.address.as_deref() {
+                if let Some(host) =
+                    store.find_host_by_address(recent.protocol, address, recent.port)?
+                {
+                    return store.touch_connected(&host.id);
+                }
+            }
+            store.record_recent_connection(recent)
+        })();
+        match result {
+            Ok(()) => {
+                let _ = app.emit(
+                    SESSIONS_EVENT,
+                    serde_json::json!({ "type": "connection-recorded" }),
+                );
+                crate::tray::refresh(&app);
+            }
+            Err(error) => tracing::warn!("could not record the successful connection: {error}"),
+        }
+    });
+}
+
 /// Forward a session's events, retiring the registry entry when the terminal
 /// state passes through, and finishing whatever is left when the event stream
 /// ends.
@@ -904,6 +961,7 @@ fn forward_events(
         // farewell — or worse, take out a REPLACEMENT that registered the
         // same id in the meantime.
         let mut retired = false;
+        let mut history_recorded = false;
         loop {
             let Some(event) = rx.recv().await else {
                 // The session task has ended and dropped its sender.
@@ -986,6 +1044,10 @@ fn forward_events(
                 _ => {}
             }
             if let SessionEvent::StateChanged(state) = &event {
+                if matches!(state, SessionState::Connected) && !history_recorded {
+                    history_recorded = true;
+                    record_successful_connection(&app, &creds_ctx.store, &session_id, &endpoint);
+                }
                 settle_pending_credentials(
                     &app,
                     &creds_ctx,
@@ -1507,6 +1569,7 @@ pub async fn connect_session(
     viewport_height: Option<u16>,
     audio_muted: Option<bool>,
     boundary_password: Option<String>,
+    display_name: Option<String>,
     on_event: Channel<InvokeResponseBody>,
 ) -> Result<SessionConnectOutcome, String> {
     let id = match session_id {
@@ -1955,6 +2018,7 @@ pub async fn connect_session(
             address,
             port,
             protocol: kind,
+            display_name: display_name.filter(|name| !name.is_empty()),
         },
         facts,
         event_rx,

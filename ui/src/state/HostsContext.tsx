@@ -8,7 +8,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { blankHostProfile, type HostGroup, type HostProfile, type HostTag } from "../lib/types";
+import { blankHostProfile, type HostGroup, type HostProfile, type HostTag, type ProtocolKind } from "../lib/types";
 import { inTauri, mustInvoke, safeInvoke, safeListen } from "../lib/tauri";
 import {
   MOCK_GROUPS,
@@ -76,8 +76,18 @@ interface SessionsEvent {
   type?: string;
 }
 
+export interface RecentConnection {
+  id: string;
+  name: string;
+  address: string | null;
+  port: number;
+  protocol: ProtocolKind;
+  connectedAt: number;
+}
+
 interface HostsContextValue {
   hosts: HostProfile[];
+  recentConnections: RecentConnection[];
   groups: HostGroup[];
   tags: HostTag[];
   loading: boolean;
@@ -130,6 +140,7 @@ function revokeThumb(url: string | null | undefined): void {
 
 export function HostsProvider({ children }: { children: ReactNode }): ReactNode {
   const mock = useMockData();
+  const [recentConnections, setRecentConnections] = useState<RecentConnection[]>([]);
   const [hosts, setHosts] = useState<HostProfile[]>([]);
   const [groups, setGroups] = useState<HostGroup[]>([]);
   const [tags, setTags] = useState<HostTag[]>([]);
@@ -309,10 +320,11 @@ export function HostsProvider({ children }: { children: ReactNode }): ReactNode 
       // true, so a single failed `list_hosts` replaced every host with
       // nothing and the user was shown an empty library with no way to tell
       // that from having deleted them all.
-      const [h, g, t] = await Promise.all([
+      const [h, g, t, recent] = await Promise.all([
         safeInvoke<HostProfile[] | null>("list_hosts", undefined, null),
         safeInvoke<HostGroup[] | null>("list_groups", undefined, null),
         safeInvoke<HostTag[] | null>("list_tags", undefined, null),
+        safeInvoke<string | null>("get_app_setting", { key: "library.recent_connections" }, null),
       ]);
       // A read that lost the race is not the answer any more.
       if (generation !== libraryGeneration.current) return;
@@ -326,6 +338,14 @@ export function HostsProvider({ children }: { children: ReactNode }): ReactNode 
       }
       setGroups((prev) => (Array.isArray(g) ? g : prev));
       setTags((prev) => (Array.isArray(t) ? t : prev));
+      if (recent !== null) {
+        try {
+          const records: unknown = JSON.parse(recent);
+          if (Array.isArray(records)) setRecentConnections(records);
+        } catch (error) {
+          console.warn("[library] could not read recent connections", error);
+        }
+      }
       setLoading(false);
     },
     [mock, revalidateThumbnails],
@@ -659,7 +679,7 @@ export function HostsProvider({ children }: { children: ReactNode }): ReactNode 
     let unlisten: (() => void) | undefined;
     let cancelled = false;
     void safeListen<SessionsEvent>(SESSIONS_EVENT, (ev) => {
-      if (cancelled || ev?.type !== "host-adopted") return;
+      if (cancelled || (ev?.type !== "host-adopted" && ev?.type !== "connection-recorded")) return;
       void refresh();
     }).then((fn) => {
       if (cancelled) fn();
@@ -685,13 +705,13 @@ export function HostsProvider({ children }: { children: ReactNode }): ReactNode 
 
   const value = useMemo(
     () => ({
-      hosts, groups, tags, loading, loadFailed, refresh, reload, saveHost, deleteHost, saveGroup,
+      hosts, recentConnections, groups, tags, loading, loadFailed, refresh, reload, saveHost, deleteHost, saveGroup,
       deleteGroup, saveTag, deleteTag, setHostsGroup, addTagToHosts,
       removeTagFromHosts, savePassword, deletePassword,
       wakeHost, toggleFavorite, thumbnailUrl, requestThumbnail, refreshThumbnail,
     }),
     [
-      hosts, groups, tags, loading, loadFailed, refresh, reload, saveHost, deleteHost, saveGroup,
+      hosts, recentConnections, groups, tags, loading, loadFailed, refresh, reload, saveHost, deleteHost, saveGroup,
       deleteGroup, saveTag, deleteTag, setHostsGroup, addTagToHosts,
       removeTagFromHosts, savePassword, deletePassword,
       wakeHost, toggleFavorite, thumbnailUrl, requestThumbnail, refreshThumbnail,

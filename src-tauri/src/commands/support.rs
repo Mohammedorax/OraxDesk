@@ -245,6 +245,7 @@ struct UnattendedView {
     autostart_available: bool,
     helpers: Vec<unattended::Helper>,
     has_password: bool,
+    password_full_access: bool,
     min_password: usize,
     message: String,
     error: bool,
@@ -900,6 +901,7 @@ impl Model {
                 autostart_available: self.autostart_available,
                 helpers: self.access.helpers.clone(),
                 has_password: self.access.has_password(),
+                password_full_access: self.access.password_full_access(),
                 min_password: MIN_PASSWORD,
                 message: self.message.clone(),
                 error: self.message_error,
@@ -1223,6 +1225,7 @@ pub async fn support_set_password(
     app: AppHandle,
     support: Shared<'_>,
     password: Option<String>,
+    full_access: Option<bool>,
 ) -> Result<(), String> {
     // Argon2 takes a moment, so it runs off the runtime's worker. Only the
     // DERIVED HASH comes back.
@@ -1235,6 +1238,14 @@ pub async fn support_set_password(
     // persisted it, so the computer kept accepting a helper the person had
     // just taken access away from.
     let removing = password.is_none();
+    let full_access = full_access.unwrap_or(false);
+    if full_access
+        && password
+            .as_deref()
+            .is_some_and(|value| value.chars().count() < 16)
+    {
+        return Err("Use at least 16 characters for a full-access code".into());
+    }
     let stored = match password {
         None => None,
         Some(password) => Some(
@@ -1247,8 +1258,12 @@ pub async fn support_set_password(
         ),
     };
     support.act(&app, |m| {
-        m.access.apply_password_hash(stored);
-        m.save()?;
+        let mut updated = m.access.clone();
+        updated.apply_password_hash(stored, full_access);
+        updated
+            .save(&m.access_path)
+            .map_err(|error| format!("{error:#}"))?;
+        m.access = updated;
         m.say(if removing {
             "Unattended password removed"
         } else {

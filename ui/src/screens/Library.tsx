@@ -164,7 +164,7 @@ export function Library({
   autoAddDiscoveredId?: string | null;
   onAutoAddHandled?: () => void;
 }): ReactNode {
-  const { hosts, groups, tags, loading, loadFailed, saveHost, deleteHost, saveGroup, saveTag, setHostsGroup, addTagToHosts, removeTagFromHosts, wakeHost, toggleFavorite, refresh, reload, refreshThumbnail } = useHosts();
+  const { hosts, recentConnections, groups, tags, loading, loadFailed, saveHost, deleteHost, saveGroup, saveTag, setHostsGroup, addTagToHosts, removeTagFromHosts, wakeHost, toggleFavorite, refresh, reload, refreshThumbnail } = useHosts();
   const { discovered, startScan } = useDiscovery();
   const { settings, update } = useSettings();
   const {
@@ -174,7 +174,7 @@ export function Library({
   /** Is the library the pane on screen, or is a session tab in front of it? */
   const inFront = activeTabId === null;
   const { push } = useToasts();
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   function connectionError(error: unknown) {
     const { key, args } = diagnoseStartFailure(error);
     return t(key, args);
@@ -246,7 +246,6 @@ export function Library({
     async (
       options: OpenSessionOptions,
       label: string,
-      onConnected?: () => void,
       propagateError = false,
     ): Promise<void> => {
       const background = options.background === true;
@@ -296,7 +295,6 @@ export function Library({
         return;
       }
       mountSessionTab(outcome, background);
-      onConnected?.();
     },
     [tabbed, selectSession, mountSessionTab, hasTab, push, t],
   );
@@ -305,9 +303,7 @@ export function Library({
     (host: HostProfile, forceNew = false): void => {
       const protocol = hostProtocol(host);
       if (inTauri()) {
-        void openSession({ profileId: host.id, forceNew }, host.friendlyName, () => {
-          void safeInvoke("touch_connected", { hostId: host.id }, null);
-        });
+        void openSession({ profileId: host.id, forceNew }, host.friendlyName);
         return;
       }
       // Browser dev: no shell to resolve anything, so mount the mock session
@@ -528,7 +524,6 @@ export function Library({
               },
               { tabId, paneId },
             );
-            void safeInvoke("touch_connected", { hostId: host.id }, null);
           })
           .catch((err: unknown) => {
             push(
@@ -651,6 +646,18 @@ export function Library({
       normalizeArabicSearch(`${host.friendlyName} ${host.address} ${host.tags.map((id) => tagNames.get(id) ?? "").join(" ")}`).toLowerCase(),
     ]));
   }, [orderedHosts, tags]);
+
+  const savedRecentEndpoints = useMemo(() => new Set(hosts
+    .filter((host) => host.lastConnected !== null)
+    .map((host) => JSON.stringify([host.protocol, host.address.toLowerCase(), host.port]))), [hosts]);
+  const visibleRecentConnections = selection.kind === "recents"
+    ? recentConnections.filter((entry) =>
+      (entry.address === null
+        || !savedRecentEndpoints.has(JSON.stringify([entry.protocol, entry.address.toLowerCase(), entry.port])))
+      && matchesNormalizedSearch(searchQuery, normalizeArabicSearch(
+        [entry.address === null ? t("library.recentInvitation") : entry.name, entry.address ?? ""].join(" "),
+      ).toLowerCase()))
+    : [];
 
   const visibleHosts = useMemo((): HostProfile[] => {
     let list = orderedHosts;
@@ -1753,7 +1760,7 @@ export function Library({
             <HelpCenter
               mode={helpView}
               onModeChange={setHelpView}
-              openMachine={(options, title) => openSession(options, title, undefined, true)}
+              openMachine={(options, title) => openSession(options, title, true)}
               openInvitationTab={tabbed ? mountSessionTab : undefined}
               groups={groups}
               tags={tags}
@@ -1891,7 +1898,37 @@ export function Library({
                     </button>
                   </div>
                 ) : null}
-                {selection.kind !== "nearby" ? (
+                {visibleRecentConnections.length > 0 ? (
+                  <ul className="mb-3 divide-y divide-subtle rounded-lg border border-subtle">
+                    {visibleRecentConnections.map((entry) => (
+                      <li key={entry.id}>
+                        <button
+                          type="button"
+                          className="flex w-full items-center gap-3 px-3 py-2 text-start hover:bg-accent/10"
+                          onClick={() => entry.address === null
+                            ? setHelpView("overview")
+                            : connectAdHoc(entry.protocol, entry.address, entry.port, entry.name)}
+                        >
+                          <IconMonitor size={16} />
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate">
+                              {entry.address === null ? t("library.recentInvitation") : entry.name}
+                            </span>
+                            {entry.address !== null && entry.address !== entry.name ? (
+                              <bdi className="block truncate text-xs text-secondary" title={entry.address}>
+                                {entry.address}
+                              </bdi>
+                            ) : null}
+                          </span>
+                          <span className="shrink-0 text-xs text-secondary">
+                            {timeAgo(entry.connectedAt, t, lang)}
+                          </span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+                {selection.kind !== "nearby" && (visibleHosts.length > 0 || visibleRecentConnections.length === 0) ? (
                   visibleHosts.length === 0 && search.trim() ? (
                     <EmptyState
                       title={t("library.noMatch", { search: search.trim() })}
