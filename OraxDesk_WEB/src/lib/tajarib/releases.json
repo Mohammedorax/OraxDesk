@@ -1,6 +1,6 @@
 {
-  "tag": "0.31.16",
-  "version": "0.31.16",
+  "tag": "0.31.17",
+  "version": "0.31.17",
   "page": "https://github.com/Mohammedorax/OraxDesk/releases/latest",
   "source": "https://github.com/Mohammedorax/OraxDesk/archive/refs/heads/main.zip",
   "linuxPreview": null,
@@ -10,26 +10,26 @@
     "windows": {
       "portable": null,
       "nsis": {
-        "name": "OraxDesk_0.31.16_x64-setup.exe"
+        "name": "OraxDesk_0.31.17_x64-setup.exe"
       },
       "msi": {
-        "name": "OraxDesk_0.31.16_x64_en-US.msi"
+        "name": "OraxDesk_0.31.17_x64_en-US.msi"
       }
     },
     "macos": {
       "dmg": {
-        "name": "OraxDesk_0.31.16_universal.dmg"
+        "name": "OraxDesk_0.31.17_universal.dmg"
       }
     },
     "linux": {
       "deb": {
-        "name": "OraxDesk_0.31.16_amd64.deb"
+        "name": "OraxDesk_0.31.17_amd64.deb"
       },
       "rpm": {
-        "name": "OraxDesk-0.31.16-1.x86_64.rpm"
+        "name": "OraxDesk-0.31.17-1.x86_64.rpm"
       },
       "appImage": {
-        "name": "OraxDesk_0.31.16_amd64.AppImage"
+        "name": "OraxDesk_0.31.17_amd64.AppImage"
       }
     }
   }
