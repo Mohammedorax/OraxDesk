@@ -1,0 +1,146 @@
+name: Published OraxDesk 0.31.17 acceptance
+
+on:
+  push:
+    branches: [codex/platform-acceptance-03117]
+    paths: [.github/workflows/platform-acceptance-03117.yml]
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_URL: https://github.com/Mohammedorax/OraxDesk/releases/download
+  REGISTRY_HEALTH: https://orax-registry.oraxhome.workers.dev/healthz
+
+jobs:
+  fedora-rpm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Install the published RPM on Fedora and open its window
+        run: |
+          set -euo pipefail
+          rpm=OraxDesk-0.31.17-1.x86_64.rpm
+          curl --fail --silent --show-error --location --retry 3 -o "$rpm" "$RELEASE_URL/0.31.17/$rpm"
+          echo "e9f4f364e88a1c450c7ca5bd9ca05af47efce3a451c8c580247f96eb8866095d  $rpm" | sha256sum -c -
+          docker run --rm -i -e REGISTRY_HEALTH -v "$PWD/$rpm:/tmp/oraxdesk.rpm:ro" fedora:43 bash -se <<'FEDORA'
+          cat /etc/fedora-release
+          dnf -y --setopt=install_weak_deps=False install /tmp/oraxdesk.rpm xorg-x11-server-Xvfb xdotool dbus-daemon shadow-utils
+          rpm -q "$(rpm -qp --queryformat '%{NAME}' /tmp/oraxdesk.rpm)"
+          /usr/bin/dvv version | grep -F 'dvv 0.31.17,'
+          curl --fail --silent --show-error --max-time 15 --output /dev/null "$REGISTRY_HEALTH"
+          useradd -m tester
+          install -d -m 700 -o tester -g tester /tmp/orax-runtime
+          runuser -u tester -- env HOME=/home/tester XDG_RUNTIME_DIR=/tmp/orax-runtime DISPLAY=:91 GDK_BACKEND=x11 WEBKIT_DISABLE_DMABUF_RENDERER=1 dbus-run-session -- bash -se <<'USER'
+          Xvfb :91 -screen 0 1280x800x24 > /tmp/orax-xvfb.log 2>&1 &
+          xvfb=$!
+          for attempt in $(seq 1 15); do
+            xdotool getdisplaygeometry >/dev/null 2>&1 && break
+            sleep 1
+          done
+          /usr/bin/deskvncviewer > /tmp/orax-app.log 2>&1 &
+          app=$!
+          trap 'kill "$app" "$xvfb" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 60); do
+            if window=$(xdotool search --onlyvisible --name '^OraxDesk' 2>/dev/null | head -n 1) && test -n "$window"; then
+              xdotool getwindowname "$window"
+              kill -0 "$app"
+              echo 'ALT_PLATFORM_FEDORA_GUI=PASS'
+              exit 0
+            fi
+            kill -0 "$app" 2>/dev/null || break
+            sleep 1
+          done
+          cat /tmp/orax-app.log /tmp/orax-xvfb.log >&2
+          exit 1
+          USER
+          FEDORA
+
+  macos-intel:
+    runs-on: macos-15-intel
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Install the published DMG and start its Intel executable
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          work=$(mktemp -d)
+          cd "$work"
+          dmg=OraxDesk_0.31.17_universal.dmg
+          digest=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/0.31.17" --jq ".assets[] | select(.name == \"$dmg\") | .digest")
+          curl --fail --silent --show-error --location --retry 3 -o "$dmg" "$RELEASE_URL/0.31.17/$dmg"
+          test "$digest" = "sha256:$(shasum -a 256 "$dmg" | cut -d ' ' -f 1)"
+          mkdir mounted
+          hdiutil attach -readonly -nobrowse -mountpoint "$PWD/mounted" "$dmg"
+          trap 'hdiutil detach "$work/mounted" || true' EXIT
+          app="$HOME/Applications/OraxDesk.app"
+          mkdir -p "$HOME/Applications"
+          ditto mounted/OraxDesk.app "$app"
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = 0.31.17
+          executable=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Contents/Info.plist")
+          lipo "$app/Contents/MacOS/$executable" -verify_arch x86_64 arm64
+          lipo "$app/Contents/MacOS/dvv" -verify_arch x86_64 arm64
+          "$app/Contents/MacOS/dvv" version | grep -F 'dvv 0.31.17,'
+          curl --fail --silent --show-error --max-time 15 --output /dev/null "$REGISTRY_HEALTH"
+          open -n "$app"
+          for attempt in $(seq 1 30); do
+            if ps -axo command= | grep -F "$app/Contents/MacOS/$executable" | grep -v '[g]rep'; then
+              sleep 5
+              ps -axo command= | grep -F "$app/Contents/MacOS/$executable" | grep -v '[g]rep'
+              echo 'ALT_PLATFORM_MAC_INTEL_PROCESS=PASS'
+              exit 0
+            fi
+            sleep 1
+          done
+          exit 1
+
+  windows-upgrade:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - name: Upgrade from 0.31.11 and launch using the installed Start shortcut
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP 'OraxDesk acceptance'
+          New-Item -ItemType Directory -Path $work | Out-Null
+          function Install-OraxRelease([string] $version) {
+            $name = "OraxDesk_${version}_x64_en-US.msi"
+            $package = Join-Path $work $name
+            Invoke-WebRequest "$env:RELEASE_URL/$version/$name" -OutFile $package
+            if ($version -eq '0.31.17') {
+              $expected = 'a48db7dbd798f6234fdede3d6dd4cc38cca597521a1a53ef014257addf024a01'
+              if ((Get-FileHash -LiteralPath $package).Hash -ne $expected) { throw 'MSI digest mismatch' }
+            }
+            $log = Join-Path $work "$version-msi.log"
+            $arguments = '/i "{0}" /qn REBOOT=ReallySuppress /L*V "{1}"' -f $package, $log
+            $process = Start-Process -FilePath msiexec.exe -ArgumentList $arguments -Wait -PassThru
+            if ($process.ExitCode -ne 0) {
+              Get-Content -LiteralPath $log -Tail 75
+              throw "Windows Installer exit code $($process.ExitCode)"
+            }
+          }
+          function Get-OraxUninstallEntry {
+            Get-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*,HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\* -ErrorAction SilentlyContinue |
+              Where-Object DisplayName -eq OraxDesk
+          }
+          Install-OraxRelease '0.31.11'
+          if ((Get-OraxUninstallEntry).DisplayVersion -ne '0.31.11') { throw 'Baseline missing' }
+          Install-OraxRelease '0.31.17'
+          $installed = @(Get-OraxUninstallEntry)
+          if ($installed.Count -ne 1 -or $installed[0].DisplayVersion -ne '0.31.17') { throw 'Upgrade did not replace the old installation' }
+          $shortcut = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'OraxDesk\OraxDesk.lnk'
+          $target = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).TargetPath
+          if ((Get-Item -LiteralPath $target).VersionInfo.ProductVersion -ne '0.31.17') { throw 'Start shortcut does not point to 0.31.17' }
+          Start-Process -FilePath $shortcut
+          for ($attempt = 0; $attempt -lt 30; $attempt++) {
+            $running = Get-Process deskvncviewer -ErrorAction SilentlyContinue | Where-Object Path -eq $target
+            if ($running | Where-Object MainWindowHandle -ne 0) {
+              Write-Output 'ALT_PLATFORM_WINDOWS_START_MENU=PASS'
+              exit 0
+            }
+            Start-Sleep -Seconds 1
+          }
+          throw 'The installed executable did not open its main window'
