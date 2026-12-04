@@ -84,7 +84,7 @@ jobs:
           install guidance and checksums.
 
           **macOS** signing and notarization depend on the release configuration.
-          **Windows** is signed by Open Source Developer Godwin Josh (Certum). A new certificate may still get one SmartScreen prompt until it builds reputation: choose **More info** then **Run anyway**.
+          **Windows** Authenticode signing depends on the release configuration.
           **Linux** packages are unsigned.
 
           **OraxDesk Support** is also attached, for macOS, Windows and Linux,
@@ -742,19 +742,38 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          work="$(mktemp -d)"
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
-            --json assets --jq '.assets[].name' | tee /tmp/assets.txt
+            --json assets --jq '.assets[] | select(.state == "uploaded" and .size > 0) | .name' | tee "$work/assets.txt"
 
           # Name the platforms rather than counting files, so a partial upload
           # is caught here instead of by whoever downloads the gap.
           missing=0
-          for want in 'OraxDesk-Support-macOS.zip' 'OraxDesk-Support-Windows.zip' 'OraxDesk-Support-Linux-x86_64.tar.gz' '.dmg' '.msi' '-setup.exe' '.deb' '.rpm' '.AppImage'; do
-            if ! grep -qF "$want" /tmp/assets.txt; then
+          version="${TAG#v}"
+          for want in 'OraxDesk-Support-macOS.zip' 'OraxDesk-Support-Windows.zip' 'OraxDesk-Support-Linux-x86_64.tar.gz' \
+            "OraxDesk_${version}_universal.dmg" "OraxDesk_${version}_x64_en-US.msi" "OraxDesk_${version}_x64-setup.exe" \
+            "OraxDesk_${version}_amd64.deb" "OraxDesk-${version}-1.x86_64.rpm" "OraxDesk_${version}_amd64.AppImage" 'latest.json'; do
+            if ! grep -qxF "$want" "$work/assets.txt"; then
               echo "::error::release $TAG is missing an asset matching '$want'"
               missing=1
             fi
           done
           [ "$missing" = 0 ] || exit 1
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern latest.json --pattern '*.sig' --dir "$work"
+          prefix="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/"
+          jq -e --arg version "$version" --arg prefix "$prefix" '
+            (.version | ltrimstr("v")) == $version and
+            (.platforms | has("windows-x86_64") and has("darwin-x86_64")
+                        and has("darwin-aarch64") and has("linux-x86_64")) and
+            all(.platforms[]; (.url | startswith($prefix)) and (.signature | type == "string" and length > 0))
+          ' "$work/latest.json"
+          while IFS= read -r url; do
+            asset="${url#"$prefix"}"
+            grep -qxF "$asset" "$work/assets.txt"
+            grep -qxF "$asset.sig" "$work/assets.txt"
+            jq -e --arg url "$url" --arg signature "$(cat "$work/$asset.sig")" \
+              'all(.platforms[] | select(.url == $url); .signature == $signature)' "$work/latest.json"
+          done < <(jq -r '.platforms[].url' "$work/latest.json" | sort -u)
 
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
           echo "Published $TAG"

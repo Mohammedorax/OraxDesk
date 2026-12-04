@@ -70,7 +70,7 @@ Get-FileHash -Algorithm SHA256 .\OraxDesk_<version>_x64-setup.exe
 
 ## Linux
 
-The 0.31.11 packages are built on Ubuntu 24.04 x64 with PipeWire 1.x. Use
+The current Linux packages are built on Ubuntu 24.04 x64 with PipeWire 1.x. Use
 Ubuntu 24.04 or a distribution with compatible system libraries.
 An AppImage still depends on the host's glibc.
 

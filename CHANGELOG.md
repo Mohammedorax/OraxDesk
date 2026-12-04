@@ -5,8 +5,14 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-While the version stays below 1.0, minor releases may contain breaking changes
+For releases below 1.0, minor releases could contain breaking changes
 to stored data and to the IPC contract between the Rust core and the frontend.
+
+## 1.3.0 — 2026-12-04
+
+- Publish a single stable desktop release under the OraxDesk 1.3 name.
+- Verify the complete installer set and updater manifest before automated publication.
+- Preserve the local view-only choice when a device session reconnects.
 
 ## 0.31.18 — 2026-12-04
 

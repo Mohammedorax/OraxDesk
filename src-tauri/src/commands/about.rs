@@ -177,18 +177,18 @@ mod tests {
     #[test]
     fn announces_only_newer_stable_releases_with_a_matching_desktop_package() {
         let mut release: Release = serde_json::from_value(serde_json::json!({
-            "tag_name": "v0.31.11",
+            "tag_name": "1.3.0",
             "draft": false,
             "prerelease": false,
             "assets": [
-                {"name": "OraxDesk_0.31.11_x64-setup.exe"},
-                {"name": "OraxDesk_0.31.11_universal.dmg"},
-                {"name": "OraxDesk-0.31.11-1.x86_64.rpm"},
+                {"name": "OraxDesk_1.3.0_x64-setup.exe"},
+                {"name": "OraxDesk_1.3.0_universal.dmg"},
+                {"name": "OraxDesk-1.3.0-1.x86_64.rpm"},
                 {"name": "OraxDesk-Support-Linux-aarch64.deb"}
             ]
         }))
         .unwrap();
-        let installed = Version::parse("0.31.9").unwrap();
+        let installed = Version::parse("0.31.18").unwrap();
         for (os, arch) in [
             ("windows", "x86_64"),
             ("macos", "x86_64"),
@@ -197,14 +197,22 @@ mod tests {
         ] {
             assert_eq!(
                 release.update_for(&installed, os, arch).as_deref(),
-                Some("0.31.11")
+                Some("1.3.0")
             );
         }
         assert_eq!(release.update_for(&installed, "linux", "aarch64"), None);
-        release.tag_name = "0.31.11".into();
         assert_eq!(
-            release.update_for(&Version::parse("0.31.11").unwrap(), "macos", "aarch64"),
+            release.update_for(&Version::parse("1.3.0").unwrap(), "macos", "aarch64"),
             None
+        );
+        release.tag_name = "1.3".into();
+        assert_eq!(release.update_for(&installed, "windows", "x86_64"), None);
+        release.tag_name = "v1.3.0".into();
+        assert_eq!(
+            release
+                .update_for(&installed, "windows", "x86_64")
+                .as_deref(),
+            Some("1.3.0")
         );
         release.prerelease = true;
         assert_eq!(release.update_for(&installed, "macos", "aarch64"), None);
@@ -258,6 +266,11 @@ mod tests {
         }
         assert_eq!(a.git_hash.len(), 40, "full hash expected: {}", a.git_hash);
         assert!(matches!(a.git_dirty.as_str(), "clean" | "dirty"));
-        assert!(a.git_describe.contains(&a.git_hash_short) || a.git_describe.starts_with('v'));
+        let clean_description = a.git_describe.trim_end_matches("-dirty");
+        assert!(
+            clean_description == a.app_version
+                || clean_description.contains(&a.git_hash_short)
+                || clean_description.starts_with('v')
+        );
     }
 }

@@ -149,6 +149,7 @@ impl ProtocolDriver for BoundaryDriver {
             let mut attempts_made: u32 = 0;
             let mut established = false;
             let mut quality = options.quality;
+            let mut view_only = options.view_only;
             let result: Result<()> = loop {
                 // When this attempt first reached `Connected`, which is both
                 // what the ladder's stability reset measures from and the
@@ -210,7 +211,7 @@ impl ProtocolDriver for BoundaryDriver {
                         &mut session,
                         &mut receiver,
                         &events,
-                        (options.view_only, &mut quality),
+                        (&mut view_only, &mut quality),
                         paired.clone(),
                         Tools {
                             registry: registry.clone(),
@@ -283,6 +284,7 @@ impl ProtocolDriver for BoundaryDriver {
                                         break false;
                                     }
                                     Some(ClientCommand::SetQuality(preset)) => quality = preset,
+                                    Some(ClientCommand::SetViewOnly(value)) => view_only = value,
                                     // Discard input targeting the previous connection.
                                     Some(_) => {}
                                 },
@@ -589,7 +591,7 @@ async fn drive(
     session: &mut Session,
     commands: &mut mpsc::Receiver<ClientCommand>,
     events: &mpsc::Sender<SessionEvent>,
-    (mut view_only, quality): (bool, &mut QualityPreset),
+    (view_only, quality): (&mut bool, &mut QualityPreset),
     paired: Option<OnPaired>,
     published: Tools,
     connected_at: &mut Option<Instant>,
@@ -691,12 +693,12 @@ async fn drive(
             command = commands.recv() => match command {
                 None | Some(ClientCommand::Disconnect) | Some(ClientCommand::CancelCredentials) => return Ok(()),
                 Some(ClientCommand::SetViewOnly(value)) => {
-                    view_only = value;
+                    *view_only = value;
                     input = InputState::default();
                     session.input(Input::Release)?;
                 }
                 Some(ClientCommand::ReleaseAllKeys) => { input = InputState::default(); session.input(Input::Release)?; }
-                Some(command @ (ClientCommand::Pointer { .. } | ClientCommand::Key { .. })) if allowed && !view_only => {
+                Some(command @ (ClientCommand::Pointer { .. } | ClientCommand::Key { .. })) if allowed && !*view_only => {
                     for event in input.translate(command, size) { session.input(event)?; }
                 }
                 Some(ClientCommand::ClipboardText(text)) => session.send_clipboard(text).await?,

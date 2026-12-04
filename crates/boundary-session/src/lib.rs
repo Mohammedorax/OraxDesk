@@ -55,17 +55,21 @@ impl std::error::Error for ConnectionFailure {}
 
 /// Connectivity failures that may clear while restoring an established session.
 pub fn is_transient_connect_failure(error: &anyhow::Error) -> bool {
-    matches!(
-        error.downcast_ref::<ConnectionFailure>(),
-        Some(
+    if let Some(failure) = error.downcast_ref::<ConnectionFailure>() {
+        return matches!(
+            failure,
             ConnectionFailure::ReceiverUnavailable
                 | ConnectionFailure::Unreachable
                 | ConnectionFailure::TimedOut
+        );
+    }
+    use iroh::endpoint::ConnectionError;
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<ConnectionError>(),
+            Some(ConnectionError::TimedOut | ConnectionError::Reset)
         )
-    ) || matches!(
-        error.downcast_ref::<iroh::endpoint::ConnectionError>(),
-        Some(iroh::endpoint::ConnectionError::TimedOut | iroh::endpoint::ConnectionError::Reset)
-    )
+    })
 }
 
 pub fn failure_symbol(error: &anyhow::Error) -> Option<&'static str> {
@@ -254,6 +258,19 @@ mod tests {
         assert!(!is_transient_connect_failure(&anyhow::anyhow!(
             "password rejected"
         )));
+    }
+
+    #[test]
+    fn recognizes_lost_connections_in_stream_errors_during_redial() {
+        use iroh::endpoint::{ConnectionError, ReadError, ReadExactError, WriteError};
+        let read = ReadExactError::ReadError(ReadError::ConnectionLost(ConnectionError::TimedOut));
+        let write = WriteError::ConnectionLost(ConnectionError::Reset);
+        assert!(is_transient_connect_failure(&read.into()));
+        assert!(is_transient_connect_failure(&write.into()));
+        assert!(!is_transient_connect_failure(
+            &anyhow::Error::new(ReadError::ConnectionLost(ConnectionError::TimedOut))
+                .context(ConnectionFailure::ApprovalTimedOut)
+        ));
     }
 
     #[test]

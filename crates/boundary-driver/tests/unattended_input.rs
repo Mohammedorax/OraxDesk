@@ -25,8 +25,14 @@ impl Desktop for Fake {
         })
     }
 
-    fn input(&mut self, _: Input) -> anyhow::Result<()> {
-        std::fs::write(&self.0, b"received pointer")?;
+    fn input(&mut self, input: Input) -> anyhow::Result<()> {
+        if let Input::Move { x, .. } = input {
+            let pixel = (x * 3.0).round() as u8;
+            std::fs::write(
+                self.0.with_extension(format!("input-{pixel}")),
+                b"received pointer",
+            )?;
+        }
         Ok(())
     }
 
@@ -156,7 +162,22 @@ async fn a_paired_computer_recovers_after_a_failed_redial_and_takes_input_again(
             })
             .await
             .unwrap();
-        wait_for_marker(&dir.join("initial.input")).await;
+        wait_for_marker(&dir.join("initial.input-1")).await;
+        viewer.send(ClientCommand::SetViewOnly(true)).await.unwrap();
+        let initial_forbidden = dir.join("initial.input-2");
+        viewer
+            .send(ClientCommand::Pointer {
+                x: 2,
+                y: 2,
+                button_mask: 0,
+            })
+            .await
+            .unwrap();
+        assert!(
+            timeout(Duration::from_secs(1), wait_for_marker(&initial_forbidden))
+                .await
+                .is_err()
+        );
         drop(initial_host);
 
         // The host stays offline until at least one automatic redial has failed.
@@ -173,6 +194,7 @@ async fn a_paired_computer_recovers_after_a_failed_redial_and_takes_input_again(
         let recovered_host = HostProcess::start(&dir, "recovered");
         wait_for_marker(&dir.join("recovered.ready")).await;
         wait_for_control_and_frame(&mut rx).await;
+        let recovered_forbidden = dir.join("recovered.input-2");
         viewer
             .send(ClientCommand::Pointer {
                 x: 2,
@@ -181,7 +203,29 @@ async fn a_paired_computer_recovers_after_a_failed_redial_and_takes_input_again(
             })
             .await
             .unwrap();
-        wait_for_marker(&dir.join("recovered.input")).await;
+        assert!(
+            timeout(
+                Duration::from_secs(1),
+                wait_for_marker(&recovered_forbidden)
+            )
+            .await
+            .is_err(),
+            "the local view-only setting must block input after reconnection"
+        );
+        viewer
+            .send(ClientCommand::SetViewOnly(false))
+            .await
+            .unwrap();
+        viewer
+            .send(ClientCommand::Pointer {
+                x: 3,
+                y: 2,
+                button_mask: 0,
+            })
+            .await
+            .unwrap();
+        wait_for_marker(&dir.join("recovered.input-3")).await;
+        assert!(!recovered_forbidden.is_file());
         viewer.shutdown();
         drop(recovered_host);
         let _ = std::fs::remove_dir_all(dir);
