@@ -1688,7 +1688,7 @@ export function Library({
    * read is not this state: it has no hero buttons, so the sidebar keeps its
    * own.
    */
-  const emptyState = selection.kind !== "nearby" && nothingSaved && nearbyDevices.length === 0 && !loadFailed;
+  const emptyState = selection.kind === "all" && nothingSaved && nearbyDevices.length === 0 && !loadFailed;
   const gridClass = classNames("host-grid", settings.compact && "is-compact");
 
   if (ipcMismatch) {

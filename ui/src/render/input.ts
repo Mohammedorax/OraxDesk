@@ -21,7 +21,7 @@
 import type { WebGLRenderer } from "./WebGLRenderer";
 import { traceMark } from "./trace";
 import { tNow } from "../lib/i18n";
-import { codePointToKeysym, keyEventToIds, KEYSYM, type KeyIds } from "./keysyms";
+import { codePointToKeysym, keyEventToIds, KEY_COMBO, KEYSYM, type KeyIds } from "./keysyms";
 
 /**
  * Hand one packet to the transport.
@@ -166,6 +166,11 @@ function isInjectedText(key: string): boolean {
   return Array.from(key).length > 1 && !/^[A-Z][A-Za-z0-9]*$/.test(key);
 }
 
+interface DeferredPaste {
+  key: KeyIds;
+  missingControl: boolean;
+}
+
 /** A keydown that will make the REMOTE paste: Cmd/Ctrl+V (any extra
  *  modifiers, so paste-without-formatting and terminal Ctrl+Shift+V count)
  *  or the classic X11 Shift+Insert. */
@@ -272,7 +277,7 @@ export class SessionInput {
   private onPasteSyncTimeout?: () => void;
 
   /** Packets parked behind an in-flight paste sync; null = nothing pending. */
-  private pendingSends: (Uint8Array | KeyIds)[] | null = null;
+  private pendingSends: (Uint8Array | DeferredPaste)[] | null = null;
 
   private viewOnly = false;
   private passthrough = false;
@@ -1107,7 +1112,12 @@ export class SessionInput {
       return;
     }
     if (this.onForwardedPaste && isPasteChord(e)) {
-      this.deferForPaste(ids);
+      this.deferForPaste({
+        key: ids,
+        missingControl: e.ctrlKey
+          && !this.pressedKeys.has("ControlLeft")
+          && !this.pressedKeys.has("ControlRight"),
+      });
       return;
     }
     this.pressedKeys.set(e.code, ids);
@@ -1128,21 +1138,21 @@ export class SessionInput {
    * while waiting is parked behind it (see `dispatch`), and a timeout keeps
    * a wedged clipboard read from freezing typing.
    */
-  private deferForPaste(ids: KeyIds): void {
+  private deferForPaste(paste: DeferredPaste): void {
     const push = this.onForwardedPaste;
     if (!push) return;
     if (this.pendingSends) {
-      this.pendingSends.push(ids);
+      this.pendingSends.push(paste);
       return;
     }
-    const queue: (Uint8Array | KeyIds)[] = [];
+    const queue: (Uint8Array | DeferredPaste)[] = [];
     this.pendingSends = queue;
     const flush = (ready: boolean): void => {
       if (this.pendingSends !== queue) return;
       this.pendingSends = null;
       if (ready) {
-        this.sendKey(ids.keysym, ids.keycode, true);
-        this.sendKey(ids.keysym, ids.keycode, false);
+        if (paste.missingControl) this.sendKeyCombo([KEY_COMBO.Control_L, paste.key]);
+        else this.sendKeyCombo([paste.key]);
       }
       for (const item of queue) {
         if (item instanceof Uint8Array) this.dispatch(item);

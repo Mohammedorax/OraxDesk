@@ -8,6 +8,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 For releases below 1.0, minor releases could contain breaking changes
 to stored data and to the IPC contract between the Rust core and the frontend.
 
+## 1.3.2 — 2026-12-05
+
+- Show recent sessions even when the saved-host library is still empty.
+- Preserve Ctrl on a forwarded paste and send physical virtual keys for Windows shortcuts.
+
 ## 1.3.1 — 2026-12-05
 
 - Sync local text to a permitted remote session when returning to it, and retry clipboard writes when the OS clipboard is busy.

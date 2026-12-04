@@ -254,6 +254,10 @@ fn native_key(key: Key) -> enigo::Key {
         Key::Alt => E::Alt,
         Key::Meta => E::Meta,
         Key::Space => E::Space,
+        // Windows accelerators match virtual keys. A Unicode keystroke
+        // may fall back to typing a character instead of triggering Paste.
+        #[cfg(windows)]
+        Key::Letter(c) if c.is_ascii_alphanumeric() => E::Other(c.to_ascii_uppercase() as u32),
         Key::Letter(c) => E::Unicode(c),
     }
 }
@@ -365,6 +369,12 @@ mod tests {
         assert_eq!(native_key(Key::Enter), enigo::Key::Return);
         assert_eq!(native_key(Key::Space), enigo::Key::Space);
         assert_eq!(native_key(Key::Letter('ع')), enigo::Key::Unicode('ع'));
+        #[cfg(windows)]
+        {
+            assert_eq!(native_key(Key::Letter('v')), enigo::Key::Other(0x56));
+            assert_eq!(native_key(Key::Letter('3')), enigo::Key::Other(0x33));
+        }
+        #[cfg(not(windows))]
         assert_eq!(native_key(Key::Letter('A')), enigo::Key::Unicode('A'));
     }
 }

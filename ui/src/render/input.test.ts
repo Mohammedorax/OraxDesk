@@ -111,6 +111,21 @@ describe("remote clipboard paste", () => {
     }
   });
 
+  it("restores Ctrl when the paste event arrives without a modifier keydown", async () => {
+    const { canvas, input, sent } = setup(async () => true);
+    input.focus();
+    try {
+      document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", {
+        code: "KeyV", key: "v", ctrlKey: true, bubbles: true, cancelable: true,
+      }));
+      await Promise.resolve();
+      expect(keyEvents(sent)).toEqual([[0xffe3, true], [0x76, true], [0x76, false], [0xffe3, false]]);
+    } finally {
+      input.detach();
+      canvas.remove();
+    }
+  });
+
   it("drops a pending paste when the viewer loses focus", async () => {
     let resolve!: (ready: boolean) => void;
     const pending = new Promise<boolean>((done) => { resolve = done; });
