@@ -102,7 +102,7 @@ export interface Dict {
 /* Shared honest strings, built from the baked release data.           */
 /* ------------------------------------------------------------------ */
 
-const RELEASE_VERSION = releases.version;
+const RELEASE_VERSION = releases.version.replace(/^(\d+\.\d+)\.0$/, "$1");
 
 /* Public assets are served under the Pages project path. next/image with
    unoptimized:true does not add basePath to raw src strings, so the site
