@@ -1,0 +1,79 @@
+name: Verify OraxDesk 1.3 Windows upgrade
+
+on:
+  push:
+    branches: [codex/verify-oraxdesk-1.3]
+    paths: [.github/workflows/windows-upgrade-130.yml]
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_URL: https://github.com/Mohammedorax/OraxDesk/releases/download
+
+jobs:
+
+  windows-upgrade:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [msi, nsis]
+    env:
+      INSTALLER_FORMAT: ${{ matrix.format }}
+    steps:
+      - name: Upgrade from 0.31.18 and launch using the installed Start shortcut
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP 'OraxDesk acceptance'
+          New-Item -ItemType Directory -Path $work | Out-Null
+          function Install-OraxRelease([string] $version) {
+            $name = if ($env:INSTALLER_FORMAT -eq 'msi') {"OraxDesk_${version}_x64_en-US.msi"} else {"OraxDesk_${version}_x64-setup.exe"}
+            $package = Join-Path $work $name
+            Invoke-WebRequest "$env:RELEASE_URL/$version/$name" -OutFile $package
+            $metadata = Invoke-RestMethod "https://api.github.com/repos/Mohammedorax/OraxDesk/releases/tags/$version"
+            $asset = @($metadata.assets | Where-Object name -eq $name)
+            $actual = (Get-FileHash -LiteralPath $package).Hash.ToLowerInvariant()
+            if ($asset.Count -ne 1 -or $asset[0].digest -ne "sha256:$actual") { throw "Installer digest mismatch for $version" }
+            if ($env:INSTALLER_FORMAT -eq 'nsis') {
+              $process = Start-Process -FilePath $package -ArgumentList '/S' -Wait -PassThru
+              if ($process.ExitCode -ne 0) { throw "NSIS installer exit code $($process.ExitCode)" }
+              return
+            }
+            $log = Join-Path $work "$version-msi.log"
+            $arguments = '/i "{0}" /qn REBOOT=ReallySuppress /L*V "{1}"' -f $package, $log
+            $process = Start-Process -FilePath msiexec.exe -ArgumentList $arguments -Wait -PassThru
+            if ($process.ExitCode -ne 0) {
+              Get-Content -LiteralPath $log -Tail 75
+              throw "Windows Installer exit code $($process.ExitCode)"
+            }
+          }
+          function Get-OraxUninstallEntry {
+            Get-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*,HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\* -ErrorAction SilentlyContinue |
+              Where-Object DisplayName -eq OraxDesk
+          }
+          Install-OraxRelease '0.31.18'
+          if ((Get-OraxUninstallEntry).DisplayVersion -ne '0.31.18') { throw 'Baseline missing' }
+          Install-OraxRelease '1.3.0'
+          $installed = @(Get-OraxUninstallEntry)
+          if ($installed.Count -ne 1 -or $installed[0].DisplayVersion -ne '1.3.0') { throw 'Upgrade did not replace the old installation' }
+          $roots = @([Environment]::GetFolderPath('CommonPrograms'),[Environment]::GetFolderPath('Programs'))
+          $shortcuts = @(foreach ($root in $roots) {
+            Get-ChildItem -LiteralPath $root -Filter 'OraxDesk.lnk' -Recurse -File -ErrorAction SilentlyContinue
+          })
+          if ($shortcuts.Count -ne 1) { throw "Expected one OraxDesk Start shortcut, found $($shortcuts.Count)" }
+          $shortcut = $shortcuts[0].FullName
+          $target = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).TargetPath
+          if ((Get-Item -LiteralPath $target).VersionInfo.ProductVersion -ne '1.3.0') { throw 'Start shortcut does not point to 1.3.0' }
+          Start-Process -FilePath $shortcut
+          for ($attempt = 0; $attempt -lt 30; $attempt++) {
+            $running = Get-Process deskvncviewer -ErrorAction SilentlyContinue | Where-Object Path -eq $target
+            if ($running | Where-Object MainWindowHandle -ne 0) {
+              Write-Output 'ALT_PLATFORM_WINDOWS_START_MENU=PASS'
+              exit 0
+            }
+            Start-Sleep -Seconds 1
+          }
+          throw 'The installed executable did not open its main window'
