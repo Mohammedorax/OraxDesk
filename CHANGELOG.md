@@ -8,6 +8,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 While the version stays below 1.0, minor releases may contain breaking changes
 to stored data and to the IPC contract between the Rust core and the frontend.
 
+## 0.31.18 — 2026-12-04
+
+- Keep retrying an established device-number session when a temporary network failure also interrupts the first reconnect attempt.
+- Restore the original control grant after reconnecting and distinguish an initial connection failure from an interrupted session.
+
+
 ## 0.31.17 — 2026-12-03
 
 - Added the Arabic OraxDesk wordmark beside the centered device number.

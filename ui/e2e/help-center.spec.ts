@@ -6,8 +6,8 @@ const deviceId = "d".repeat(64);
 const defaultOrigin = "https://orax-registry.oraxhome.workers.dev";
 const customOrigin = "https://registry.example";
 
-async function installRegistryFixture(page: Page, lookupError?: string, windowMode?: "windows", lang = "en") {
-  await page.addInitScript(({ deviceId, defaultOrigin, lookupError, windowMode, localNumber, lang }) => {
+async function installRegistryFixture(page: Page, lookupError?: string, windowMode?: "windows", lang = "en", failInitialSession = false) {
+  await page.addInitScript(({ deviceId, defaultOrigin, lookupError, windowMode, localNumber, lang, failInitialSession }) => {
       localStorage.setItem("deskvnc.language", lang);
       const savedHosts: unknown[] = [];
       localStorage.setItem("deskvnc.settings.v1", JSON.stringify({ onboarded: true, windowMode }));
@@ -27,10 +27,17 @@ async function installRegistryFixture(page: Page, lookupError?: string, windowMo
           }
         }
       }
+      function disconnectSession() {
+        emitSessionEvent({
+          type: "state-changed",
+          state: { state: "disconnected", reason: "Connection timed out", can_retry: true },
+        });
+      }
       Object.assign(window, {
         registryCalls,
         discoveryCalls,
         showOrigin,
+        disconnectSession,
         updateTransferGrants: ({ files, clipboard }: { files: boolean; clipboard: boolean }) => {
           emitSessionEvent({ type: "boundary-control", control: true, files, clipboard, audio: false });
         },
@@ -66,6 +73,10 @@ async function installRegistryFixture(page: Page, lookupError?: string, windowMo
                 };
               case "connect_session":
                 window.setTimeout(() => {
+                  if (failInitialSession) {
+                    disconnectSession();
+                    return;
+                  }
                   emitSessionEvent({ type: "desktop-name", name: "Boundary support" });
                   emitSessionEvent({ type: "state-changed", state: { state: "connected" } });
                 }, 0);
@@ -93,13 +104,30 @@ async function installRegistryFixture(page: Page, lookupError?: string, windowMo
           },
         },
       });
-  }, { deviceId, defaultOrigin, lookupError, windowMode, localNumber, lang });
+  }, { deviceId, defaultOrigin, lookupError, windowMode, localNumber, lang, failInitialSession });
   await page.goto("/");
   return {
     readDiscoveryCalls: () => page.evaluate(() => (window as unknown as { discoveryCalls: string[] }).discoveryCalls),
     readRegistrySetting: () => page.evaluate(() => localStorage.getItem("deskvnc.support.registryUrl")),
     readCalls: () => page.evaluate(() => (window as unknown as { registryCalls: unknown[] }).registryCalls),
+    disconnect: () => page.evaluate(() => (window as unknown as { disconnectSession: () => void }).disconnectSession()),
   };
+}
+
+for (const failInitialSession of [true, false]) {
+  test(`labels a timeout ${failInitialSession ? "before" : "after"} the session connects`, async ({ page }) => {
+    const fixture = await installRegistryFixture(page, undefined, undefined, "en", failInitialSession);
+    await page.getByRole("button", { name: "Help & requests", exact: true }).click();
+    const help = page.getByRole("dialog", { name: "Help & requests center" });
+    await help.getByRole("textbox", { name: "Device number or invitation code" }).fill(number);
+    await help.getByRole("button", { name: "Connect", exact: true }).click();
+    if (!failInitialSession) {
+      await expect(page.getByRole("tab", { name: /\bconnected\b/i })).toBeVisible();
+      await fixture.disconnect();
+    }
+    const title = failInitialSession ? /^Could not connect to / : /^Disconnected from /;
+    await expect(page.getByRole("dialog", { name: title })).toBeVisible();
+  });
 }
 
 test("adds a saved device from within the Help Center", async ({ page }) => {

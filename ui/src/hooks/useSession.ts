@@ -4,7 +4,7 @@
  * callbacks straight to the renderer, it NEVER touches React state. Only
  * low-frequency state (connection state, stats, prompts) is React state.
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type SetStateAction, useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import {
   cancelCredentials,
@@ -131,6 +131,7 @@ export interface SessionApi {
   boundaryScreenQuality: boolean;
   audioReady: boolean;
   state: SessionState;
+  established: boolean;
   desktopName: string;
   /**
    * The server's monitor layout, empty until (and unless) it sends an
@@ -355,7 +356,15 @@ export function useSession(
 ): SessionApi {
   const audioMutedRef = useRef(audioMuted);
   audioMutedRef.current = audioMuted;
-  const [state, setState] = useState<SessionState>({ state: "connecting" });
+  const [{ state, established }, setState] = useReducer(
+    (previous: { state: SessionState; established: boolean }, update: SetStateAction<SessionState>) => {
+      const next = typeof update === "function" ? update(previous.state) : update;
+      return next === previous.state
+        ? previous
+        : { state: next, established: previous.established || next.state === "connected" };
+    },
+    { state: { state: "connecting" }, established: false },
+  );
   const [desktopName, setDesktopName] = useState(params.name);
   const [boundaryFiles, setBoundaryFiles] = useState(false);
   const [boundaryAudio, setBoundaryAudio] = useState(false);
@@ -1156,7 +1165,7 @@ export function useSession(
   }, []);
 
   return {
-    state, desktopName, boundaryControl, boundaryFiles, boundaryClipboard, boundaryAudio, audioReady, screens, stats, certPrompt, sshHostKeyPrompt, credentialRequest, lastCredentialAnswer, remoteClipboard, bellTick,
+    state, established, desktopName, boundaryControl, boundaryFiles, boundaryClipboard, boundaryAudio, audioReady, screens, stats, certPrompt, sshHostKeyPrompt, credentialRequest, lastCredentialAnswer, remoteClipboard, bellTick,
     sshAttached, sshNotice, connectionQuality, boundaryScreenQuality,
     sendInput, sendTerminalInput, sendTerminalResize, disconnect, reconnectNow, setQuality, setViewOnly, setPresentationVisible, refreshScreen,
     requestResize, sendClipboard, releaseAllKeys, captureThumbnail, trustCertificate, setAlwaysRefresh,

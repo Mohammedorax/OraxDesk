@@ -506,6 +506,7 @@ export function SshSession({
             name={params.name}
             reason={st.reason}
             canRetry={st.can_retry}
+            established={session.established}
             symbol={st.symbol}
             profileId={params.profileId}
             onEditSecurity={null}

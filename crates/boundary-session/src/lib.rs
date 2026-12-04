@@ -53,6 +53,21 @@ impl std::fmt::Display for ConnectionFailure {
 
 impl std::error::Error for ConnectionFailure {}
 
+/// Connectivity failures that may clear while restoring an established session.
+pub fn is_transient_connect_failure(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<ConnectionFailure>(),
+        Some(
+            ConnectionFailure::ReceiverUnavailable
+                | ConnectionFailure::Unreachable
+                | ConnectionFailure::TimedOut
+        )
+    ) || matches!(
+        error.downcast_ref::<iroh::endpoint::ConnectionError>(),
+        Some(iroh::endpoint::ConnectionError::TimedOut | iroh::endpoint::ConnectionError::Reset)
+    )
+}
+
 pub fn failure_symbol(error: &anyhow::Error) -> Option<&'static str> {
     if let Some(failure) = error.downcast_ref::<ConnectionFailure>() {
         return Some(failure.symbol());
@@ -218,6 +233,29 @@ fn dimensions(width: u32, height: u32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinguishes_temporary_dial_failures_from_approval_failures() {
+        for failure in [
+            ConnectionFailure::ReceiverUnavailable,
+            ConnectionFailure::Unreachable,
+            ConnectionFailure::TimedOut,
+        ] {
+            assert!(is_transient_connect_failure(
+                &anyhow::Error::new(failure).context("dial failed")
+            ));
+        }
+        for failure in [
+            ConnectionFailure::Declined,
+            ConnectionFailure::ApprovalTimedOut,
+        ] {
+            assert!(!is_transient_connect_failure(&failure.into()));
+        }
+        assert!(!is_transient_connect_failure(&anyhow::anyhow!(
+            "password rejected"
+        )));
+    }
+
     #[test]
     fn frames_are_lossless_and_bounded() {
         let frame = Frame {

@@ -214,6 +214,7 @@ export function DisconnectedOverlay({
   name,
   reason,
   canRetry,
+  established,
   symbol,
   profileId,
   onEditSecurity,
@@ -225,6 +226,7 @@ export function DisconnectedOverlay({
   name: string;
   reason: string;
   canRetry: boolean;
+  established: boolean;
   /** The protocol''s own name for the failure, when it has one. */
   symbol?: string;
   /** Null for an ad-hoc session: there is no profile to open in the editor. */
@@ -267,6 +269,7 @@ export function DisconnectedOverlay({
   // "there is nothing this person can do". Offering only a Close button after
   // three wrong attempts is the dead end the report was about.
   const retryable = !spentInvitation && (canRetry || authFailure);
+  const title = t(established ? "overlay.disconnectedFrom" : "overlay.couldNotConnectTo", { name });
 
   return (
     <div className="fade-in absolute inset-0 z-30 flex items-center justify-center bg-scrim">
@@ -280,7 +283,7 @@ export function DisconnectedOverlay({
         ref={panelRef}
         role="dialog"
         aria-modal="true"
-        aria-label={t("overlay.disconnectedFrom", { name })}
+        aria-label={title}
         className="w-96 max-w-[calc(100vw-32px)] rounded-lg border border-subtle bg-raised p-5 shadow-(--shadow-pop)"
       >
         {/*
@@ -291,7 +294,7 @@ export function DisconnectedOverlay({
           exactly what ran off the side of this panel.
         */}
         <p className="text-base font-semibold break-words text-primary">
-          {t("overlay.disconnectedFrom", { name })}
+          {title}
         </p>
         <p className="mt-2 text-sm break-words text-secondary" role="alert">
           {t(diagnosis.key === "diagnose.endedWith" ? "diagnose.ended" : diagnosis.key, diagnosis.args)}

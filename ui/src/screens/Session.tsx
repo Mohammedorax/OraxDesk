@@ -2521,6 +2521,7 @@ function SessionView({
           name={sessionTitle}
           reason={st.reason}
           canRetry={st.can_retry}
+          established={session.established}
           symbol={st.symbol}
           profileId={params.profileId}
           onEditSecurity={

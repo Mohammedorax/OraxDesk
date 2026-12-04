@@ -147,6 +147,7 @@ impl ProtocolDriver for BoundaryDriver {
             let mut invitation = pending;
             let policy = options.reconnect;
             let mut attempts_made: u32 = 0;
+            let mut established = false;
             let mut quality = options.quality;
             let result: Result<()> = loop {
                 // When this attempt first reached `Connected`, which is both
@@ -235,10 +236,14 @@ impl ProtocolDriver for BoundaryDriver {
                 if connected_at.is_some_and(|at| at.elapsed() >= STABLE_UPTIME) {
                     attempts_made = 0;
                 }
-                let failure = Failure {
-                    error,
-                    reached_connected: connected_at.is_some(),
-                };
+                let reached_connected = connected_at.is_some();
+                let transient = is_recoverable(
+                    reached_connected,
+                    established,
+                    boundary_session::is_transient_connect_failure(&error),
+                );
+                let failure = Failure { error, transient };
+                established |= reached_connected;
                 match attempt_decision(unattended, &failure, &policy, attempts_made) {
                     // `can_retry` is the tail's to state, exactly as before:
                     // a saved machine may always be dialled again by hand and
@@ -344,26 +349,15 @@ impl std::error::Error for ShellGone {}
 
 /// One failed attempt of a support session, reduced to what the reconnect
 /// ladder can ask of it.
-///
-/// `boundary-session`'s failures are `anyhow::Error` with no taxonomy
-/// (`crates/boundary-session/src/session.rs:51`) and that crate is not this
-/// change's to edit, so the ladder is fed the two facts this side can know
-/// on its own rather than a guess read out of a message.
 struct Failure {
     error: anyhow::Error,
-    /// The attempt reached `Connected` before failing, so what ended it ended
-    /// a LIVE link: a relay dropping, a machine sleeping, the network moving
-    /// under it. That is the transient failure the documented policy
-    /// (`crates/remote-core/src/options.rs:570`) says the ladder redials.
-    ///
-    /// Before `Connected` the same `anyhow::Error` also carries the outcomes
-    /// a retry must never guess through — the person declining, a wrong
-    /// password (whose retries are what pauses password access for fifteen
-    /// minutes, `crates/boundary-session/src/unattended.rs:592`), unattended
-    /// access switched off — beside the unreachable machine, and nothing in
-    /// this crate can tell those apart honestly. So a failure that never
-    /// connected is stopped, with the manual retry button it has always had.
-    reached_connected: bool,
+    transient: bool,
+}
+
+fn is_recoverable(reached_connected: bool, established: bool, transient_dial: bool) -> bool {
+    // A failed redial may still be in the same outage. Continue only for
+    // known transport failures. Refusals and authentication failures stop.
+    reached_connected || (established && transient_dial)
 }
 
 impl RetryClassify for Failure {
@@ -372,11 +366,8 @@ impl RetryClassify for Failure {
     fn is_cancelled(&self) -> bool {
         false
     }
-    /// Only a dropped LIVE link. A closed event channel is the shell being
-    /// gone (`ShellGone`), and redialling into a shell that is not listening
-    /// would loop on the same closed channel forever.
     fn is_transient(&self) -> bool {
-        self.reached_connected && self.error.downcast_ref::<ShellGone>().is_none()
+        self.transient && self.error.downcast_ref::<ShellGone>().is_none()
     }
     /// Nothing here is a "fix me" failure: the outcomes a human must act on
     /// arrive before `Connected` and are already stopped by
@@ -912,10 +903,10 @@ mod tests {
         assert!(driver.pending.lock().is_empty());
     }
 
-    fn failure(reached_connected: bool) -> Failure {
+    fn failure(transient: bool) -> Failure {
         Failure {
             error: anyhow!("the link went away"),
-            reached_connected,
+            transient,
         }
     }
 
@@ -973,13 +964,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_transport_failures_keep_an_interrupted_session_retrying() {
+        assert!(is_recoverable(true, false, false));
+        assert!(is_recoverable(false, true, true));
+        assert!(!is_recoverable(false, true, false));
+        assert!(!is_recoverable(false, false, true));
+        let policy = ReconnectPolicy::default();
+        for attempt in 1..=3 {
+            let failure = failure(is_recoverable(false, true, true));
+            assert_eq!(
+                attempt_decision(true, &failure, &policy, attempt),
+                Decision::Retry
+            );
+        }
+    }
+
     /// A closed event channel is the shell being gone; redialling into a
     /// shell that is not listening would loop on the same closed channel.
     #[test]
     fn a_closed_shell_is_never_redialled() {
         let failure = Failure {
             error: anyhow::Error::new(ShellGone),
-            reached_connected: true,
+            transient: true,
         };
         assert_eq!(
             attempt_decision(true, &failure, &ReconnectPolicy::default(), 0),

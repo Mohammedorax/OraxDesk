@@ -668,6 +668,7 @@ const ar = {
   "overlay.disconnect": "افصل",
   "overlay.retryNow": "أعد المحاولة الآن",
   "overlay.disconnectedFrom": "انقطع الاتصال بـ {name}",
+  "overlay.couldNotConnectTo": "تعذّر الاتصال بـ {name}",
   "overlay.reconnectAsksPassword": "إعادة الاتصال تطلب كلمة المرور من جديد، بدلًا من استعمال المحفوظة.",
   "overlay.openSecurity": "افتح إعدادات أمان هذا الجهاز",
   "overlay.saveFirst": "احفظ هذا الجهاز في مكتبتك أولًا، ثم غيّر هذا الإعداد من إعداداته.",
@@ -2597,6 +2598,7 @@ const en: Record<keyof typeof ar, string> = {
   "overlay.disconnect": "Disconnect",
   "overlay.retryNow": "Retry now",
   "overlay.disconnectedFrom": "Disconnected from {name}",
+  "overlay.couldNotConnectTo": "Could not connect to {name}",
   "overlay.reconnectAsksPassword":
     "Reconnecting asks for the password again instead of reusing the saved one.",
   "overlay.openSecurity": "Open this computer's security settings",
