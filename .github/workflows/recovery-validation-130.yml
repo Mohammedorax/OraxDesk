@@ -1,0 +1,29 @@
+name: Verify OraxDesk 1.3 session recovery
+
+on:
+  push:
+    branches: [codex/test-recovery-1.3]
+    paths: [.github/workflows/recovery-validation-130.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '1.3.0'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify the reconnect and session libraries
+        run: cargo test --locked -p boundary-driver -p boundary-session --lib
+      - name: Recover view-only and control across a real link interruption
+        run: >-
+          cargo test --locked -p boundary-driver --test unattended_input
+          a_paired_computer_recovers_after_a_failed_redial_and_takes_input_again
+          -- --exact --ignored --nocapture
