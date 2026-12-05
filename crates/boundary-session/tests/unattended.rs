@@ -104,6 +104,24 @@ async fn upload_resumes_with_the_same_helper_after_reconnect() -> anyhow::Result
         };
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let registry_url = format!("http://{}", server.local_addr()?);
+        let serving = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = server.accept().await {
+                tokio::spawn(async move {
+                    let mut prefix = [0u8; 13];
+                    stream.read_exact(&mut prefix).await?;
+                    let (status, body) = if &prefix == b"GET /healthz " {
+                        ("200 OK", r#"{"status":"ok","api":"v1","db":"ok"}"#)
+                    } else {
+                        ("404 Not Found", "{}")
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).await
+                });
+            }
+        });
         let connect = |key| {
             unattended::connect_to_with_tools(
                 Ok(address.clone()),
@@ -144,21 +162,8 @@ async fn upload_resumes_with_the_same_helper_after_reconnect() -> anyhow::Result
         let mut first = connect(key.clone());
         let first_client = connected(&mut first).await?;
         let registry = orax_registry::Client::new(&registry_url)?;
-        let serving = tokio::spawn(async move {
-            let (mut stream, _) = server.accept().await?;
-            let mut request = [0u8; 1024];
-            let _ = stream.read(&mut request).await?;
-            let body = br#"{"status":"ok","api":"v1","db":"ok"}"#;
-            let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            stream.write_all(header.as_bytes()).await?;
-            stream.write_all(body).await?;
-            Ok::<_, std::io::Error>(server)
-        });
         assert_eq!(registry.health().await?.status, "ok");
-        let mut registry_server = Some(serving.await??);
+        let mut registry_server = Some(serving);
         assert!(first_client.supports_upload_resume());
         assert!(matches!(
             first_client.call(&begin("v1"), &[], budget).await?.0,
@@ -172,7 +177,9 @@ async fn upload_resumes_with_the_same_helper_after_reconnect() -> anyhow::Result
             if chunk == 1 {
                 // Only this fixture's HTTP listener goes away. The same
                 // authenticated transport must still accept the rest.
-                drop(registry_server.take());
+                let task = registry_server.take().expect("registry fixture was running");
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
                 assert!(registry.health().await.is_err());
             }
             let offset = (chunk * CHUNK_BYTES) as u64;
@@ -237,7 +244,7 @@ async fn upload_resumes_with_the_same_helper_after_reconnect() -> anyhow::Result
         loop {
             match receiver.events.recv().await {
                 Some(Event::ReceivedFile(path)) => {
-                    assert_eq!(PathBuf::from(path), target);
+                    assert_eq!(PathBuf::from(path).canonicalize()?, target.canonicalize()?);
                     break;
                 }
                 Some(Event::Finished(result)) => panic!("receiver ended: {result:?}"),

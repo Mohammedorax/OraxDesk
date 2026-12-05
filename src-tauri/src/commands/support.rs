@@ -993,13 +993,23 @@ impl Support {
     /// Poll, send the view if it changed, and bring the window forward when
     /// someone needs an answer.
     fn refresh(&self, app: &AppHandle) {
-        let (raise, view) = {
+        let (raise, new_files, view) = {
             let mut model = self.model.lock();
+            let had_files = !model.received_files.is_empty();
             let raise = model.poll();
-            (raise, model.view())
+            (
+                raise,
+                !had_files && !model.received_files.is_empty(),
+                model.view(),
+            )
         };
         if raise {
             show_main(app);
+        } else if new_files
+            && let Some(window) = app.get_webview_window("main")
+            && window.is_focused().is_ok_and(|focused| !focused)
+        {
+            let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
         }
         let Ok(value) = serde_json::to_value(&view) else {
             return;

@@ -7,6 +7,8 @@
 //! probe view <invitation>
 //! # The same, declaring tools the way OraxDesk does
 //! probe tools <invitation>
+//! # Authenticate a receiver without sending a request for approval
+//! probe readiness <registry-url> <device-number> [device-number ...]
 //! ```
 use boundary_session::{Approval, Desktop, Event, Frame, HostOptions, Input, Route};
 use std::time::{Duration, Instant};
@@ -32,6 +34,36 @@ async fn main() -> anyhow::Result<()> {
     let started = Instant::now();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
     match args.first().map(String::as_str) {
+        Some("readiness") => {
+            anyhow::ensure!(
+                args.len() >= 3,
+                "Enter a registry URL and at least one device number"
+            );
+            let registry_url = &args[1];
+            let registry = orax_registry::Client::new(registry_url)?;
+            let mut all_ready = true;
+            for number in &args[2..] {
+                let record = registry.lookup_by_number(number).await?;
+                anyhow::ensure!(record.revoked_at.is_none(), "Device {number} is revoked");
+                let options = HostOptions {
+                    directory: Some(boundary_session::DirectoryOptions {
+                        url: registry_url.clone(),
+                        signing_key: None,
+                    }),
+                    ..Default::default()
+                };
+                let started = Instant::now();
+                let ready =
+                    boundary_session::unattended::check_receiver(&record.id, options).await?;
+                println!(
+                    "{number}: {} in {:?}",
+                    if ready { "ready" } else { "unconfirmed" },
+                    started.elapsed()
+                );
+                all_ready &= ready;
+            }
+            anyhow::ensure!(all_ready, "Some receivers could not be confirmed");
+        }
         Some("host") => {
             let mut session = boundary_session::host(HostOptions::default(), || Ok(Box::new(Fake)));
             loop {
@@ -87,7 +119,9 @@ async fn main() -> anyhow::Result<()> {
             }
             session.stop();
         }
-        _ => eprintln!("usage: probe host | probe view|tools <invitation>"),
+        _ => eprintln!(
+            "usage: probe host | probe view|tools <invitation> | probe readiness <registry-url> <device-number>..."
+        ),
     }
     Ok(())
 }
