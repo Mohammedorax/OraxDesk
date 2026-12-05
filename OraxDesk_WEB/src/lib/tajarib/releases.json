@@ -32,16 +32,5 @@
         "name": "OraxDesk_1.3.3_amd64.AppImage"
       }
     }
-  },
-  "support": {
-    "windows": {
-      "name": "OraxDesk-Support-Windows.zip"
-    },
-    "macos": {
-      "name": "OraxDesk-Support-macOS.zip"
-    },
-    "linux": {
-      "name": "OraxDesk-Support-Linux-x86_64.tar.gz"
-    }
   }
 }

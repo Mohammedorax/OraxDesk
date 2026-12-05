@@ -99,12 +99,7 @@ try {
   };
   const macos = { dmg: pick(desktopAssets, /\.dmg$/i) };
   const linux = linuxPackages(desktopAssets);
-  const support = {
-    windows: pick(assets, /^OraxDesk-Support-Windows\.zip$/i),
-    macos: pick(assets, /^OraxDesk-Support-macOS\.zip$/i),
-    linux: pick(assets, /^OraxDesk-Support-Linux-x86_64\.tar\.gz$/i),
-  };
-  const required = [windows.nsis, windows.msi, macos.dmg, ...Object.values(linux), ...Object.values(support)];
+  const required = [windows.nsis, windows.msi, macos.dmg, ...Object.values(linux)];
   if (required.some((asset) => !asset)) {
     throw new Error(`Release ${rel.tag_name} has an incomplete set of installers`);
   }
@@ -127,7 +122,6 @@ try {
     ...previews,
     checksums: pick(assets, /^SHA256SUMS\.txt$/i),
     platforms: { windows, macos, linux },
-    support,
   };
 
   writeFileSync(OUT, JSON.stringify(data, null, 2) + "\n");

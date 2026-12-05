@@ -37,7 +37,8 @@ export interface Dict {
   skipToContent: string;
   previewLabel: string;
   useCases: [Fact, Fact];
-  quickStart: { title: string; steps: { title: string; copy: string }[] };
+  installation: { title: string; steps: Fact[] };
+  whatsNew: { title: string; version: string; items: string[] };
   navLabel: string;
   nav: LinkItem[];
   localNav: {
@@ -87,8 +88,6 @@ export interface Dict {
     installGuide: string;
     verifyNote: string;
     checksumLabel: string;
-    supportTitle: string;
-    supportCopy: string;
     releaseNotes: string;
     platforms: PlatformItem[];
   };
@@ -157,11 +156,6 @@ export const checksumHref = releases.checksums
   ? releaseAssetUrl(releases.checksums.name)
   : undefined;
 
-export const supportDownloads = [
-  { label: "Windows", asset: releases.support.windows },
-  { label: "macOS", asset: releases.support.macos },
-  { label: "Linux", asset: releases.support.linux },
-].flatMap(({ label, asset }) => asset ? [{ label, href: releaseAssetUrl(asset.name) }] : []);
 export const releaseNotesHref = `https://github.com/Mohammedorax/OraxDesk/releases/tag/${encodeURIComponent(releases.tag)}`;
 
 const windowsSetup = releases.platforms.windows.nsis;
@@ -194,12 +188,22 @@ const ar: Dict = {
   brand: "أوراكس ديسك",
   skipToContent: "انتقل إلى المحتوى",
   previewLabel: "واجهة أوراكس ديسك 1.3.3 ببيانات عرض",
-  quickStart: {
-    title: "ابدأ مع أوراكس ديسك",
+  whatsNew: {
+    title: "ما الجديد؟",
+    version: "1.3.3",
+    items: [
+      "تظهر الأجهزة المتصل بها مؤخرًا في «كل المضيفين»، ويمكن البحث عنها.",
+      "زر اتصال واحد داخل البحث، ولوحة مفاتيح ذكية، وإمكانية إعادة النافذة المستقلة إلى التبويبات.",
+      "يبدأ استقبال الطلبات عند تشغيل التطبيق. راجع الصلاحيات المتاحة ثم اختر القبول أو الرفض.",
+      "إيقاظ الأجهزة المهيّأة قبل الاتصال، وقياسات زمن أول صورة واستعادتها ضمن تقرير الاتصال.",
+    ],
+  },
+  installation: {
+    title: "دليل التثبيت المختصر",
     steps: [
-      { title: "ثبّت التطبيق", copy: "اختر Setup لتثبيت ويندوز المعتاد، أو MSI للنشر المُدار، أو Portable للتشغيل دون تثبيت عند توفره." },
-      { title: "اتصل بجهاز", copy: "ابحث عن جهاز محفوظ، أو أدخل رقمه أو عنوانه في الشريط أسفل رقم جهازك." },
-      { title: "استقبل المساعدة", copy: "افتح «المساعدة والطلبات»، ثم شارك الرقم أو الدعوة ووافق على طلب الاتصال." },
+      { title: "Windows", copy: "افتح ‎EXE‎ واتبع خطوات التثبيت. اختر ‎MSI‎ إذا كنت تدير التثبيت مركزيًا." },
+      { title: "macOS", copy: "افتح ‎DMG‎ واسحب OraxDesk إلى «التطبيقات». الحزمة تدعم Intel وApple Silicon." },
+      { title: "Linux", copy: "ثبّت ‎DEB‎ على ديبيان وأوبونتو أو ‎RPM‎ على فيدورا، أو امنح ‎AppImage‎ إذن التنفيذ وافتحه." },
     ],
   },
   langSwitch: "التبديل إلى الإنجليزية",
@@ -313,18 +317,16 @@ const ar: Dict = {
     missingNote: "لا توجد حزمة عامة لهذا النظام في هذا الإصدار.",
     pageLabel: "صفحة الإصدارات",
     sourceLabel: "المصدر (ZIP)",
-    installGuide: "دليل التثبيت",
+    installGuide: "دليل التثبيت الكامل",
     verifyNote: "تجد تفاصيل التوقيع والتوثيق في ملاحظات الإصدار.",
     checksumLabel: "ملف التحقق SHA‑256",
-    supportTitle: "تحتاج إلى استقبال المساعدة فقط؟",
-    supportCopy: "نزّل OraxDesk Support على الجهاز الذي سيستقبل المساعدة، ثم شارك رقم الجهاز أو رمز الدعوة.",
-    releaseNotes: `ما الجديد في ${releases.version}؟`,
+    releaseNotes: "ملاحظات آخر إصدار",
     platforms: [
       {
         key: "windows",
         label: "Windows",
         note: "Windows 10 أو 11 · ‏x64",
-        installNote: "اختر EXE للتثبيت المعتاد أو MSI للتثبيت المُدار. قد يعرض ويندوز تنبيهًا عن الناشر.",
+        installNote: "قد يعرض ويندوز تنبيهًا عن الناشر. راجع ملاحظات الإصدار للتأكد من حالة التوقيع.",
         preview: previewLink(releases.windowsPreview),
         assets: windowsAssets,
       },
@@ -332,14 +334,14 @@ const ar: Dict = {
         key: "macos",
         label: "macOS",
         note: "Intel · Apple Silicon",
-        installNote: "حزمة DMG واحدة للمعماريتين. راجع إرشادات فتح التطبيق إذا ظهر تنبيه macOS.",
+        installNote: "راجع إرشادات فتح التطبيق إذا ظهر تنبيه macOS.",
         assets: macosAssets,
       },
       {
         key: "linux",
         label: "Linux",
         note: linuxPreview ? "Ubuntu 24.04 ‏x64 أو توزيعة متوافقة" : "‏deb · rpm · AppImage",
-        installNote: "اختر DEB لأوبونتو وديبيان أو RPM لفيدورا، أو استخدم AppImage.",
+        installNote: "حزم x64 لأوبونتو 24.04 أو توزيعة بمكتبات نظام متوافقة.",
         preview: previewLink(linuxPreview),
         assets: linuxAssets,
       },
@@ -370,12 +372,22 @@ const en: Dict = {
   brand: "OraxDesk",
   skipToContent: "Skip to content",
   previewLabel: "OraxDesk 1.3.3 shown with demo data",
-  quickStart: {
-    title: "Get started with OraxDesk",
+  whatsNew: {
+    title: "What’s new?",
+    version: "1.3.3",
+    items: [
+      "Recently connected devices appear in All Hosts and can be found with search.",
+      "One Connect button in search, a smart keyboard, and a way to return standalone windows to tabs.",
+      "Incoming requests are ready at startup. Review available permissions before accepting or declining.",
+      "Wake configured devices before connecting, and see first-picture and recovery times in connection diagnostics.",
+    ],
+  },
+  installation: {
+    title: "Quick installation guide",
     steps: [
-      { title: "Install the app", copy: "Use Setup for a standard Windows installation, MSI for managed deployment, or Portable to run without installing when available." },
-      { title: "Connect to a device", copy: "Find a saved device, or enter a device number or address in the bar below your own number." },
-      { title: "Receive help", copy: "Open Help & Requests, share your number or invitation, then approve the connection request." },
+      { title: "Windows", copy: "Open the EXE and follow the installer. Use the MSI for managed deployment." },
+      { title: "macOS", copy: "Open the DMG and drag OraxDesk to Applications. The package supports Intel and Apple Silicon." },
+      { title: "Linux", copy: "Install the DEB on Debian or Ubuntu, or the RPM on Fedora. Alternatively, make the AppImage executable and open it." },
     ],
   },
   langSwitch: "Switch to Arabic",
@@ -489,18 +501,16 @@ const en: Dict = {
     missingNote: "There is no public package for this platform in this release.",
     pageLabel: "Releases page",
     sourceLabel: "Source (ZIP)",
-    installGuide: "Installation guide",
+    installGuide: "Full installation guide",
     verifyNote: "See the release notes for publisher signing and notarization details.",
     checksumLabel: "SHA-256 checksums",
-    supportTitle: "Only need to receive help?",
-    supportCopy: "Download OraxDesk Support on the device receiving help, then share its device number or invitation code.",
-    releaseNotes: `What changed in ${releases.version}?`,
+    releaseNotes: "Latest release notes",
     platforms: [
       {
         key: "windows",
         label: "Windows",
         note: "Windows 10 or 11 · x64",
-        installNote: "Choose EXE for a standard install or MSI for managed deployment. Windows may show a publisher warning.",
+        installNote: "Windows may show a publisher warning. See the release notes for signing details.",
         preview: previewLink(releases.windowsPreview),
         assets: windowsAssets,
       },
@@ -508,14 +518,14 @@ const en: Dict = {
         key: "macos",
         label: "macOS",
         note: "Intel · Apple Silicon",
-        installNote: "One DMG for both architectures. See the installation guide if macOS shows a warning.",
+        installNote: "See the installation guide if macOS shows a warning.",
         assets: macosAssets,
       },
       {
         key: "linux",
         label: "Linux",
         note: linuxPreview ? "Ubuntu 24.04 x64 or compatible" : "deb · rpm · AppImage",
-        installNote: "Choose DEB for Ubuntu or Debian, RPM for Fedora, or use AppImage.",
+        installNote: "x64 packages for Ubuntu 24.04 or a distribution with compatible system libraries.",
         preview: previewLink(linuxPreview),
         assets: linuxAssets,
       },

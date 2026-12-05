@@ -1,7 +1,7 @@
 "use client";
 
 import { ChevronDown, Download, Monitor } from "lucide-react";
-import { checksumHref, releaseNotesHref, supportDownloads, type Dict, type PlatformItem } from "@/lib/tajarib/content";
+import { checksumHref, releaseNotesHref, type Dict, type PlatformItem } from "@/lib/tajarib/content";
 import { releases } from "@/lib/tajarib/releases";
 import { useLang } from "./lang";
 import { Section } from "./shared";
@@ -79,38 +79,38 @@ export function DownloadSection() {
           </div>
         </details>
 
-        {supportDownloads.length > 0 && (
-          <aside className="mt-5 rounded-2xl border border-hairline-silver bg-gallery-white px-5 py-4">
-            <h3 className="font-semibold text-ink">{t.download.supportTitle}</h3>
-            <p className="t-body-small mt-1 text-slate">{t.download.supportCopy}</p>
-            <div className="mt-2 flex flex-wrap gap-x-5 gap-y-1">
-              {supportDownloads.map(({ href, label }) => (
-                <a key={label} href={href} className="inline-flex min-h-11 items-center gap-2 rounded-sm text-sm text-apple-blue underline">
-                  <Download className="size-4" aria-hidden="true" /><bdi>{label}</bdi>
-                </a>
-              ))}
-            </div>
-          </aside>
-        )}
-
         <div className="mt-5 flex flex-wrap gap-x-5 gap-y-2 text-sm">
-          <a href={releaseNotesHref} className="text-apple-blue underline">{t.download.releaseNotes}</a>
           <a href={releases.page} className="text-apple-blue underline">{t.download.pageLabel}</a>
-          <a href={installGuide} className="text-apple-blue underline">{t.download.installGuide}</a>
           {checksumHref && <a href={checksumHref} className="text-apple-blue underline">{t.download.checksumLabel}</a>}
         </div>
         <p className="t-compact mt-2 text-slate">{t.download.verifyNote}</p>
 
-        <div className="mt-10 border-t border-hairline-silver pt-7">
-          <h3 className="text-lg font-semibold text-ink">{t.quickStart.title}</h3>
-          <ol className="mt-4 grid gap-5 sm:grid-cols-3">
-            {t.quickStart.steps.map((step) => (
-              <li key={step.title}>
-                <h4 className="text-sm font-semibold text-ink">{step.title}</h4>
-                <p className="t-body-small mt-1 text-slate">{step.copy}</p>
-              </li>
-            ))}
-          </ol>
+        <div className="mt-8 grid gap-3 sm:grid-cols-2">
+          <section id="whats-new" className="scroll-mt-28 rounded-2xl border border-hairline-silver bg-gallery-white p-5">
+            <h3 className="text-lg font-semibold text-ink">
+              {t.whatsNew.title} <bdi className="ms-1 text-sm font-medium text-slate">{t.whatsNew.version}</bdi>
+            </h3>
+            <ul className="t-body-small mt-3 list-disc space-y-2 ps-5 text-slate">
+              {t.whatsNew.items.map((item) => <li key={item}>{item}</li>)}
+            </ul>
+            <a href={releaseNotesHref} className="mt-4 inline-flex min-h-11 items-center text-sm text-apple-blue underline">
+              {t.download.releaseNotes}
+            </a>
+          </section>
+          <section id="installation" className="scroll-mt-28 rounded-2xl border border-hairline-silver bg-gallery-white p-5">
+            <h3 className="text-lg font-semibold text-ink">{t.installation.title}</h3>
+            <dl className="mt-3 space-y-3">
+              {t.installation.steps.map((step) => (
+                <div key={step.title}>
+                  <dt className="text-sm font-semibold text-ink"><bdi>{step.title}</bdi></dt>
+                  <dd className="t-body-small mt-1 text-slate">{step.copy}</dd>
+                </div>
+              ))}
+            </dl>
+            <a href={installGuide} className="mt-4 inline-flex min-h-11 items-center text-sm text-apple-blue underline">
+              {t.download.installGuide}
+            </a>
+          </section>
         </div>
       </div>
     </Section>
