@@ -66,7 +66,12 @@ async fn desktop_receiver_asks_for_approval_with_no_access_file() -> anyhow::Res
 async fn upload_resumes_with_the_same_helper_after_reconnect() -> anyhow::Result<()> {
     use boundary_session::tools::{Reply, Request};
     const ID: &str = "2a171c6c-6d65-4b63-b62f-dced1d174fab";
-    timeout(Duration::from_secs(20), async {
+    const CHUNK_BYTES: usize = 256 * 1024;
+    const CHUNKS: usize = 128;
+    const SPLIT: usize = CHUNKS / 2;
+    let size = (CHUNK_BYTES * CHUNKS) as u64;
+    let split_at = (CHUNK_BYTES * SPLIT) as u64;
+    timeout(Duration::from_secs(90), async {
         let dir = tempfile::tempdir()?;
         let target = dir.path().join("received.bin");
         let access_path = dir.path().join("access.json");
@@ -119,7 +124,7 @@ async fn upload_resumes_with_the_same_helper_after_reconnect() -> anyhow::Result
         let begin = |version: &str| Request::BeginUploadResume {
             id: ID.into(),
             target: target.to_string_lossy().into_owned(),
-            size: 6,
+            size,
             version: version.into(),
         };
         let budget = Duration::from_secs(3);
@@ -134,10 +139,14 @@ async fn upload_resumes_with_the_same_helper_after_reconnect() -> anyhow::Result
             id: ID.into(),
             offset,
         };
-        assert!(matches!(
-            first_client.call(&write(0), b"abc", budget).await?.0,
-            Reply::UploadOffset(3)
-        ));
+        for chunk in 0..SPLIT {
+            let offset = (chunk * CHUNK_BYTES) as u64;
+            let data = vec![chunk as u8; CHUNK_BYTES];
+            assert!(matches!(
+                first_client.call(&write(offset), &data, budget).await?.0,
+                Reply::UploadOffset(written) if written == offset + CHUNK_BYTES as u64
+            ));
+        }
         assert!(!target.exists());
         first.stop();
         drop(first);
@@ -146,7 +155,7 @@ async fn upload_resumes_with_the_same_helper_after_reconnect() -> anyhow::Result
         let mut other = connect(other_key);
         let other_client = connected(&mut other).await?;
         assert!(matches!(
-            other_client.call(&write(3), b"BAD", budget).await?.0,
+            other_client.call(&write(split_at), b"BAD", budget).await?.0,
             Reply::Failed(_)
         ));
         other.stop();
@@ -159,12 +168,16 @@ async fn upload_resumes_with_the_same_helper_after_reconnect() -> anyhow::Result
         ));
         assert!(matches!(
             client.call(&begin("v1"), &[], budget).await?.0,
-            Reply::UploadOffset(3)
+            Reply::UploadOffset(offset) if offset == split_at
         ));
-        assert!(matches!(
-            client.call(&write(3), b"def", budget).await?.0,
-            Reply::UploadOffset(6)
-        ));
+        for chunk in SPLIT..CHUNKS {
+            let offset = (chunk * CHUNK_BYTES) as u64;
+            let data = vec![chunk as u8; CHUNK_BYTES];
+            assert!(matches!(
+                client.call(&write(offset), &data, budget).await?.0,
+                Reply::UploadOffset(written) if written == offset + CHUNK_BYTES as u64
+            ));
+        }
         let finish = Request::FinishUploadResume { id: ID.into() };
         for _ in 0..2 {
             assert!(matches!(
@@ -172,7 +185,14 @@ async fn upload_resumes_with_the_same_helper_after_reconnect() -> anyhow::Result
                 Reply::Path(_)
             ));
         }
-        assert_eq!(std::fs::read(target)?, b"abcdef");
+        let received = std::fs::read(target)?;
+        assert_eq!(received.len() as u64, size);
+        for (chunk, bytes) in received.chunks_exact(CHUNK_BYTES).enumerate() {
+            assert!(
+                bytes.iter().all(|byte| *byte == chunk as u8),
+                "chunk {chunk}"
+            );
+        }
         assert!(client.supports_file_integrity());
         let corrupt_target = dir.path().join("corrupt.bin");
         const CORRUPT_ID: &str = "50f1a627-b6cb-4ba0-b677-6a6a639456e5";

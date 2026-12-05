@@ -245,7 +245,6 @@ textarea,
    every size and follows the theme's own blue/red pair (the pack's #0052FF
    and #FF1F2D are too dark on a dark surface). */
 .brand-wordmark {
-  font-family: "SAHazm", var(--font-sans);
   font-weight: 700;
   letter-spacing: -0.01em;
   white-space: nowrap;
@@ -257,9 +256,9 @@ textarea,
   color: var(--brand-blue);
 }
 
-/* Addresses / fingerprints: mono with tabular figures so digit changes are visible */
+/* Keep addresses and identifiers aligned using tabular numerals in the UI font. */
 .mono {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-variant-numeric: tabular-nums;
   font-feature-settings: "tnum";
 }
@@ -294,6 +293,7 @@ textarea,
 /* Shared control styles */
 .btn-primary,
 .btn-secondary,
+.btn-success,
 .btn-danger {
   display: inline-flex;
   align-items: center;
@@ -324,6 +324,13 @@ textarea,
 .btn-secondary:hover {
   border-color: var(--border-strong);
 }
+.btn-success {
+  background: #08763d;
+  color: #fff;
+}
+.btn-success:hover {
+  background: #076333;
+}
 .btn-danger {
   background: var(--danger);
   color: #fff;
@@ -333,6 +340,7 @@ textarea,
 }
 .btn-primary:active,
 .btn-secondary:active,
+.btn-success:active,
 .btn-danger:active {
   transform: scale(0.98);
 }

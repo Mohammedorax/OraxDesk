@@ -28,7 +28,7 @@ import { isDeviceNumber } from "../lib/help";
 import { classNames, fuzzyMatch, modKeyLabel } from "../lib/util";
 import { quickConnectShortcutLabel } from "../lib/connectionShortcuts";
 import { useI18n, type MessageKey } from "../lib/i18n";
-import { enterAction, modeToggle, type QuickMode } from "../lib/quickConnect";
+import { enterAction, type QuickMode } from "../lib/quickConnect";
 import { IconArrowRight, IconClock, IconMonitor, IconSearch, IconZap } from "./icons";
 
 /** Matches the Rust side's `normalize_address`, so both agree on "same machine". */
@@ -142,7 +142,6 @@ export function QuickConnect({
   const [mode, setMode] = useState<QuickMode>("search");
   const listRef = useRef<HTMLDivElement>(null);
   const searchMode = mode === "search";
-  const toggle = modeToggle(mode);
   useImperativeHandle(focusRef, () => (nextMode: QuickMode) => {
     setMode(nextMode);
     setOpen(true);
@@ -465,7 +464,7 @@ export function QuickConnect({
     )}>
       {showSupport ? <BoundaryConnect /> : null}
       {showSupport ? <GetHelp /> : null}
-      <div className={embedded ? "relative min-w-40 flex-1" : "relative min-w-[17rem] flex-1 md:max-w-xl"}>
+      <div className={embedded ? "relative min-w-0 flex-1" : "relative min-w-[17rem] flex-1 md:max-w-xl"}>
         <div className={classNames(
           "flex min-w-0 items-center gap-2 rounded-md border border-subtle bg-inset px-2.5 focus-within:border-accent",
           embedded && "min-h-11",
@@ -477,7 +476,7 @@ export function QuickConnect({
           )}
           <input
             ref={inputRef}
-            className={classNames("min-h-10 min-w-0 flex-1 bg-transparent text-sm text-primary placeholder:text-tertiary", !searchMode && "mono")}
+            className={classNames("min-h-10 min-w-0 flex-1 bg-transparent text-sm text-primary placeholder:text-tertiary", !searchMode && "tabular-nums")}
             placeholder={
               searchMode
                 ? t("library.searchPlaceholder", { chord: modKeyLabel })
@@ -522,28 +521,32 @@ export function QuickConnect({
             onBlur={() => setOpen(false)}
             onKeyDown={onKeyDown}
           />
-          {/*
-            A two-state toggle named for the thing it toggles: the label is
-            always "connect", and aria-pressed says whether connect mode IS on.
-            The tooltip names what clicking does. The old version showed the
-            mode you would switch TO while aria-pressed described the mode you
-            were in, so the name and the state were about two modes at once.
-          */}
           <button
             type="button"
-            className={classNames("min-h-7 shrink-0 rounded-sm px-2 text-xs font-medium",
-              searchMode ? "bg-raised text-secondary hover:text-primary" : "bg-accent/15 text-accent")}
-            title={t(toggle.hintKey)}
-            aria-pressed={toggle.pressed}
+            className={classNames("min-h-8 shrink-0 rounded-sm px-2 text-xs font-medium",
+              searchMode ? "bg-raised text-secondary hover:text-primary" : "bg-accent text-accent-fg disabled:opacity-50")}
+            title={searchMode ? t("quick.switchToConnect") : undefined}
+            disabled={!searchMode && trimmed === ""}
             onMouseDown={(event) => event.preventDefault()}
             onClick={() => {
-              if (searchMode) setConnectMode();
-              else setSearchMode();
-              inputRef.current?.focus();
+              if (searchMode) {
+                setConnectMode();
+                inputRef.current?.focus();
+              } else {
+                connectTyped();
+              }
             }}
           >
-            {t("quick.modeConnect")}
+            {t("quick.connect")}
           </button>
+          {!searchMode && (
+            <button type="button" className="grid size-8 shrink-0 place-items-center rounded-sm text-secondary hover:bg-raised"
+              aria-label={t("quick.switchToSearch")} title={t("quick.switchToSearch")}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => { setSearchMode(); inputRef.current?.focus(); }}>
+              <IconSearch size={15} aria-hidden="true" />
+            </button>
+          )}
         </div>
         {showList ? (
           <div
@@ -646,53 +649,28 @@ export function QuickConnect({
       */}
       {!searchMode ? (
         <>
-      {trimmed !== "" && parsed.ok ? (
-        <button
-          type="button"
-          className={classNames(
-            "mono shrink-0 rounded-md border px-2 py-1 text-xs font-semibold",
-            savedMatch !== null
-              ? "border-subtle text-tertiary"
-              : "border-subtle text-secondary hover:text-primary",
-          )}
-          title={
-            savedMatch
-              ? t("quick.chipSavedTitle", {
-                  name: savedMatch.friendlyName,
-                  protocol: protocolName(hostProtocol(savedMatch), t),
-                })
-              : t("quick.chipTitle", {
-                  protocol: protocolName(resolved, t),
-                  next: protocolName(nextProtocol(resolved), t),
-                })
-          }
+      {trimmed !== "" && parsed.ok ? savedMatch ? (
+        <span className="shrink-0 rounded-md border border-subtle px-2 py-1 text-xs text-tertiary"
+          title={t("quick.chipSavedTitle", {
+            name: savedMatch.friendlyName,
+            protocol: protocolName(hostProtocol(savedMatch), t),
+          })}>
+          {t("quick.chipSaved")}
+        </span>
+      ) : (
+        <button type="button" className="shrink-0 rounded-md border border-subtle px-2 py-1 text-xs font-semibold text-secondary hover:text-primary"
+          title={t("quick.chipTitle", {
+            protocol: protocolName(resolved, t),
+            next: protocolName(nextProtocol(resolved), t),
+          })}
           onPointerDown={(e) => e.preventDefault()}
-          onClick={() => {
-            // A saved profile decides the protocol on its own, so there is
-            // nothing to flip: the click says so rather than doing nothing.
-            if (savedMatch !== null) {
-              onConnectHost(savedMatch);
-              return;
-            }
-            setFlipped(nextProtocol(resolved));
-          }}
-        >
-          {savedMatch !== null
-            ? t("quick.chipSaved")
-            : displayNumber
-              ? t("quick.chipDisplay", {
-                  protocol: protocolLabel(resolved),
-                  display: (resolvedPort - DEFAULT_PORT.vnc).toString().padStart(2, "0"),
-                })
-              : protocolLabel(resolved)}
+          onClick={() => setFlipped(nextProtocol(resolved))}>
+          {displayNumber ? t("quick.chipDisplay", {
+            protocol: protocolLabel(resolved),
+            display: (resolvedPort - DEFAULT_PORT.vnc).toString().padStart(2, "0"),
+          }) : protocolLabel(resolved)}
         </button>
       ) : null}
-      <button
-        type="button"
-        className="btn-secondary shrink-0"
-        disabled={trimmed === ""}
-        onClick={connectTyped}
-      >{t("quick.connect")}</button>
       {invalid ? (
         <span
           id={feedbackId}

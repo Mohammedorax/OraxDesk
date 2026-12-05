@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { BoundaryPermissions } from "./BoundaryPermissions";
 import { useT } from "../lib/i18n";
 import {
@@ -8,7 +8,6 @@ import {
   useSupport,
   type SupportView,
   type BoundaryGrants,
-  noBoundaryGrants,
 } from "../lib/support";
 
 /**
@@ -85,8 +84,12 @@ function Approval({
   onDecide: (decision: Decision, allowTools: boolean, pair: boolean, grants?: BoundaryGrants) => Promise<unknown>;
 }): ReactNode {
   const dialog = useRef<HTMLDialogElement>(null);
-  const [allowTools, setAllowTools] = useState(false);
-  const [grants, setGrants] = useState(noBoundaryGrants);
+  const titleId = useId();
+  const [control, setControl] = useState(true);
+  const [allowTools, setAllowTools] = useState(true);
+  const [grants, setGrants] = useState<BoundaryGrants>({
+    tools: true, clipboard: true, files: true, audio: true,
+  });
   const [pair, setPair] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -102,12 +105,17 @@ function Approval({
     setError("");
     if (busy) return;
     setBusy(true);
-    onDecide(decision, allowTools, pair, pending.separateGrants ? grants : undefined)
+    const selectedGrants = decision === "deny" || !pending.tools ? undefined : {
+      ...grants, audio: audioAvailable && grants.audio,
+    };
+    onDecide(decision, decision !== "deny" && pending.tools && allowTools,
+      decision !== "deny" && pair, pending.separateGrants ? selectedGrants : undefined)
       .catch((err) => setError(String(err))).finally(() => setBusy(false));
   };
   return (
     <dialog
       ref={dialog}
+      aria-labelledby={titleId}
       // Escape is not an answer. The helper waits until the person chooses.
       onCancel={(event) => event.preventDefault()}
       className="m-auto w-full max-w-lg rounded-lg border border-subtle bg-raised p-6 text-primary shadow-lg backdrop:bg-black/50"
@@ -117,7 +125,7 @@ function Approval({
           {initial}
         </div>
         <div>
-          <h2 className="text-lg font-semibold">{t("support.approveTitle")}</h2>
+          <h2 id={titleId} className="text-lg font-semibold">{t("support.approveTitle")}</h2>
           <p className="mt-1 text-base">{t("support.wantsToSee", { name: pending.name })}</p>
         </div>
       </div>
@@ -128,6 +136,11 @@ function Approval({
         <p className="mt-1 text-xs">{t("support.connectionIdentity")}</p>
         <p className="mono break-all text-xs">{pending.peer}</p>
       </details>
+      <label className="mt-4 flex min-h-8 items-center gap-2 text-sm">
+        <input type="checkbox" checked={control && inputPermission}
+          disabled={!inputPermission || busy} onChange={(event) => setControl(event.target.checked)} />
+        {t("support.allowControl")}
+      </label>
       {pending.tools && pending.separateGrants ? (
         <div className="mt-4">
           <BoundaryPermissions grants={grants} audioAvailable={audioAvailable} onChange={setGrants} />
@@ -160,14 +173,11 @@ function Approval({
       <div className="mt-5 flex flex-wrap gap-2">
         <button
           type="button"
-          className="btn-primary"
-          disabled={busy || !inputPermission}
-          onClick={() => decide("control")}
+          className="btn-success"
+          disabled={busy}
+          onClick={() => decide(control && inputPermission ? "control" : "view")}
         >
-          {t("support.allowControl")}
-        </button>
-        <button type="button" className="btn-secondary" disabled={busy} onClick={() => decide("view")}>
-          {t("support.allowView")}
+          {t("support.acceptRequest")}
         </button>
         <button type="button" className="btn-danger" disabled={busy} onClick={() => decide("deny")}>
           {t("support.decline")}

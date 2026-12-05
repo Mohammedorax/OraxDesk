@@ -1820,8 +1820,8 @@ export function Library({
 
         <div className="flex min-w-0 flex-1 flex-col">
           <div className="relative z-10 shrink-0 border-b border-subtle bg-surface/60 px-3 py-3 sm:px-4">
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="flex min-w-0 flex-[1_1_16rem]">
+            <div className="flex items-start gap-2">
+              <div className="flex min-w-0 flex-1">
                 <QuickConnect
                   hosts={hosts}
                   discovered={discovered}
@@ -1837,13 +1837,14 @@ export function Library({
                   showSupport={false}
                 />
               </div>
-              <div className="ms-auto flex h-11 shrink-0 items-stretch gap-2 self-start">
-                <div className="flex overflow-hidden rounded-sm border border-subtle" role="group" aria-label={t("library.viewMode")}>
+              <div className="flex h-11 shrink-0 items-stretch gap-1.5 sm:gap-2">
+                <div className="flex items-center gap-0.5 rounded-md border border-subtle bg-inset p-1" role="group" aria-label={t("library.viewMode")}>
                   <button
                     type="button"
                     aria-label={t("library.gridView")}
                     aria-pressed={settings.libraryView === "grid"}
-                    className={classNames("p-2", settings.libraryView === "grid" ? "bg-accent text-accent-fg" : "text-secondary hover:bg-inset")}
+                    title={t("library.gridView")}
+                    className={classNames("grid size-8 place-items-center rounded-sm sm:w-9", settings.libraryView === "grid" ? "bg-accent text-accent-fg" : "text-secondary hover:bg-raised hover:text-primary")}
                     onClick={() => update({ libraryView: "grid" })}
                   >
                     <IconGrid size={16} />
@@ -1852,7 +1853,8 @@ export function Library({
                     type="button"
                     aria-label={t("library.listView")}
                     aria-pressed={settings.libraryView === "list"}
-                    className={classNames("p-2", settings.libraryView === "list" ? "bg-accent text-accent-fg" : "text-secondary hover:bg-inset")}
+                    title={t("library.listView")}
+                    className={classNames("grid size-8 place-items-center rounded-sm sm:w-9", settings.libraryView === "list" ? "bg-accent text-accent-fg" : "text-secondary hover:bg-raised hover:text-primary")}
                     onClick={() => update({ libraryView: "list" })}
                   >
                     <IconList size={16} />
@@ -1862,7 +1864,7 @@ export function Library({
                   type="button"
                   aria-label={t("library.importRdp")}
                   title={t("library.importRdp")}
-                  className="rounded-sm border border-subtle p-2 text-secondary hover:bg-inset"
+                  className="grid w-9 place-items-center rounded-md border border-subtle bg-inset text-secondary hover:bg-raised hover:text-primary sm:w-11"
                   onClick={importRdp}
                 >
                   <IconFile size={16} />

@@ -267,7 +267,8 @@ const ar = {
   "support.toolsExplain":
     "أدواتهم تعمل باسمك، خارج ما تراه على الشاشة. اترك هذا مغلقًا إلا إن طلبتَه. ويمكنك إطفاؤه في أي وقت، وكل أمر يظهر هنا أثناء تشغيله.",
   "support.pairAnyTime": "دعه يتصل في أي وقت دون أن يسألني من جديد",
-  "support.allowControl": "السماح بالمشاهدة والتحكم",
+  "support.allowControl": "التحكم الكامل بالفأرة ولوحة المفاتيح",
+  "support.acceptRequest": "قبول",
   "support.allowView": "السماح بالمشاهدة",
   "support.decline": "رفض",
   "support.controlNeedsAccessibility":
@@ -2210,7 +2211,8 @@ const en: Record<keyof typeof ar, string> = {
   "support.toolsExplain":
     "Their tools act as you, outside what the screen shows. Leave this off unless you asked for it. You can turn it off at any time, and each command shows here as it runs.",
   "support.pairAnyTime": "Let them connect any time without asking me again",
-  "support.allowControl": "Allow viewing and control",
+  "support.allowControl": "Full mouse and keyboard control",
+  "support.acceptRequest": "Accept",
   "support.allowView": "Allow viewing",
   "support.decline": "Decline",
   "support.controlNeedsAccessibility":

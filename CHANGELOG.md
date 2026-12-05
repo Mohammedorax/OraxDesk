@@ -16,6 +16,8 @@ to stored data and to the IPC contract between the Rust core and the frontend.
 - Return a standalone session to the main tab strip without reopening its connection, and require an explicit drag outside the window to detach.
 - Offer optional Wake-on-LAN before connecting to a saved device and keep copying the device number separate from window actions.
 - Add time to the first framebuffer, recovery time and transfer rates to copied connection diagnostics.
+- Use one Connect button inside search, align the view controls, and give interface text a consistent typeface.
+- Preselect available session permissions for explicit approval, with separate Accept and Decline actions.
 
 ## 1.3.2 — 2026-12-05
 

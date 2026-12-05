@@ -38,6 +38,23 @@ async function installRegistryFixture(page: Page, lookupError?: string, windowMo
         discoveryCalls,
         showOrigin,
         disconnectSession,
+        showSupportApproval: (inputPermission: boolean, audioAvailable: boolean) => {
+          for (const [id, event] of listeners) {
+            if (event === "support://state") callbacks.get(id)?.({ event, id, payload: {
+              inputPermission, audioAvailable, sharing: false, connected: false,
+              unattended: { enabled: true, active: [], ask: {
+                name: "Test helper", peer: "test-peer", tools: true, separateGrants: true,
+              } },
+            } });
+          }
+        },
+        progressCopiedFile: (payload: Record<string, unknown>) => {
+          for (const [id, event] of listeners) {
+            if (event === "files://event") callbacks.get(id)?.({ event, id, payload: {
+              sessionId: "test-device-number", id: "upload-1", ...payload,
+            } });
+          }
+        },
         updateTransferGrants: ({ files, clipboard }: { files: boolean; clipboard: boolean }) => {
           emitSessionEvent({ type: "boundary-control", control: true, files, clipboard, audio: false });
         },
@@ -101,6 +118,9 @@ async function installRegistryFixture(page: Page, lookupError?: string, windowMo
                 return { status: "connected", host: "Boundary support", username: "", home: "/test-remote", peer: deviceId };
               case "files_local_home": return "/test-local";
               case "files_clipboard_paths": return ["/test-local/copied.txt"];
+              case "support_answer_ask":
+                registryCalls.push({ command, args });
+                return null;
               case "files_upload":
                 registryCalls.push({ command, args });
                 return ["upload-1"];
@@ -219,7 +239,8 @@ for (const width of [360, 1120]) {
     await expect(address).toBeFocused();
     await expect(address).toHaveAttribute("dir", "ltr");
     const inputBox = (await address.boundingBox())!;
-    const toggleBox = (await library.getByRole("button", { description: "بدّل إلى البحث" }).boundingBox())!;
+    await expect(library.getByRole("button", { name: "اتصال", exact: true })).toHaveCount(1);
+    const toggleBox = (await library.getByRole("button", { name: "بدّل إلى البحث" }).boundingBox())!;
     expect(toggleBox.x + toggleBox.width).toBeLessThanOrEqual(inputBox.x);
   });
 }
@@ -332,6 +353,39 @@ test("clipboard and file permissions update independently in a connected session
   await expect(session).toHaveAttribute("aria-selected", "true");
 });
 
+for (const decision of ["control", "view", "deny"] as const) {
+  test(`keeps one explicit approval action for ${decision} and exposes all available grants`, async ({ page }) => {
+    const { readCalls } = await installRegistryFixture(page);
+    await page.evaluate((decision) => {
+      (window as unknown as { showSupportApproval: (input: boolean, audio: boolean) => void })
+        .showSupportApproval(decision !== "view", decision !== "view");
+    }, decision);
+    const dialog = page.getByRole("dialog", { name: "Connection request" });
+    await expect(dialog).toBeVisible();
+    const control = dialog.getByRole("checkbox", { name: "Full mouse and keyboard control" });
+    if (decision === "view") {
+      await expect(control).toBeDisabled();
+      await expect(control).not.toBeChecked();
+    } else {
+      await expect(control).toBeChecked();
+    }
+    for (const name of ["Allow text clipboard sharing", "Allow file transfer and management", "Allow running commands"]) {
+      await expect(dialog.getByRole("checkbox", { name })).toBeChecked();
+    }
+    const pair = dialog.getByRole("checkbox", { name: /any time/i });
+    await expect(pair).not.toBeChecked();
+    await expect.poll(async () => (await readCalls()).filter((call) => call.command === "support_answer_ask")).toHaveLength(0);
+    await dialog.getByRole("button", { name: decision === "deny" ? "Decline" : "Accept", exact: true }).click();
+    await expect.poll(readCalls).toContainEqual({
+      command: "support_answer_ask",
+      args: expect.objectContaining({
+        decision, pair: false, allowTools: decision !== "deny",
+        ...(decision === "deny" ? {} : { grants: { tools: true, files: true, clipboard: true, audio: decision !== "view" } }),
+      }),
+    });
+  });
+}
+
 test("sends copied files to the remote home without choosing a destination", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 820 });
   const { readCalls } = await installRegistryFixture(page);
@@ -350,6 +404,15 @@ test("sends copied files to the remote home without choosing a destination", asy
     command: "files_upload",
     args: expect.objectContaining({ localPaths: ["/test-local/copied.txt"], remoteDir: "/test-remote" }),
   });
+  const emit = (payload: Record<string, unknown>) => page.evaluate((payload) =>
+    (window as unknown as { progressCopiedFile: (event: Record<string, unknown>) => void }).progressCopiedFile(payload),
+  payload);
+  const total = 32 * 1024 * 1024;
+  await emit({ type: "started", name: "copied.txt", total, direction: "upload" });
+  await emit({ type: "progress", transferred: total / 2, total, bytesPerSec: 8 * 1024 * 1024 });
+  await expect(page.getByRole("progressbar", { name: "copied.txt" })).toHaveAttribute("aria-valuenow", "50");
+  await emit({ type: "completed" });
+  await expect(page.getByText(/100%/)).toBeVisible();
 });
 
 test("switches file browser panes in a narrow session and shows both when widened", async ({ page }) => {
