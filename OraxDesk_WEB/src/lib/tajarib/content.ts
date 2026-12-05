@@ -26,6 +26,7 @@ export interface PlatformItem {
   key: "windows" | "macos" | "linux";
   label: string;
   note: string;
+  installNote: string;
   preview?: { version: string; href: string };
   assets: { label: string; href: string }[];
 }
@@ -35,6 +36,7 @@ export interface Dict {
   langSwitch: string;
   skipToContent: string;
   previewLabel: string;
+  useCases: [Fact, Fact];
   quickStart: { title: string; steps: { title: string; copy: string }[] };
   navLabel: string;
   nav: LinkItem[];
@@ -85,6 +87,9 @@ export interface Dict {
     installGuide: string;
     verifyNote: string;
     checksumLabel: string;
+    supportTitle: string;
+    supportCopy: string;
+    releaseNotes: string;
     platforms: PlatformItem[];
   };
   pricing: {
@@ -111,14 +116,16 @@ const RELEASE_VERSION = releases.version.replace(/^(\d+\.\d+)\.0$/, "$1");
 const BASE = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
 
 const WEBP = {
-  libLight: `${BASE}/screens/01-library-light.webp`,
-  libDark: `${BASE}/screens/01-library-dark.webp`,
-  gridLight: `${BASE}/screens/01b-library-grid-light.webp`,
-  gridDark: `${BASE}/screens/01b-library-grid-dark.webp`,
-  appearLight: `${BASE}/screens/02-settings-appearance-light.webp`,
-  appearDark: `${BASE}/screens/02-settings-appearance-dark.webp`,
-  aiLight: `${BASE}/screens/03-settings-ai-light.webp`,
-  aiDark: `${BASE}/screens/03-settings-ai-dark.webp`,
+  networkLight: `${BASE}/screens/133-network-light.webp`,
+  networkDark: `${BASE}/screens/133-network-dark.webp`,
+  keyboardLight: `${BASE}/screens/133-keyboard-light.webp`,
+  keyboardDark: `${BASE}/screens/133-keyboard-dark.webp`,
+  approvalLight: `${BASE}/screens/133-approval-light.webp`,
+  approvalDark: `${BASE}/screens/133-approval-dark.webp`,
+  libLight: `${BASE}/screens/133-library-light.webp`,
+  libDark: `${BASE}/screens/133-library-dark.webp`,
+  aiLight: `${BASE}/screens/133-ai-light.webp`,
+  aiDark: `${BASE}/screens/133-ai-dark.webp`,
 };
 
 /** GitHub deep links for the assets that exist; the releases page otherwise. */
@@ -150,6 +157,13 @@ export const checksumHref = releases.checksums
   ? releaseAssetUrl(releases.checksums.name)
   : undefined;
 
+export const supportDownloads = [
+  { label: "Windows", asset: releases.support.windows },
+  { label: "macOS", asset: releases.support.macos },
+  { label: "Linux", asset: releases.support.linux },
+].flatMap(({ label, asset }) => asset ? [{ label, href: releaseAssetUrl(asset.name) }] : []);
+export const releaseNotesHref = `https://github.com/Mohammedorax/OraxDesk/releases/tag/${encodeURIComponent(releases.tag)}`;
+
 const windowsSetup = releases.platforms.windows.nsis;
 export const windowsSetupHref = windowsSetup ? releaseAssetUrl(windowsSetup.name) : undefined;
 
@@ -179,7 +193,7 @@ const linuxAssets = assetLinks(linuxPreview?.packages ?? releases.platforms.linu
 const ar: Dict = {
   brand: "أوراكس ديسك",
   skipToContent: "انتقل إلى المحتوى",
-  previewLabel: "لقطة من التطبيق ببيانات عرض",
+  previewLabel: "واجهة أوراكس ديسك 1.3.3 ببيانات عرض",
   quickStart: {
     title: "ابدأ مع أوراكس ديسك",
     steps: [
@@ -209,6 +223,10 @@ const ar: Dict = {
     imgDark: WEBP.libDark,
     alt: "مكتبة أوراكس ديسك مع اسم التطبيق على سطرين يمين رقم الجهاز، وشريط البحث بمحاذاة القائمة الجانبية",
   },
+  useCases: [
+    { title: "ساعد مستخدمًا برقم جهازه", copy: "أرسل رابط حزمة الاستقبال، ثم اتصل برقم الجهاز وانتظر موافقة صاحبه." },
+    { title: "أدر خوادمك من مكتبة واحدة", copy: "اجمع أجهزة ويندوز عبر RDP، وأسطح المكتب عبر VNC، والخوادم عبر SSH." },
+  ],
   highlights: {
     title: "أبرز المزايا",
     link: "استكشف المزيد",
@@ -216,30 +234,30 @@ const ar: Dict = {
       {
         img: WEBP.libLight,
         imgDark: WEBP.libDark,
-        alt: "شريط البحث بمحاذاة كل المضيفين في القائمة الجانبية، ورقم الجهاز في المنتصف",
-        title: "البحث بمحاذاة القائمة",
-        copy: "انسخ رقمك من البطاقة في الأعلى. ابحث عن جهاز محفوظ أو اتصل برقمه من الشريط بمحاذاة القائمة الجانبية.",
+        alt: "قائمة كل المضيفين ورقم الجهاز وزر الاتصال داخل محرك البحث",
+        title: "كل المضيفين في شاشة واحدة",
+        copy: "اعثر على الأجهزة المحفوظة والمتصل بها مؤخرًا، واتصل من زر واحد داخل البحث.",
       },
       {
-        img: WEBP.gridLight,
-        imgDark: WEBP.gridDark,
-        alt: "عرض شبكة المكتبة: بطاقات لكل جهاز مع نظام التشغيل والبروتوكول",
-        title: "عرض شبكي أنيق",
-        copy: "بطاقة لكل جهاز بنظامه وبروتوكوله، واتصال بنقرة مزدوجة.",
+        img: WEBP.approvalLight,
+        imgDark: WEBP.approvalDark,
+        alt: "طلب اتصال يعرض الصلاحيات وزر قبول أخضر وزر رفض أحمر",
+        title: "موافقة واضحة قبل بدء الدعم",
+        copy: "راجع صلاحيات التحكم والحافظة ونقل الملفات، ثم اقبل الطلب أو ارفضه.",
       },
       {
-        img: WEBP.appearLight,
-        imgDark: WEBP.appearDark,
-        alt: "إعدادات المظهر في أوراكس ديسك، مع خيارات الألوان واللغة وتحجيم صورة الجلسة",
-        title: "مظهر يشبهك",
-        copy: "اختر نمط الألوان واللغة، واضبط جودة صورة الجلسة والضغط من المظهر.",
+        img: WEBP.keyboardLight,
+        imgDark: WEBP.keyboardDark,
+        alt: "لوحة المفاتيح الذكية داخل جلسة الدعم",
+        title: "أرسل اختصاراتك بسهولة",
+        copy: "اختر مفاتيح التعديل ثم أرسل الاختصار إلى الجهاز البعيد من اللوحة الذكية.",
       },
       {
-        img: WEBP.aiLight,
-        imgDark: WEBP.aiDark,
-        alt: "إعدادات وكلاء الذكاء الاصطناعي: الموافقة على الأجهزة المصرّح بها",
-        title: "وكلاء بموافقتك",
-        copy: "ربط وكلاء الذكاء الاصطناعي بأجهزتك، وكل فتح وتنفيذ أمر بعلمك وموافقتك.",
+        img: WEBP.networkLight,
+        imgDark: WEBP.networkDark,
+        alt: "إعدادات الشبكة وفيها خيار إيقاظ ثم اتصال",
+        title: "إيقاظ الأجهزة المهيّأة",
+        copy: "فعّل «إيقاظ ثم اتصال» لإرسال حزمة Wake-on-LAN قبل الاتصال بجهاز محفوظ يدعم الإيقاظ.",
       },
     ],
     pause: "إيقاف التمرير التلقائي",
@@ -298,24 +316,30 @@ const ar: Dict = {
     installGuide: "دليل التثبيت",
     verifyNote: "تجد تفاصيل التوقيع والتوثيق في ملاحظات الإصدار.",
     checksumLabel: "ملف التحقق SHA‑256",
+    supportTitle: "تحتاج إلى استقبال المساعدة فقط؟",
+    supportCopy: "نزّل OraxDesk Support على الجهاز الذي سيستقبل المساعدة، ثم شارك رقم الجهاز أو رمز الدعوة.",
+    releaseNotes: `ما الجديد في ${releases.version}؟`,
     platforms: [
       {
         key: "windows",
         label: "Windows",
         note: "Windows 10 أو 11 · ‏x64",
+        installNote: "اختر EXE للتثبيت المعتاد أو MSI للتثبيت المُدار. قد يعرض ويندوز تنبيهًا عن الناشر.",
         preview: previewLink(releases.windowsPreview),
         assets: windowsAssets,
       },
       {
         key: "macos",
         label: "macOS",
-        note: "macOS",
+        note: "Intel · Apple Silicon",
+        installNote: "حزمة DMG واحدة للمعماريتين. راجع إرشادات فتح التطبيق إذا ظهر تنبيه macOS.",
         assets: macosAssets,
       },
       {
         key: "linux",
         label: "Linux",
         note: linuxPreview ? "Ubuntu 24.04 ‏x64 أو توزيعة متوافقة" : "‏deb · rpm · AppImage",
+        installNote: "اختر DEB لأوبونتو وديبيان أو RPM لفيدورا، أو استخدم AppImage.",
         preview: previewLink(linuxPreview),
         assets: linuxAssets,
       },
@@ -345,7 +369,7 @@ const ar: Dict = {
 const en: Dict = {
   brand: "OraxDesk",
   skipToContent: "Skip to content",
-  previewLabel: "App screenshot with demo data",
+  previewLabel: "OraxDesk 1.3.3 shown with demo data",
   quickStart: {
     title: "Get started with OraxDesk",
     steps: [
@@ -375,6 +399,10 @@ const en: Dict = {
     imgDark: WEBP.libDark,
     alt: "The OraxDesk library with the Arabic wordmark beside the centered device number and a search bar aligned with the sidebar",
   },
+  useCases: [
+    { title: "Help someone by device number", copy: "Share the Support download, enter their device number, and wait for their approval." },
+    { title: "Manage servers from one library", copy: "Keep Windows RDP desktops, VNC desktops, and SSH servers together." },
+  ],
   highlights: {
     title: "Highlights",
     link: "Explore more",
@@ -382,30 +410,30 @@ const en: Dict = {
       {
         img: WEBP.libLight,
         imgDark: WEBP.libDark,
-        alt: "Library list view: every machine with address, group, protocol and last contact",
-        title: "Search alongside the sidebar",
-        copy: "Copy your number from the card at the top. Find a saved device or connect by number or address from the search bar beside the sidebar.",
+        alt: "All Hosts, the device number, and the single Connect button inside search",
+        title: "Find devices in All Hosts",
+        copy: "Search saved and recently connected devices, then connect from the search bar.",
       },
       {
-        img: WEBP.gridLight,
-        imgDark: WEBP.gridDark,
-        alt: "Library grid view: visual cards for each machine with OS and protocol",
-        title: "Grid view, refined",
-        copy: "A card for every machine — its system and protocol, connected on a double click.",
+        img: WEBP.approvalLight,
+        imgDark: WEBP.approvalDark,
+        alt: "The approval dialog with permissions and separate Accept and Decline buttons",
+        title: "Review access before accepting",
+        copy: "Review keyboard and mouse, clipboard, and file permissions before accepting or declining.",
       },
       {
-        img: WEBP.appearLight,
-        imgDark: WEBP.appearDark,
-        alt: "OraxDesk appearance settings with theme, language and session scaling options",
-        title: "An appearance that fits",
-        copy: "Choose your theme and language, then adjust session picture quality and compression in Appearance.",
+        img: WEBP.keyboardLight,
+        imgDark: WEBP.keyboardDark,
+        alt: "The smart keyboard inside an OraxDesk support session",
+        title: "Send remote shortcuts",
+        copy: "Select modifier keys and send the shortcut from the smart keyboard.",
       },
       {
-        img: WEBP.aiLight,
-        imgDark: WEBP.aiDark,
-        alt: "OraxDesk AI agents settings: consents and approved machines",
-        title: "Agents with your consent",
-        copy: "Connect AI agents to your machines — every open and command runs with your knowledge and approval.",
+        img: WEBP.networkLight,
+        imgDark: WEBP.networkDark,
+        alt: "Network preferences with the Wake then connect switch",
+        title: "Wake supported devices",
+        copy: "Enable Wake then connect to send a Wake-on-LAN packet before connecting to a configured device.",
       },
     ],
     pause: "Pause auto-advance",
@@ -464,24 +492,30 @@ const en: Dict = {
     installGuide: "Installation guide",
     verifyNote: "See the release notes for publisher signing and notarization details.",
     checksumLabel: "SHA-256 checksums",
+    supportTitle: "Only need to receive help?",
+    supportCopy: "Download OraxDesk Support on the device receiving help, then share its device number or invitation code.",
+    releaseNotes: `What changed in ${releases.version}?`,
     platforms: [
       {
         key: "windows",
         label: "Windows",
         note: "Windows 10 or 11 · x64",
+        installNote: "Choose EXE for a standard install or MSI for managed deployment. Windows may show a publisher warning.",
         preview: previewLink(releases.windowsPreview),
         assets: windowsAssets,
       },
       {
         key: "macos",
         label: "macOS",
-        note: "macOS",
+        note: "Intel · Apple Silicon",
+        installNote: "One DMG for both architectures. See the installation guide if macOS shows a warning.",
         assets: macosAssets,
       },
       {
         key: "linux",
         label: "Linux",
         note: linuxPreview ? "Ubuntu 24.04 x64 or compatible" : "deb · rpm · AppImage",
+        installNote: "Choose DEB for Ubuntu or Debian, RPM for Fedora, or use AppImage.",
         preview: previewLink(linuxPreview),
         assets: linuxAssets,
       },

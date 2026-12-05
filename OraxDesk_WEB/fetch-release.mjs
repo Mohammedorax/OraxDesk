@@ -7,8 +7,9 @@
  * and the primary Windows download follows the latest stable release.
  *
  * CI supplies GITHUB_TOKEN automatically; locally it runs unauthenticated.
- * On any failure the previous releases.json is kept and the build proceeds —
- * a stale download link beats a broken build.
+ * A Pages build fails when the latest release cannot be verified. GitHub
+ * Pages then keeps serving its existing deployment. Local builds can use the
+ * committed snapshot when developing offline.
  */
 import { readFileSync, writeFileSync, existsSync } from "fs";
 import { join, dirname } from "path";
@@ -27,7 +28,7 @@ function pick(assets, re) {
 
 function desktopAssetsOf(release) {
   return (release.assets ?? []).filter((asset) =>
-    asset.state === "uploaded" && /^OraxDesk(?:[._ -]|$)/i.test(asset.name)
+    asset.state === "uploaded" && asset.size > 0 && /^OraxDesk(?:[._ -]|$)/i.test(asset.name)
     && !/^OraxDesk[._ -]+Support(?:[._ -]|$)/i.test(asset.name)
   );
 }
@@ -86,7 +87,10 @@ try {
   if (!res.ok) throw new Error(`GitHub API ${res.status}`);
   const rel = await res.json();
 
-  const assets = rel.assets ?? [];
+  if (rel.draft || rel.prerelease || !/^v?\d+\.\d+\.\d+$/.test(rel.tag_name)) {
+    throw new Error("GitHub did not return a stable release");
+  }
+  const assets = (rel.assets ?? []).filter((asset) => asset.state === "uploaded" && asset.size > 0);
   const desktopAssets = desktopAssetsOf(rel);
   const windows = {
     portable: pick(desktopAssets, /-portable\.exe$/i),
@@ -95,8 +99,21 @@ try {
   };
   const macos = { dmg: pick(desktopAssets, /\.dmg$/i) };
   const linux = linuxPackages(desktopAssets);
-  if (![...Object.values(windows), macos.dmg, ...Object.values(linux)].some(Boolean)) {
-    throw new Error(`Release ${rel.tag_name} has no uploaded desktop installers`);
+  const support = {
+    windows: pick(assets, /^OraxDesk-Support-Windows\.zip$/i),
+    macos: pick(assets, /^OraxDesk-Support-macOS\.zip$/i),
+    linux: pick(assets, /^OraxDesk-Support-Linux-x86_64\.tar\.gz$/i),
+  };
+  const required = [windows.nsis, windows.msi, macos.dmg, ...Object.values(linux), ...Object.values(support)];
+  if (required.some((asset) => !asset)) {
+    throw new Error(`Release ${rel.tag_name} has an incomplete set of installers`);
+  }
+  if (process.env.GITHUB_ACTIONS === "true") {
+    await Promise.all(required.map(async ({ name }) => {
+      const url = `https://github.com/${REPO}/releases/download/${encodeURIComponent(rel.tag_name)}/${encodeURIComponent(name)}`;
+      const response = await fetch(url, { method: "HEAD", signal: AbortSignal.timeout(15_000) });
+      if (!response.ok) throw new Error(`Download ${name} returned HTTP ${response.status}`);
+    }));
   }
   const previews = await lookupPreviews(headers, rel.tag_name, !Object.values(linux).some(Boolean)).catch((error) => {
     console.warn(`Preview lookup failed (${error.message}).`);
@@ -110,11 +127,13 @@ try {
     ...previews,
     checksums: pick(assets, /^SHA256SUMS\.txt$/i),
     platforms: { windows, macos, linux },
+    support,
   };
 
   writeFileSync(OUT, JSON.stringify(data, null, 2) + "\n");
   console.log(`releases.json <- ${rel.tag_name} (${assets.length} assets)`);
 } catch (err) {
+  if (process.env.GITHUB_ACTIONS === "true") throw err;
   if (existsSync(FALLBACK) && !existsSync(OUT)) {
     writeFileSync(OUT, readFileSync(FALLBACK, "utf8"));
     console.log(`GitHub fetch failed (${err.message}); used committed fallback.`);

@@ -12,7 +12,7 @@ export function siteMetadata(lang: Lang): Metadata {
     ? "إدارة الأجهزة البعيدة عبر VNC وRDP وSSH من نافذة واحدة. تعرّف على أوراكس ديسك ونزّل الحزم المتاحة."
     : "Manage remote devices over VNC, RDP and SSH from one window. Explore OraxDesk and download the available packages.";
   const url = languageUrls[lang];
-  const image = new URL("screens/01-library-dark.png", siteUrl).href;
+  const image = new URL("screens/133-library-dark.webp", siteUrl).href;
 
   return {
     metadataBase: new URL(siteUrl),

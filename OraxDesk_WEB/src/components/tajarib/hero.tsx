@@ -28,6 +28,15 @@ export function Hero() {
         </div>
       </div>
 
+      <div className="mx-auto mt-10 grid max-w-[880px] gap-3 px-6 text-start sm:grid-cols-2">
+        {t.useCases.map((item) => (
+          <div key={item.title} className="rounded-2xl border border-hairline-silver bg-studio-mist/45 px-5 py-4">
+            <h2 className="font-semibold text-ink">{item.title}</h2>
+            <p className="t-body-small mt-1 text-slate">{item.copy}</p>
+          </div>
+        ))}
+      </div>
+
       {/* Hero product stage — no containing card */}
       <div className="anim-rise mx-auto mt-12 w-full max-w-[1020px] px-6 pb-16 [animation-delay:500ms]">
         <Screenshot

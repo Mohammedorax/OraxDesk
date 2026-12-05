@@ -1,6 +1,6 @@
 {
-  "tag": "1.3.0",
-  "version": "1.3.0",
+  "tag": "1.3.3",
+  "version": "1.3.3",
   "page": "https://github.com/Mohammedorax/OraxDesk/releases/latest",
   "source": "https://github.com/Mohammedorax/OraxDesk/archive/refs/heads/main.zip",
   "linuxPreview": null,
@@ -10,27 +10,38 @@
     "windows": {
       "portable": null,
       "nsis": {
-        "name": "OraxDesk_1.3.0_x64-setup.exe"
+        "name": "OraxDesk_1.3.3_x64-setup.exe"
       },
       "msi": {
-        "name": "OraxDesk_1.3.0_x64_en-US.msi"
+        "name": "OraxDesk_1.3.3_x64_en-US.msi"
       }
     },
     "macos": {
       "dmg": {
-        "name": "OraxDesk_1.3.0_universal.dmg"
+        "name": "OraxDesk_1.3.3_universal.dmg"
       }
     },
     "linux": {
       "deb": {
-        "name": "OraxDesk_1.3.0_amd64.deb"
+        "name": "OraxDesk_1.3.3_amd64.deb"
       },
       "rpm": {
-        "name": "OraxDesk-1.3.0-1.x86_64.rpm"
+        "name": "OraxDesk-1.3.3-1.x86_64.rpm"
       },
       "appImage": {
-        "name": "OraxDesk_1.3.0_amd64.AppImage"
+        "name": "OraxDesk_1.3.3_amd64.AppImage"
       }
+    }
+  },
+  "support": {
+    "windows": {
+      "name": "OraxDesk-Support-Windows.zip"
+    },
+    "macos": {
+      "name": "OraxDesk-Support-macOS.zip"
+    },
+    "linux": {
+      "name": "OraxDesk-Support-Linux-x86_64.tar.gz"
     }
   }
 }

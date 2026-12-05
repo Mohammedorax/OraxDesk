@@ -13,6 +13,7 @@ interface ReleaseData {
   checksums: PackageAsset | null;
   windowsPreview?: Preview | null;
   linuxPreview?: (Preview & { packages: LinuxPackages }) | null;
+  support: PackageSet<"windows" | "macos" | "linux">;
   platforms: {
     windows: PackageSet<"portable" | "nsis" | "msi">;
     macos: PackageSet<"dmg">;

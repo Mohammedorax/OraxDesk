@@ -1,7 +1,7 @@
 "use client";
 
 import { ChevronDown, Download, Monitor } from "lucide-react";
-import { checksumHref, type Dict, type PlatformItem } from "@/lib/tajarib/content";
+import { checksumHref, releaseNotesHref, supportDownloads, type Dict, type PlatformItem } from "@/lib/tajarib/content";
 import { releases } from "@/lib/tajarib/releases";
 import { useLang } from "./lang";
 import { Section } from "./shared";
@@ -51,6 +51,7 @@ function DownloadCard({ platform, copy }: { platform: PlatformItem; copy: Dict["
         <p className="t-body-small mt-3 text-slate">{copy.missingNote}</p>
       )}
       {primary && preview}
+      <p className="t-body-small mt-4 text-slate">{platform.installNote}</p>
     </article>
   );
 }
@@ -78,7 +79,22 @@ export function DownloadSection() {
           </div>
         </details>
 
+        {supportDownloads.length > 0 && (
+          <aside className="mt-5 rounded-2xl border border-hairline-silver bg-gallery-white px-5 py-4">
+            <h3 className="font-semibold text-ink">{t.download.supportTitle}</h3>
+            <p className="t-body-small mt-1 text-slate">{t.download.supportCopy}</p>
+            <div className="mt-2 flex flex-wrap gap-x-5 gap-y-1">
+              {supportDownloads.map(({ href, label }) => (
+                <a key={label} href={href} className="inline-flex min-h-11 items-center gap-2 rounded-sm text-sm text-apple-blue underline">
+                  <Download className="size-4" aria-hidden="true" /><bdi>{label}</bdi>
+                </a>
+              ))}
+            </div>
+          </aside>
+        )}
+
         <div className="mt-5 flex flex-wrap gap-x-5 gap-y-2 text-sm">
+          <a href={releaseNotesHref} className="text-apple-blue underline">{t.download.releaseNotes}</a>
           <a href={releases.page} className="text-apple-blue underline">{t.download.pageLabel}</a>
           <a href={installGuide} className="text-apple-blue underline">{t.download.installGuide}</a>
           {checksumHref && <a href={checksumHref} className="text-apple-blue underline">{t.download.checksumLabel}</a>}
