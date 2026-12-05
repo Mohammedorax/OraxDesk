@@ -545,12 +545,14 @@ function QuickAction({
  */
 export function DiscoveredTile({
   host,
+  view,
   onAdd,
   onEdit,
   onConnect,
   thumb,
 }: {
   host: DiscoveredHost;
+  view: "grid" | "list";
   /** Save this machine in the library, in one click. */
   onAdd: () => void;
   /** Open the full editor for it. */
@@ -564,6 +566,7 @@ export function DiscoveredTile({
   thumb?: string | null;
 }): ReactNode {
   const t = useT();
+  const inList = view === "list";
   const { thumbnailUrl, requestThumbnail } = useHosts();
   const { livePreviews } = useLivePreviews();
   const key = discoveredThumbKey(host.address, host.port);
@@ -611,9 +614,18 @@ export function DiscoveredTile({
       </span>
     );
   return (
-    <div className="flex flex-col overflow-hidden rounded-md border border-dashed border-strong bg-transparent" ref={tileRef}>
+    <div
+      className={classNames(
+        "flex overflow-hidden rounded-md border border-dashed border-strong",
+        inList ? "items-center gap-3 px-3" : "flex-col",
+      )}
+      ref={tileRef}
+    >
       <div
-        className="relative flex aspect-[16/10] items-center justify-center overflow-hidden"
+        className={classNames(
+          "relative aspect-[16/10] items-center justify-center overflow-hidden",
+          inList ? "hidden w-20 shrink-0 rounded sm:flex" : "flex",
+        )}
         style={{ background: `color-mix(in srgb, ${colorFromId(host.address)} 22%, transparent)` }}
       >
         {preview ? (
@@ -626,16 +638,16 @@ export function DiscoveredTile({
             draggable={false}
           />
         ) : (
-          <IconMonitor size={36} className="text-tertiary" />
+          <IconMonitor size={inList ? 20 : 36} className="text-tertiary" />
         )}
         {preview ? <LiveBadge /> : null}
         {activity.bandwidth ? <BandwidthStrip bandwidth={activity.bandwidth} /> : null}
       </div>
-      <div className="space-y-1.5 px-3 py-2.5">
+      <div className={classNames("min-w-0 flex-1 space-y-1.5 py-2.5", !inList && "px-3")}>
         <div className="truncate text-sm font-medium text-primary" title={host.name}>
           {host.name}
         </div>
-        <div className="flex items-center gap-1.5 text-xs">
+        <div className="flex flex-wrap items-center gap-1.5 text-xs">
           <span
             className="shrink-0 rounded-sm bg-inset px-1.5 py-px text-2xs font-medium text-tertiary"
             title={osTitle}
@@ -655,7 +667,7 @@ export function DiscoveredTile({
             {t("host.notSavedYet")}
           </span>
           <span
-            className="mono min-w-0 flex-1 truncate text-secondary"
+            className="mono min-w-16 max-w-full truncate text-secondary"
             title={addressTitle}
             aria-label={mac ? t("host.addressWithMacAria", { address, mac }) : address}
             dir="ltr"
@@ -664,7 +676,7 @@ export function DiscoveredTile({
           </span>
           {secIcon}
         </div>
-        <div className="flex gap-1.5 pt-1">
+        <div className="flex flex-wrap gap-1.5 pt-1">
           {/*
             "Add" saves the machine in one click. Discovery already knows its
             name, address, port, protocol and MAC address, so making a person
@@ -675,7 +687,7 @@ export function DiscoveredTile({
           */}
           <button
             type="button"
-            className="btn-primary min-w-0 flex-1 justify-center !px-2.5 !py-1 !text-xs"
+            className={classNames("btn-primary justify-center !px-2.5 !py-1 !text-xs", !inList && "flex-1")}
             onClick={onAdd}
           >
             <IconPlus size={13} className="shrink-0" /> {t("library.add")}

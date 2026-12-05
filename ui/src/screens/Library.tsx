@@ -1737,6 +1737,7 @@ export function Library({
    * own.
    */
   const emptyState = selection.kind === "all" && nothingSaved && nearbyDevices.length === 0 && !loadFailed;
+  const gridView = settings.libraryView === "grid";
   const gridClass = classNames("host-grid", settings.compact && "is-compact");
 
   if (ipcMismatch) {
@@ -1842,9 +1843,9 @@ export function Library({
                   <button
                     type="button"
                     aria-label={t("library.gridView")}
-                    aria-pressed={settings.libraryView === "grid"}
+                    aria-pressed={gridView}
                     title={t("library.gridView")}
-                    className={classNames("grid size-8 place-items-center rounded-sm sm:w-9", settings.libraryView === "grid" ? "bg-accent text-accent-fg" : "text-secondary hover:bg-raised hover:text-primary")}
+                    className={classNames("grid size-8 place-items-center rounded-sm sm:w-9", gridView ? "bg-accent text-accent-fg" : "text-secondary hover:bg-raised hover:text-primary")}
                     onClick={() => update({ libraryView: "grid" })}
                   >
                     <IconGrid size={16} />
@@ -1852,9 +1853,9 @@ export function Library({
                   <button
                     type="button"
                     aria-label={t("library.listView")}
-                    aria-pressed={settings.libraryView === "list"}
+                    aria-pressed={!gridView}
                     title={t("library.listView")}
-                    className={classNames("grid size-8 place-items-center rounded-sm sm:w-9", settings.libraryView === "list" ? "bg-accent text-accent-fg" : "text-secondary hover:bg-raised hover:text-primary")}
+                    className={classNames("grid size-8 place-items-center rounded-sm sm:w-9", !gridView ? "bg-accent text-accent-fg" : "text-secondary hover:bg-raised hover:text-primary")}
                     onClick={() => update({ libraryView: "list" })}
                   >
                     <IconList size={16} />
@@ -1949,17 +1950,26 @@ export function Library({
                   </div>
                 ) : null}
                 {visibleRecentConnections.length > 0 ? (
-                  <ul className="mb-3 divide-y divide-subtle rounded-lg border border-subtle">
+                  <ul
+                    role="list"
+                    className={classNames("mb-3", gridView ? gridClass : "divide-y divide-subtle rounded-lg border border-subtle")}
+                    style={gridView ? gridCap(visibleRecentConnections.length, settings.compact) : undefined}
+                  >
                     {visibleRecentConnections.map((entry) => (
                       <li key={entry.id}>
                         <button
                           type="button"
-                          className="flex w-full items-center gap-3 px-3 py-2 text-start hover:bg-accent/10"
+                          className={classNames(
+                            "flex w-full gap-x-3 text-start hover:bg-accent/10 focus-visible:outline focus-visible:-outline-offset-2 focus-visible:outline-accent",
+                            gridView
+                              ? "h-full flex-wrap items-center gap-y-1 rounded-lg border border-subtle bg-raised px-3 py-3"
+                              : "items-center px-3 py-2",
+                          )}
                           onClick={() => entry.address === null
                             ? setHelpView("overview")
                             : connectAdHoc(entry.protocol, entry.address, entry.port, entry.name)}
                         >
-                          <IconMonitor size={16} />
+                          <IconMonitor size={16} aria-hidden="true" className={classNames("shrink-0", gridView && "text-accent")} />
                           <span className="min-w-0 flex-1">
                             <span className="block truncate">
                               {entry.address === null ? t("library.recentInvitation") : entry.name}
@@ -1970,7 +1980,7 @@ export function Library({
                               </bdi>
                             ) : null}
                           </span>
-                          <span className="shrink-0 text-xs text-secondary">
+                          <span className={classNames("shrink-0 text-xs text-secondary", gridView && "ms-7 basis-full")}>
                             {timeAgo(entry.connectedAt, t, lang)}
                           </span>
                         </button>
@@ -2009,7 +2019,7 @@ export function Library({
                       title={t(selection.kind === "favorites" ? "library.noFavorites" : "library.noRecents")}
                       primary={{ label: t("library.showAllDevices"), onClick: () => setSelection({ kind: "all" }) }}
                     />
-                  ) : settings.libraryView === "grid" ? (
+                  ) : gridView ? (
                     <VirtualHostGrid
                       hosts={visibleHosts}
                       scrollerRef={containerRef}
@@ -2043,11 +2053,15 @@ export function Library({
                     <h2 className="mb-3 text-2xs font-semibold uppercase tracking-wider text-tertiary">
                       {t("library.nearbyHeading")}
                     </h2>
-                    <div className={gridClass} style={gridCap(unsavedDiscovered.length, settings.compact)}>
+                    <div
+                      className={gridView ? gridClass : "flex flex-col gap-2"}
+                      style={gridView ? gridCap(unsavedDiscovered.length, settings.compact) : undefined}
+                    >
                       {unsavedDiscovered.map((d) => (
                         <DiscoveredTile
                           key={d.id}
                           host={d}
+                          view={settings.libraryView}
                           onAdd={() => saveDiscovered(d)}
                           onEdit={() => addDiscovered(d)}
                           onConnect={() => {

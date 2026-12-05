@@ -10,7 +10,8 @@ async function installRegistryFixture(page: Page, lookupError?: string, windowMo
   await page.addInitScript(({ deviceId, defaultOrigin, lookupError, windowMode, localNumber, lang, failInitialSession, recentHistory }) => {
       localStorage.setItem("deskvnc.language", lang);
       const savedHosts: unknown[] = [];
-      localStorage.setItem("deskvnc.settings.v1", JSON.stringify({ onboarded: true, windowMode }));
+      const storedSettings = JSON.parse(localStorage.getItem("deskvnc.settings.v1") ?? "{}");
+      localStorage.setItem("deskvnc.settings.v1", JSON.stringify({ ...storedSettings, onboarded: true, windowMode }));
       localStorage.setItem("deskvnc.pref.autoHideToolbar", "0");
       const registryCalls: { command: string; args: Record<string, unknown> }[] = [];
       const discoveryCalls: string[] = [];
@@ -39,6 +40,18 @@ async function installRegistryFixture(page: Page, lookupError?: string, windowMo
         discoveryCalls,
         showOrigin,
         disconnectSession,
+        discoverNearbyHost: () => {
+          for (const [id, event] of listeners) {
+            if (event === "discovery://event") callbacks.get(id)?.({ event, id, payload: {
+              type: "found",
+              host: {
+                id: "192.0.2.20:5900", name: "Nearby workstation", address: "192.0.2.20", port: 5900,
+                protocol: "vnc", osHint: "unknown", serverHint: "VNC", securityHint: null,
+                security: "unencrypted", securityTypes: [], source: "scan", savedHostId: null,
+              },
+            } });
+          }
+        },
         setClipboardTextForPaste: (text: string) => { clipboardText = text; },
         showSupportApproval: (inputPermission: boolean, audioAvailable: boolean) => {
           for (const [id, event] of listeners) {
@@ -261,12 +274,24 @@ for (const width of [360, 1120]) {
   });
 }
 
-test("lists reusable history under All hosts on reload and filters it by search", async ({ page }) => {
+test("changes the display of reusable history, remembers it after reload, and filters by search", async ({ page }) => {
   await installRegistryFixture(page, undefined, undefined, "en", false, true);
-  await page.reload();
   const remembered = page.getByRole("button", { name: /Device from history/ });
   await expect(remembered).toBeVisible();
-  await expect(page.getByText("Old invitation")).toHaveCount(0);
+  await expect(page.getByText(/new invitation required/)).toHaveCount(0);
+  const history = page.getByRole("list").filter({ has: remembered });
+  const listView = page.getByRole("button", { name: "List view", exact: true });
+  const gridView = page.getByRole("button", { name: "Grid view", exact: true });
+  await expect(gridView).toHaveAttribute("aria-pressed", "true");
+  await expect(history).toHaveCSS("display", "grid");
+  await listView.focus();
+  await page.keyboard.press("Enter");
+  await expect(history).toHaveCSS("display", "block");
+  await page.reload();
+  await expect(listView).toHaveAttribute("aria-pressed", "true");
+  await expect(history).toHaveCSS("display", "block");
+  await gridView.click();
+  await expect(history).toHaveCSS("display", "grid");
   const search = page.getByRole("combobox", { name: "Search hosts" });
   await search.fill("not present");
   await expect(remembered).toHaveCount(0);
@@ -531,6 +556,25 @@ test("keeps Nearby visibility and automatic discovery independent", async ({ pag
   await expect(page.getByRole("button", { name: "Nearby", exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Find computers on my network" }).click();
   await expect.poll(readDiscoveryCalls).toEqual(["start_discovery", "stop_discovery", "scan_network"]);
+  await page.evaluate(() => (window as unknown as { discoverNearbyHost: () => void }).discoverNearbyHost());
+  const nearby = page.getByRole("region", { name: "Nearby, not yet saved" });
+  const results = nearby.locator(":scope > div");
+  await expect(nearby.getByText("Nearby workstation")).toBeVisible();
+  await expect(results).toHaveCSS("display", "grid");
+  await page.getByRole("button", { name: "List view", exact: true }).click();
+  await expect(results).toHaveCSS("display", "flex");
+  await expect(results).toHaveCSS("flex-direction", "column");
+  await page.getByRole("button", { name: /^Nearby/ }).click();
+  await expect(nearby.getByRole("button", { name: "Connect", exact: true })).toBeVisible();
+  await expect(nearby.getByRole("button", { name: "Edit", exact: true })).toBeVisible();
+  await nearby.getByRole("button", { name: "Add", exact: true }).click();
+  await expect(nearby).toHaveCount(0);
+  await page.getByRole("button", { name: /^All Hosts/ }).click();
+  const savedHost = page.getByText("Nearby workstation", { exact: true });
+  await expect(page.getByRole("table").filter({ has: savedHost })).toBeVisible();
+  await page.getByRole("button", { name: "Grid view", exact: true }).click();
+  await expect(page.getByRole("table")).toHaveCount(0);
+  await expect(savedHost).toBeVisible();
 });
 
 test("checks readiness without sending a connection request", async ({ page }) => {
