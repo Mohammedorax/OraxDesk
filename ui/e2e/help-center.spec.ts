@@ -275,6 +275,7 @@ for (const width of [360, 1120]) {
 }
 
 test("changes the display of reusable history, remembers it after reload, and filters by search", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 720 });
   await installRegistryFixture(page, undefined, undefined, "en", false, true);
   const remembered = page.getByRole("button", { name: /Device from history/ });
   await expect(remembered).toBeVisible();
@@ -284,6 +285,7 @@ test("changes the display of reusable history, remembers it after reload, and fi
   const gridView = page.getByRole("button", { name: "Grid view", exact: true });
   await expect(gridView).toHaveAttribute("aria-pressed", "true");
   await expect(history).toHaveCSS("display", "grid");
+  expect(await remembered.evaluate((entry) => entry.scrollWidth - entry.clientWidth)).toBe(0);
   await listView.focus();
   await page.keyboard.press("Enter");
   await expect(history).toHaveCSS("display", "block");

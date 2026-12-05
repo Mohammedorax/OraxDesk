@@ -1821,8 +1821,8 @@ export function Library({
 
         <div className="flex min-w-0 flex-1 flex-col">
           <div className="relative z-10 shrink-0 border-b border-subtle bg-surface/60 px-3 py-3 sm:px-4">
-            <div className="flex items-start gap-2">
-              <div className="flex min-w-0 flex-1">
+            <div className="flex flex-wrap items-start gap-2">
+              <div className="flex min-w-0 flex-[1_1_13rem]">
                 <QuickConnect
                   hosts={hosts}
                   discovered={discovered}
@@ -1980,7 +1980,7 @@ export function Library({
                               </bdi>
                             ) : null}
                           </span>
-                          <span className={classNames("shrink-0 text-xs text-secondary", gridView && "ms-7 basis-full")}>
+                          <span className={classNames("shrink-0 text-xs text-secondary", gridView && "basis-full ps-7")}>
                             {timeAgo(entry.connectedAt, t, lang)}
                           </span>
                         </button>
