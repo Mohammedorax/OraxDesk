@@ -8,7 +8,7 @@
  * one step. This module holds no React state on purpose: the map and the
  * freshness rule are testable without rendering anything.
  */
-import { discoveredThumbKey } from "../lib/types";
+import { discoveredThumbKey, hostProtocol, type ProtocolKind } from "../lib/types";
 
 export interface BandwidthSample {
   /** RX bits/sec. */
@@ -25,6 +25,7 @@ export interface ActivitySession {
   profileId: string | null;
   address: string;
   port: number;
+  protocol: ProtocolKind;
   /** Wall-clock ms of the newest stats sample; 0 = none yet. */
   lastStatsAt: number;
   latest: BandwidthSample | null;
@@ -63,8 +64,9 @@ export function sessionKeyOf(s: {
   profileId: string | null;
   address: string;
   port: number;
+  protocol?: ProtocolKind;
 }): string {
-  return s.profileId ?? discoveredThumbKey(s.address, s.port);
+  return s.profileId ?? discoveredThumbKey(hostProtocol(s), s.address, s.port);
 }
 
 /**

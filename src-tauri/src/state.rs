@@ -802,9 +802,10 @@ impl AppState {
         if entry.window_label != window_label {
             return None;
         }
+        let protocol = entry.protocol();
         entry.thumbnails.claim(
             entry.profile_id.as_deref(),
-            Some((entry.address.as_str(), entry.port)),
+            Some((protocol, entry.address.as_str(), entry.port)),
             now,
         )
     }

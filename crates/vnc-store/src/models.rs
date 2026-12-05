@@ -198,6 +198,8 @@ pub struct HistoryEntry {
 pub struct RecentConnection {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub custom_name: bool,
     /// One-time invitations cannot be replayed and do not retain an address.
     pub address: Option<String>,
     pub port: u16,

@@ -44,7 +44,7 @@ import {
   RDP_DEFAULT_KEYS,
   setRdpDefault,
 } from "../lib/rdpDefaults";
-import { classNames, describeError } from "../lib/util";
+import { classNames, describeError, isWindows } from "../lib/util";
 import { radioMove } from "../lib/radioGroup";
 import { Dialog, Select } from "../components/primitives";
 import { useToasts } from "../state/ToastContext";
@@ -264,7 +264,7 @@ export function Preferences({
   const t = useT();
   const tabs = tabsFor();
   const receiving = useSupport()?.unattended;
-  const windowsStartup = inTauri() && /Windows/i.test(navigator.userAgent) &&
+  const windowsStartup = inTauri() && isWindows &&
     receiving?.autostartAvailable !== false;
   const results = query.trim() ? findPreferences(query, t, windowsStartup) : [];
 
@@ -736,12 +736,12 @@ export function Preferences({
                   value={settings.showRunbooks}
                   onChange={(showRunbooks) => update({ showRunbooks })}
                 />
-                <Toggle
+                {!isWindows && <Toggle
                   label={t("prefs.showSessionMenu")}
                   description={t("prefs.showSessionMenuHint")}
                   value={settings.showSessionMenu}
                   onChange={(showSessionMenu) => update({ showSessionMenu })}
-                />
+                />}
                 <div data-pref-label={t("library.aboutAndHelp")} className="flex flex-wrap items-center gap-3 rounded-md border border-subtle p-3">
                   <img
                     src="/brand/icon-64.png"

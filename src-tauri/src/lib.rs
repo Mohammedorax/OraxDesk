@@ -326,7 +326,11 @@ pub fn run() {
 
             // Initialize Boundary's helper identity and directory before the user can connect.
             commands::boundary::install(app.handle(), &boundary_dir);
+            #[cfg(windows)]
+            menu::install(app.handle())?;
             if let Some(window) = app.get_webview_window("main") {
+                #[cfg(windows)]
+                menu::watch_native_menu_loop(&window);
                 if let Err(error) = center_main_window(&window) {
                     tracing::warn!(%error, "could not position the main window");
                 }
@@ -405,6 +409,7 @@ pub fn run() {
             // strictly opt-in, per session, from the toolbar toggle.
             app.manage(Arc::new(commands::capture::CaptureState::new(app.handle())));
 
+            #[cfg(not(windows))]
             menu::install(app.handle())?;
             if let Some(window) = app.get_webview_window("main") {
                 windows::apply_brand_icon(&window);
@@ -526,6 +531,9 @@ pub fn run() {
             commands::hosts::add_tag_to_hosts,
             commands::hosts::remove_tag_from_hosts,
             commands::hosts::list_history,
+            commands::hosts::rename_host,
+            commands::hosts::edit_recent_connection,
+            commands::hosts::save_recent_connection,
             commands::hosts::get_thumbnail,
             commands::about::about_info,
             commands::about::check_latest_release,

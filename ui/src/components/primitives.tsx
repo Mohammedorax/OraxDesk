@@ -149,21 +149,26 @@ export function ContextMenu({
 }): ReactNode {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ x, y });
+  const opener = useRef(document.activeElement);
 
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
     const r = el.getBoundingClientRect();
     setPos({
-      x: Math.min(x, window.innerWidth - r.width - 8),
-      y: Math.min(y, window.innerHeight - r.height - 8),
+      x: Math.max(4, Math.min(x, window.innerWidth - r.width - 8)),
+      y: Math.max(4, Math.min(y, window.innerHeight - r.height - 8)),
     });
+    el.querySelector<HTMLButtonElement>("button:enabled")?.focus({ preventScroll: true });
   }, [x, y]);
 
   useEffect(() => {
     const close = (): void => onClose();
     const key = (e: KeyboardEvent): void => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") {
+        onClose();
+        if (opener.current instanceof HTMLElement) opener.current.focus({ preventScroll: true });
+      }
     };
     window.addEventListener("pointerdown", close);
     window.addEventListener("keydown", key);
@@ -179,9 +184,24 @@ export function ContextMenu({
     <div
       ref={ref}
       role="menu"
-      className="fade-in fixed z-50 min-w-44 rounded-md border border-subtle bg-raised p-1 shadow-(--shadow-pop)"
+      className="fade-in fixed z-50 max-h-[calc(100vh-1rem)] min-w-44 max-w-[calc(100vw-1rem)] overflow-y-auto rounded-md border border-subtle bg-raised p-1 shadow-(--shadow-pop)"
       style={{ left: pos.x, top: pos.y }}
       onPointerDown={(e) => e.stopPropagation()}
+      onBlur={(e) => {
+        if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) onClose();
+      }}
+      onKeyDown={(e) => {
+        if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+        const buttons = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>("button:enabled"));
+        if (!buttons.length) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const active = buttons.indexOf(document.activeElement as HTMLButtonElement);
+        let next = active + (e.key === "ArrowDown" ? 1 : -1);
+        if (e.key === "Home") next = 0;
+        if (e.key === "End") next = buttons.length - 1;
+        buttons[(next + buttons.length) % buttons.length].focus();
+      }}
     >
       {items.map((item, i) => (
         <div key={`${item.label}-${i}`}>

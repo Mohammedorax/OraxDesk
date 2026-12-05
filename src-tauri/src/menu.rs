@@ -505,9 +505,76 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
     // second handler on every language change, and each menu item would then
     // be handled twice.
     app.on_menu_event(|app, event| {
+        #[cfg(windows)]
+        let source = focused_window(app);
         handle_menu_event(app, event.id().as_ref());
+        #[cfg(windows)]
+        if let Some(window) = source {
+            crate::windows::dismiss_menu(&window);
+        }
     });
     Ok(())
+}
+
+#[cfg(windows)]
+pub fn watch_native_menu_loop(window: &WebviewWindow) {
+    use std::cell::RefCell;
+    use windows_sys::Win32::{
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        UI::{
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+            WindowsAndMessaging::{WM_EXITMENULOOP, WM_NCDESTROY},
+        },
+    };
+
+    thread_local! {
+        static MENU_WINDOWS: RefCell<HashMap<HWND, WebviewWindow>> = RefCell::new(HashMap::new());
+    }
+
+    unsafe extern "system" fn on_window_message(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        subclass_id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        if message == WM_NCDESTROY {
+            // Safe on the owning window thread with the same callback and ID.
+            unsafe { RemoveWindowSubclass(hwnd, Some(on_window_message), subclass_id) };
+            MENU_WINDOWS.with(|windows| {
+                windows.borrow_mut().remove(&hwnd);
+            });
+        }
+        // Preserve the normal native menu and keyboard processing.
+        let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+        if message == WM_EXITMENULOOP && wparam == 0 {
+            let window = MENU_WINDOWS.with(|windows| windows.borrow().get(&hwnd).cloned());
+            if let Some(window) = window {
+                // Escape can exit the Win32 menu loop without reaching WebView2.
+                let _ = window.emit_to(window.label(), "menu://dismiss", ());
+            }
+        }
+        result
+    }
+
+    let window = window.clone();
+    if let Err(error) = window.clone().run_on_main_thread(move || {
+        let Ok(hwnd) = window.hwnd() else { return };
+        // HWND comes from Tauri and the subclass is installed on its owner thread.
+        if unsafe { SetWindowSubclass(hwnd.0, Some(on_window_message), 0, 0) } == 0 {
+            tracing::warn!(
+                window = window.label(),
+                "could not watch the native menu loop"
+            );
+            return;
+        }
+        MENU_WINDOWS.with(|windows| {
+            windows.borrow_mut().insert(hwnd.0, window);
+        });
+    }) {
+        tracing::warn!(%error, "could not schedule native menu loop installation");
+    }
 }
 
 /// (Re)build the menu in `lang` and install it.
@@ -519,6 +586,10 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
 pub fn apply(app: &AppHandle, lang: Lang) -> tauri::Result<()> {
     let (menu, session) = build(app, lang)?;
     app.set_menu(menu)?;
+    #[cfg(windows)]
+    for window in app.webview_windows().values() {
+        crate::windows::dismiss_menu(window);
+    }
     match app.try_state::<Mutex<SessionMenu>>() {
         Some(cell) => *cell.lock() = session,
         None => {

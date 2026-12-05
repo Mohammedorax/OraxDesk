@@ -190,6 +190,9 @@ export const isMac: boolean =
   typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 
 /** Platform modifier label: ⌘ on macOS, Ctrl elsewhere. */
+export const isWindows: boolean =
+  typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
+
 export const modKeyLabel: string = isMac ? "⌘" : "Ctrl";
 
 /**

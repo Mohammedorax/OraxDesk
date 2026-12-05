@@ -10,7 +10,7 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
-import { useHosts } from "../state/HostsContext";
+import { useHosts, type RecentConnection } from "../state/HostsContext";
 import { useDiscovery } from "../state/DiscoveryContext";
 import { useSettings, MAX_QUICK_CONNECT_HISTORY } from "../state/SettingsContext";
 import { useToasts } from "../state/ToastContext";
@@ -67,7 +67,7 @@ import {
   useScrollWindow,
 } from "../hooks/useVirtualRows";
 import { gridColumns, rowsHeight, virtualWindow } from "../lib/virtualWindow";
-import { HostTile, DiscoveredTile, addressLabel, osLabel } from "../components/HostTile";
+import { HostTile, DiscoveredTile, HostOptionsButton, LibraryThumbnail, addressLabel, osLabel, type HostMenuPosition } from "../components/HostTile";
 import { CommandPalette, type PaletteAction } from "../components/CommandPalette";
 import { HostDialog, draftFromHost, type HostDraft } from "../components/HostDialog";
 import { loadRdpDefaults } from "../lib/rdpDefaults";
@@ -83,6 +83,7 @@ import {
   IconGrid,
   IconList,
   IconMonitor,
+  IconMore,
   IconZap,
 } from "../components/icons";
 import { relaunch } from "@tauri-apps/plugin-process";
@@ -97,6 +98,15 @@ interface CtxMenuState {
   x: number;
   y: number;
   host: HostProfile;
+  forHostButton?: boolean;
+}
+
+type LibraryEdit =
+  | { kind: "rename-host" | "rename-recent"; id: string; name: string }
+  | { kind: "remove-recent"; id: string; name: string };
+
+function historyEndpoint(protocol: string, address: string, port: number): string {
+  return JSON.stringify([protocol, address.trim().replace(/\.+$/, "").toLowerCase(), port]);
 }
 
 /** Secondary click on a group in the sidebar. */
@@ -213,6 +223,8 @@ export function Library({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const [ctxMenu, setCtxMenu] = useState<CtxMenuState | null>(null);
+  const [recentMenu, setRecentMenu] = useState<{ x: number; y: number; entry: RecentConnection } | null>(null);
+  const [libraryEdit, setLibraryEdit] = useState<LibraryEdit | null>(null);
   const [groupMenu, setGroupMenu] = useState<GroupMenuState | null>(null);
   const [namePrompt, setNamePrompt] = useState<"group" | "tag" | null>(null);
   /** The machines the sidebar's trash button is about to delete, if it asked. */
@@ -392,7 +404,7 @@ export function Library({
         return;
       }
       // Endpoint rides along exactly as the shell sets it: an ad-hoc session
-      // is keyed by `discovered:<address>:<port>`, so without it the browser
+      // is keyed by `discovered:<protocol>:<address>:<port>`, so without it the browser
       // dev session has nothing to attach its capture to.
       if (tabbed) {
         const id = devSessionId();
@@ -695,12 +707,12 @@ export function Library({
 
   const savedHistoryEndpoints = useMemo(() => new Set(hosts
     .filter((host) => selection.kind === "all" || host.lastConnected !== null)
-    .map((host) => JSON.stringify([host.protocol, host.address.toLowerCase(), host.port]))), [hosts, selection.kind]);
+    .map((host) => historyEndpoint(host.protocol, host.address, host.port))), [hosts, selection.kind]);
   const visibleRecentConnections = selection.kind === "recents" || selection.kind === "all"
     ? recentConnections.filter((entry) =>
       (entry.address === null
         ? selection.kind === "recents"
-        : !savedHistoryEndpoints.has(JSON.stringify([entry.protocol, entry.address.toLowerCase(), entry.port])))
+        : !savedHistoryEndpoints.has(historyEndpoint(entry.protocol, entry.address, entry.port)))
       && matchesNormalizedSearch(searchQuery, normalizeArabicSearch(
         [entry.address === null ? t("library.recentInvitation") : entry.name, entry.address ?? ""].join(" "),
       ).toLowerCase()))
@@ -923,23 +935,53 @@ export function Library({
       paletteOpen ||
       namePrompt !== null ||
       ctxMenu !== null ||
+      recentMenu !== null ||
+      libraryEdit !== null ||
       deleteAsk !== null,
     hasSelection: selectedIds.size > 0,
   };
 
   const openCtxMenu = useCallback(
-    (e: { clientX: number; clientY: number }, host: HostProfile): void => {
+    (e: HostMenuPosition, host: HostProfile): void => {
       refreshAllowMultiple();
       // Right-clicking outside the selection is a fresh start, exactly as it
       // is in a file manager; inside it, the selection is kept so the menu can
       // act on all of it.
       if (!selectedIds.has(host.id)) selectOnly(host.id);
-      setCtxMenu({ x: e.clientX, y: e.clientY, host });
+      setCtxMenu({ x: e.clientX, y: e.clientY, host, forHostButton: e.forHostButton });
     },
     [refreshAllowMultiple, selectedIds, selectOnly],
   );
 
   // ------------------------------------------------------------ actions
+
+  const savingRecent = useRef(new Set<string>());
+  async function saveRecent(entry: RecentConnection): Promise<void> {
+    if (savingRecent.current.has(entry.id)) return;
+    savingRecent.current.add(entry.id);
+    try {
+      const host = await mustInvoke<HostProfile>("save_recent_connection", { recentId: entry.id });
+      await refresh();
+      push("success", t("library.added", { name: host.friendlyName }));
+    } catch (error) {
+      push("danger", t("library.saveFailed", { name: entry.name, reason: describeError(error) }));
+    } finally {
+      savingRecent.current.delete(entry.id);
+    }
+  }
+
+  async function applyLibraryEdit(edit: LibraryEdit, name: string): Promise<void> {
+    if (edit.kind === "rename-host") {
+      await mustInvoke("rename_host", { hostId: edit.id, name });
+    } else {
+      await mustInvoke("edit_recent_connection", {
+        recentId: edit.id,
+        name: edit.kind === "remove-recent" ? null : name,
+      });
+    }
+    await refresh();
+    setLibraryEdit(null);
+  }
 
   /**
    * Carry everything discovery learned into the new-host draft.
@@ -1627,6 +1669,10 @@ export function Library({
         onSelect: () => editHost(host),
       },
       {
+        label: t("library.menuRename"),
+        onSelect: () => setLibraryEdit({ kind: "rename-host", id: host.id, name: host.friendlyName }),
+      },
+      {
         label: host.favorite
           ? t("library.menuRemoveFavorite")
           : t("library.menuAddFavorite"),
@@ -1956,21 +2002,28 @@ export function Library({
                     style={gridView ? gridCap(visibleRecentConnections.length, settings.compact) : undefined}
                   >
                     {visibleRecentConnections.map((entry) => (
-                      <li key={entry.id}>
+                      <li
+                        key={entry.id}
+                        className="relative min-w-0"
+                        onContextMenu={(event) => {
+                          event.preventDefault();
+                          setRecentMenu({ x: event.clientX, y: event.clientY, entry });
+                        }}
+                      >
                         <button
                           type="button"
                           className={classNames(
-                            "flex w-full gap-x-3 text-start hover:bg-accent/10 focus-visible:outline focus-visible:-outline-offset-2 focus-visible:outline-accent",
+                            "flex w-full text-start hover:bg-accent/10 focus-visible:outline focus-visible:-outline-offset-2 focus-visible:outline-accent",
                             gridView
-                              ? "h-full flex-wrap items-center gap-y-1 rounded-lg border border-subtle bg-raised px-3 py-3"
-                              : "items-center px-3 py-2",
+                              ? "h-full flex-col items-stretch rounded-lg border border-subtle bg-raised"
+                              : "items-center gap-x-3 py-2 ps-3 pe-12",
                           )}
                           onClick={() => entry.address === null
                             ? setHelpView("overview")
                             : connectAdHoc(entry.protocol, entry.address, entry.port, entry.name)}
                         >
-                          <IconMonitor size={16} aria-hidden="true" className={classNames("shrink-0", gridView && "text-accent")} />
-                          <span className="min-w-0 flex-1">
+                          <LibraryThumbnail host={entry} large={gridView} />
+                          <span className={classNames("min-w-0 flex-1", gridView && "px-3 pt-2.5")}>
                             <span className="block truncate">
                               {entry.address === null ? t("library.recentInvitation") : entry.name}
                             </span>
@@ -1980,9 +2033,30 @@ export function Library({
                               </bdi>
                             ) : null}
                           </span>
-                          <span className={classNames("shrink-0 text-xs text-secondary", gridView && "basis-full ps-7")}>
+                          <span className={classNames(
+                            "truncate text-xs text-secondary",
+                            gridView ? "px-3 pb-2.5 pt-1" : "max-w-[38%] shrink-0",
+                          )}>
                             {timeAgo(entry.connectedAt, t, lang)}
                           </span>
+                        </button>
+                        <button
+                          type="button"
+                          aria-haspopup="menu"
+                          aria-expanded={recentMenu?.entry.id === entry.id}
+                          aria-label={t("library.recentActions", {
+                            name: entry.address === null ? t("library.recentInvitation") : entry.name,
+                          })}
+                          className={classNames(
+                            "absolute end-2 grid size-8 place-items-center rounded-sm text-secondary hover:text-primary focus-visible:outline focus-visible:outline-accent",
+                            gridView ? "top-2 border border-subtle bg-raised hover:bg-surface" : "top-1/2 -translate-y-1/2 hover:bg-accent/10",
+                          )}
+                          onClick={(event) => {
+                            const anchor = event.currentTarget.getBoundingClientRect();
+                            setRecentMenu({ x: anchor.left, y: anchor.bottom, entry });
+                          }}
+                        >
+                          <IconMore size={16} aria-hidden="true" />
                         </button>
                       </li>
                     ))}
@@ -2040,10 +2114,7 @@ export function Library({
                       showProtocol={showProtocol}
                       scrollerRef={containerRef}
                       onConnect={connectHost}
-                      onContextMenu={(e, h) => {
-                        e.preventDefault();
-                        openCtxMenu(e, h);
-                      }}
+                      onContextMenu={openCtxMenu}
                     />
                   )
                 ) : null}
@@ -2137,11 +2208,42 @@ export function Library({
           x={ctxMenu.x}
           y={ctxMenu.y}
           items={
-            selectedIds.size > 1 && selectedIds.has(ctxMenu.host.id)
+            !ctxMenu.forHostButton && selectedIds.size > 1 && selectedIds.has(ctxMenu.host.id)
               ? multiMenuItems([...selectedIds])
               : menuItemsFor(ctxMenu.host)
           }
           onClose={() => setCtxMenu(null)}
+        />
+      ) : null}
+      {recentMenu ? (
+        <ContextMenu
+          x={recentMenu.x}
+          y={recentMenu.y}
+          items={[
+            ...(recentMenu.entry.address === null ? [] : [
+              {
+                label: t("library.menuRename"),
+                onSelect: () => setLibraryEdit({
+                  kind: "rename-recent", id: recentMenu.entry.id, name: recentMenu.entry.name,
+                }),
+              },
+              {
+                label: t("library.saveRecent"),
+                onSelect: () => void saveRecent(recentMenu.entry),
+              },
+            ]),
+            {
+              label: t("library.removeRecent"),
+              danger: true,
+              separatorAbove: recentMenu.entry.address !== null,
+              onSelect: () => setLibraryEdit({
+                kind: "remove-recent",
+                id: recentMenu.entry.id,
+                name: recentMenu.entry.address === null ? t("library.recentInvitation") : recentMenu.entry.name,
+              }),
+            },
+          ]}
+          onClose={() => setRecentMenu(null)}
         />
       ) : null}
       {groupMenu ? (
@@ -2168,6 +2270,13 @@ export function Library({
           existingHosts={hosts}
           onSave={saveDraft}
           onClose={() => setHostDialog(null)}
+        />
+      ) : null}
+      {libraryEdit ? (
+        <LibraryEditDialog
+          edit={libraryEdit}
+          onClose={() => setLibraryEdit(null)}
+          onSubmit={(name) => applyLibraryEdit(libraryEdit, name)}
         />
       ) : null}
       {namePrompt ? (
@@ -2265,7 +2374,7 @@ function VirtualHostGrid({
   onConnect: (h: HostProfile) => void;
   onEdit: (h: HostProfile) => void;
   onWake: (h: HostProfile) => void;
-  onContextMenu: (e: React.MouseEvent, h: HostProfile) => void;
+  onContextMenu: (e: HostMenuPosition, h: HostProfile) => void;
 }): ReactNode {
   const shellRef = useRef<HTMLDivElement | null>(null);
   const gridRef = useRef<HTMLDivElement | null>(null);
@@ -2370,10 +2479,7 @@ function VirtualHostGrid({
           onConnect={() => onConnect(h)}
           onEdit={() => onEdit(h)}
           onWake={() => onWake(h)}
-          onContextMenu={(e) => {
-            e.preventDefault();
-            onContextMenu(e, h);
-          }}
+          onContextMenu={(e) => onContextMenu(e, h)}
         />,
       );
     }
@@ -2524,7 +2630,7 @@ function HostListView({
   tags: { id: string; name: string; color: string }[];
   selectedIds: ReadonlySet<string>;
   onConnect: (h: HostProfile) => void;
-  onContextMenu: (e: React.MouseEvent, h: HostProfile) => void;
+  onContextMenu: (e: HostMenuPosition, h: HostProfile) => void;
   /** The library pane's scroller; windowing follows its scrollTop. */
   scrollerRef: React.RefObject<HTMLDivElement | null>;
   /** The library holds more than one protocol, so the column earns its width. */
@@ -2652,7 +2758,7 @@ function HostRow({
   selected: boolean;
   showProtocol?: boolean;
   onConnect: (h: HostProfile) => void;
-  onContextMenu: (e: React.MouseEvent, h: HostProfile) => void;
+  onContextMenu: (e: HostMenuPosition, h: HostProfile) => void;
 }): ReactNode {
   const activity = useTileActivity(h.id);
   const { t, lang } = useI18n();
@@ -2677,22 +2783,33 @@ function HostRow({
         selected ? "bg-accent/12" : "hover:bg-inset/60",
       )}
       onDoubleClick={() => onConnect(h)}
-      onContextMenu={(e) => onContextMenu(e, h)}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        onContextMenu(e, h);
+      }}
       onKeyDown={(e) => {
         if (e.key === "Enter") onConnect(h);
       }}
     >
-      <td className="px-3 py-2">
+      <td className="px-3 py-1">
         <span className="flex items-center gap-2">
+          <LibraryThumbnail host={{
+            address: h.address,
+            port: h.port,
+            protocol: hostProtocol(h),
+            profileId: h.id,
+            thumbnailAt: h.thumbnailAt,
+          }} />
           {/* The backend never reports reachability, so the row says only what
               is known: nothing. See `StatusDot` in HostTile for the tile. */}
           <span
-            className="h-2 w-2 rounded-full bg-tertiary/60"
+            className="h-2 w-2 shrink-0 rounded-full bg-tertiary/60"
             role="img"
             aria-label={t("common.statusUnknown")}
           />
-          <span className="font-medium text-primary">{h.friendlyName}</span>
+          <span className="flex-1 font-medium text-primary">{h.friendlyName}</span>
           {selected ? <span className="sr-only"> {t("library.rowSelected")}</span> : null}
+          <HostOptionsButton name={h.friendlyName} onOpen={(position) => onContextMenu(position, h)} />
         </span>
       </td>
       <td className="mono px-3 py-2 text-secondary">
@@ -2744,6 +2861,73 @@ function RowBandwidth({
 // ------------------------------------------------------------- name prompt
 
 const TAG_COLORS = ["#e5544b", "#e5a53a", "#34c26b", "#4f8ef7", "#8a63e8", "#e560a8"];
+
+function LibraryEditDialog({
+  edit,
+  onClose,
+  onSubmit,
+}: {
+  edit: LibraryEdit;
+  onClose: () => void;
+  onSubmit: (name: string) => Promise<void>;
+}): ReactNode {
+  const t = useT();
+  const [name, setName] = useState(edit.name);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const remove = edit.kind === "remove-recent";
+  const title = t(remove
+    ? "library.removeRecentTitle"
+    : edit.kind === "rename-recent" ? "library.renameRecentTitle" : "library.renameSavedTitle");
+
+  async function submit() {
+    const value = name.trim();
+    if (busy || (!remove && !value)) return;
+    setBusy(true);
+    setError("");
+    try {
+      await onSubmit(value);
+    } catch (error) {
+      setError(t("library.editRecentFailed", { reason: describeError(error) }));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog title={title} onClose={() => { if (!busy) onClose(); }} width={420} danger={remove}>
+      <form className="space-y-4" onSubmit={(event) => {
+        event.preventDefault();
+        void submit();
+      }}>
+        {remove ? (
+          <p className="text-sm text-secondary">{t("library.removeRecentBody", { name: edit.name })}</p>
+        ) : (
+          <label className="block space-y-1.5 text-sm">
+            <span>{t("host.name")}</span>
+            <input
+              data-autofocus
+              className="field"
+              value={name}
+              maxLength={256}
+              readOnly={busy}
+              onChange={(event) => setName(event.target.value)}
+            />
+          </label>
+        )}
+        {error ? <p className="text-sm text-danger" role="alert">{error}</p> : null}
+        <div className="flex justify-end gap-2.5">
+          <button type="button" className="btn-secondary" onClick={onClose} disabled={busy} data-autofocus={remove || undefined}>
+            {t("host.cancel")}
+          </button>
+          <button type="submit" className={remove ? "btn-danger" : "btn-primary"} disabled={busy || (!remove && !name.trim())}>
+            {t(remove ? "library.removeRecent" : "host.saveChanges")}
+          </button>
+        </div>
+      </form>
+    </Dialog>
+  );
+}
 
 function NamePromptDialog({
   kind,

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-edit-recent-connection"
+description = "Enables the edit_recent_connection command without any pre-configured scope."
+commands.allow = ["edit_recent_connection"]
+
+[[permission]]
+identifier = "deny-edit-recent-connection"
+description = "Denies the edit_recent_connection command without any pre-configured scope."
+commands.deny = ["edit_recent_connection"]

@@ -5,6 +5,7 @@
 //! the *policy* around that: which captures are allowed to reach the store, and
 //! how the rest of the app hears that a tile image changed.
 
+use remote_core::ProtocolKind;
 use std::time::{Duration, Instant};
 
 /// Broadcast after a thumbnail file is written, so every window showing the
@@ -61,8 +62,8 @@ pub fn validate_frame(width: u32, height: u32, body_len: usize) -> Result<(), St
 /// Namespaced so it can never collide with a profile UUID, and stable for a
 /// given endpoint so reconnecting to the same discovered machine refreshes the
 /// same image.
-pub fn discovered_key(address: &str, port: u16) -> String {
-    format!("discovered:{address}:{port}")
+pub fn discovered_key(protocol: ProtocolKind, address: &str, port: u16) -> String {
+    format!("discovered:{}:{address}:{port}", protocol.as_str())
 }
 
 #[derive(Default, Debug)]
@@ -84,12 +85,12 @@ impl ThumbnailPolicy {
     pub fn claim(
         &mut self,
         profile_id: Option<&str>,
-        endpoint: Option<(&str, u16)>,
+        endpoint: Option<(ProtocolKind, &str, u16)>,
         now: Instant,
     ) -> Option<String> {
         let key = match (profile_id, endpoint) {
             (Some(id), _) => id.to_string(),
-            (None, Some((addr, port))) => discovered_key(addr, port),
+            (None, Some((protocol, addr, port))) => discovered_key(protocol, addr, port),
             (None, None) => return None,
         };
         if !should_store(self.last, now, MIN_CAPTURE_GAP) {
@@ -112,8 +113,8 @@ mod tests {
         let mut policy = ThumbnailPolicy::default();
         let now = Instant::now();
         assert_eq!(
-            policy.claim(None, Some(("192.168.77.150", 5900)), now),
-            Some("discovered:192.168.77.150:5900".to_string())
+            policy.claim(None, Some((ProtocolKind::Vnc, "192.168.77.150", 5900)), now),
+            Some("discovered:vnc:192.168.77.150:5900".to_string())
         );
     }
 
@@ -122,16 +123,20 @@ mod tests {
         let mut policy = ThumbnailPolicy::default();
         let now = Instant::now();
         assert_eq!(
-            policy.claim(Some("uuid-1"), Some(("10.0.0.5", 5901)), now),
+            policy.claim(
+                Some("uuid-1"),
+                Some((ProtocolKind::Vnc, "10.0.0.5", 5901)),
+                now
+            ),
             Some("uuid-1".to_string())
         );
     }
 
     #[test]
     fn discovered_key_is_namespaced_and_stable() {
-        assert_eq!(discovered_key("10.0.0.5", 5901), "discovered:10.0.0.5:5901");
-        // Never collides with a profile UUID.
-        assert!(discovered_key("10.0.0.5", 5901).starts_with("discovered:"));
+        let key = discovered_key(ProtocolKind::Vnc, "10.0.0.5", 5901);
+        assert_eq!(key, "discovered:vnc:10.0.0.5:5901");
+        assert_ne!(key, discovered_key(ProtocolKind::Rdp, "10.0.0.5", 5901));
     }
 
     /// The two halves of the feature live in different crates: this module
@@ -142,7 +147,7 @@ mod tests {
     #[test]
     fn the_store_can_persist_a_discovered_key_across_a_restart() {
         let dir = tempfile::tempdir().unwrap();
-        let key = discovered_key("192.168.77.150", 5900);
+        let key = discovered_key(ProtocolKind::Vnc, "192.168.77.150", 5900);
         let rgba = vec![200u8; 64 * 64 * 4];
 
         {

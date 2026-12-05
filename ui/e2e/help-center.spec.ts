@@ -10,6 +10,10 @@ async function installRegistryFixture(page: Page, lookupError?: string, windowMo
   await page.addInitScript(({ deviceId, defaultOrigin, lookupError, windowMode, localNumber, lang, failInitialSession, recentHistory }) => {
       localStorage.setItem("deskvnc.language", lang);
       const savedHosts: unknown[] = [];
+      let recentEntries = recentHistory ? [
+        { id: "direct", name: "Device from history", address: deviceId, port: 0, protocol: "boundary", connectedAt: 1760000000 },
+        { id: "attended", name: "Old invitation", address: null, port: 0, protocol: "boundary", connectedAt: 1760000000 },
+      ] : [];
       const storedSettings = JSON.parse(localStorage.getItem("deskvnc.settings.v1") ?? "{}");
       localStorage.setItem("deskvnc.settings.v1", JSON.stringify({ ...storedSettings, onboarded: true, windowMode }));
       localStorage.setItem("deskvnc.pref.autoHideToolbar", "0");
@@ -130,12 +134,32 @@ async function installRegistryFixture(page: Page, lookupError?: string, windowMo
               case "stop_discovery":
               case "scan_network": discoveryCalls.push(command); return null;
               case "machine_identity": return { id: deviceId, number: localNumber };
-              case "get_app_setting":
-                if (args.key === "library.recent_connections" && recentHistory) return JSON.stringify([
-                  { id: "direct", name: "Device from history", address: deviceId, port: 0, protocol: "boundary", connectedAt: 1760000000 },
-                  { id: "attended", name: "Old invitation", address: null, port: 0, protocol: "boundary", connectedAt: 1760000000 },
-                ]);
+              case "get_thumbnail":
+                if (recentHistory && args.hostId === `discovered:${deviceId}:0`) {
+                  const png = atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jB1sAAAAASUVORK5CYII=");
+                  return Array.from(png, (byte) => byte.charCodeAt(0));
+                }
                 return null;
+              case "get_app_setting":
+                if (args.key === "library.recent_connections" && recentHistory) return JSON.stringify(recentEntries);
+                return null;
+              case "edit_recent_connection":
+                registryCalls.push({ command, args });
+                if (args.name === null) recentEntries = recentEntries.filter((entry) => entry.id !== args.recentId);
+                else recentEntries = recentEntries.map((entry) => entry.id === args.recentId ? { ...entry, name: String(args.name) } : entry);
+                return null;
+              case "save_recent_connection": {
+                registryCalls.push({ command, args });
+                const recent = recentEntries.find((entry) => entry.id === args.recentId);
+                if (!recent?.address) throw new Error("Recent connection not available");
+                const saved = {
+                  id: "saved-history-device", friendlyName: recent.name, address: recent.address,
+                  port: recent.port, protocol: recent.protocol, lastConnected: recent.connectedAt,
+                  tags: [], groupId: null, thumbnailAt: null, connectCount: 1, favorite: false,
+                };
+                savedHosts.push(saved);
+                return saved;
+              }
               case "list_hosts": return savedHosts;
               case "save_host":
                 savedHosts.push(args.profile);
@@ -277,10 +301,13 @@ for (const width of [360, 1120]) {
 test("changes the display of reusable history, remembers it after reload, and filters by search", async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 720 });
   await installRegistryFixture(page, undefined, undefined, "en", false, true);
-  const remembered = page.getByRole("button", { name: /Device from history/ });
+  const remembered = page.getByRole("button", { name: /^Device from history/ });
   await expect(remembered).toBeVisible();
   await expect(page.getByText(/new invitation required/)).toHaveCount(0);
   const history = page.getByRole("list").filter({ has: remembered });
+  const preview = history.locator("img");
+  await expect(preview).toBeVisible();
+  await expect.poll(() => preview.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(1);
   const listView = page.getByRole("button", { name: "List view", exact: true });
   const gridView = page.getByRole("button", { name: "Grid view", exact: true });
   await expect(gridView).toHaveAttribute("aria-pressed", "true");
@@ -292,6 +319,7 @@ test("changes the display of reusable history, remembers it after reload, and fi
   await page.reload();
   await expect(listView).toHaveAttribute("aria-pressed", "true");
   await expect(history).toHaveCSS("display", "block");
+  await expect(preview).toBeVisible();
   await gridView.click();
   await expect(history).toHaveCSS("display", "grid");
   const search = page.getByRole("combobox", { name: "Search hosts" });
@@ -301,6 +329,41 @@ test("changes the display of reusable history, remembers it after reload, and fi
   await expect(remembered).toBeVisible();
   await remembered.click();
   await expect(page.getByRole("tab", { name: /Device from history/ })).toBeVisible();
+});
+
+test("renames, saves and clears history from the recent connection menu", async ({ page }) => {
+  await page.setViewportSize({ width: 1120, height: 720 });
+  const { readCalls } = await installRegistryFixture(page, undefined, undefined, "en", false, true);
+  const actions = page.getByRole("button", { name: "Actions for Device from history" });
+  await actions.focus();
+  await actions.press("Enter");
+  let menu = page.getByRole("menu");
+  await menu.getByRole("menuitem", { name: "Rename…" }).click();
+  const rename = page.getByRole("dialog", { name: "Rename recent connection" });
+  await expect(rename.getByRole("textbox", { name: "Name" })).toHaveValue("Device from history");
+  await rename.getByRole("textbox", { name: "Name" }).fill("Support workstation");
+  await rename.getByRole("button", { name: "Save Changes" }).click();
+  await expect(rename).toBeHidden();
+  await expect.poll(readCalls).toContainEqual({ command: "edit_recent_connection", args: { recentId: "direct", name: "Support workstation" } });
+
+  const renamed = page.getByRole("button", { name: "Actions for Support workstation" });
+  await renamed.click();
+  await menu.getByRole("menuitem", { name: "Save to library" }).click();
+  await expect.poll(readCalls).toContainEqual({ command: "save_recent_connection", args: { recentId: "direct" } });
+  await expect(renamed).toHaveCount(0);
+  await expect(page.getByText("Support workstation", { exact: true })).toBeVisible();
+
+  await page.getByRole("button", { name: /^Recent/ }).click();
+  const invitation = page.getByRole("button", { name: /^Actions for Previous support session/ });
+  await invitation.click();
+  await expect(menu.getByRole("menuitem", { name: "Rename…" })).toHaveCount(0);
+  await expect(menu.getByRole("menuitem", { name: "Save to library" })).toHaveCount(0);
+  await menu.getByRole("menuitem", { name: "Remove from history" }).click();
+  const remove = page.getByRole("dialog", { name: "Remove recent connection" });
+  await remove.getByRole("button", { name: "Remove from history" }).click();
+  await expect(remove).toBeHidden();
+  await expect(invitation).toHaveCount(0);
+  await expect.poll(readCalls).toContainEqual({ command: "edit_recent_connection", args: { recentId: "attended", name: null } });
 });
 
 test("opens an Arabic-Indic device number directly from search", async ({ page }) => {

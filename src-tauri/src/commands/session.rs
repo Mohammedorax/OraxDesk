@@ -879,6 +879,7 @@ fn record_successful_connection(
         endpoint.protocol == ProtocolKind::Boundary && endpoint.address.starts_with("boundary-");
     let recent = vnc_store::RecentConnection {
         id: session_id.to_owned(),
+        custom_name: false,
         name: if attended {
             String::new()
         } else {
@@ -3355,10 +3356,9 @@ pub fn publish_live_preview(
         if entry.window_label != window.label() {
             return Ok(());
         }
-        entry
-            .profile_id
-            .clone()
-            .unwrap_or_else(|| crate::thumbnail::discovered_key(&entry.address, entry.port))
+        entry.profile_id.clone().unwrap_or_else(|| {
+            crate::thumbnail::discovered_key(entry.protocol(), &entry.address, entry.port)
+        })
     };
     if key.is_empty() || key.len() > framing::MAX_PREVIEW_KEY_LEN {
         return Ok(());

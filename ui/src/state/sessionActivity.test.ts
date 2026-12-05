@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { legacyBoundaryThumbKey } from "../lib/types";
 import {
   STALE_MS,
   buildActivityLookup,
@@ -15,6 +16,7 @@ function session(overrides: Partial<ActivitySession> = {}): ActivitySession {
     profileId: "host-1",
     address: "192.168.1.20",
     port: 5900,
+    protocol: "vnc",
     lastStatsAt: 1_000,
     latest: sample(1_000_000),
     samples: [sample(1_000_000)],
@@ -26,8 +28,19 @@ describe("sessionKeyOf", () => {
   it("uses the profile id when there is one, the endpoint otherwise", () => {
     expect(sessionKeyOf({ profileId: "host-1", address: "10.0.0.2", port: 5900 })).toBe("host-1");
     expect(sessionKeyOf({ profileId: null, address: "10.0.0.2", port: 5901 })).toBe(
-      "discovered:10.0.0.2:5901",
+      "discovered:vnc:10.0.0.2:5901",
     );
+    expect(sessionKeyOf({ profileId: null, protocol: "rdp", address: "10.0.0.2", port: 5901 })).toBe(
+      "discovered:rdp:10.0.0.2:5901",
+    );
+  });
+
+  it("reads a legacy thumbnail only for a canonical Boundary device key and port", () => {
+    const deviceKey = "a".repeat(64);
+    expect(legacyBoundaryThumbKey("boundary", deviceKey, 0)).toBe(`discovered:${deviceKey}:0`);
+    expect(legacyBoundaryThumbKey("rdp", deviceKey, 0)).toBeNull();
+    expect(legacyBoundaryThumbKey("boundary", deviceKey, 5900)).toBeNull();
+    expect(legacyBoundaryThumbKey("boundary", "135790246", 0)).toBeNull();
   });
 });
 

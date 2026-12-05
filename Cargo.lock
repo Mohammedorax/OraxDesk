@@ -2326,6 +2326,7 @@ dependencies = [
  "vnc-input-capture",
  "vnc-store",
  "vnc-transport",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

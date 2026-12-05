@@ -12,7 +12,7 @@
  *                          window's JS (see hooks/useLivePreview.ts)
  *
  * Tiles look themselves up by the SAME key the thumbnail store uses: a saved
- * host's profile id, or `discovered:<address>:<port>` for an ad-hoc session
+ * host's profile id, or `discovered:<protocol>:<address>:<port>` for an ad-hoc session
  * (see `sessionKeyOf` in `state/sessionActivity.ts`).
  *
  * The registry is a per-key subscription store rather than a plain context
@@ -35,7 +35,7 @@ import {
 import { Channel } from "@tauri-apps/api/core";
 import { emit } from "@tauri-apps/api/event";
 import type { ProtocolKind, SessionStats } from "../lib/types";
-import { isProtocolKind } from "../lib/types";
+import { DEFAULT_PORT, isProtocolKind } from "../lib/types";
 import { inTauri, safeInvoke, safeListen } from "../lib/tauri";
 import { parsePreviewMessage, type PreviewMessage } from "../render/previewProtocol";
 import {
@@ -62,16 +62,12 @@ const MAX_SAMPLES = 60;
 
 /** Flat payloads of `sessions://event` (Rust `app.emit`, camelCase). */
 type SessionsEventPayload =
-  | { type: "started"; sessionId: string; profileId: string | null; address: string; port: number }
+  | ({ type: "started" } & ActiveSessionRow)
   | { type: "state"; sessionId: string; state: string }
   | { type: "ended"; sessionId: string };
 
 /** Payload of `sessions://stats`, top-level camelCase, `stats` snake_case. */
-interface SessionsStatsPayload {
-  sessionId: string;
-  profileId: string | null;
-  address: string;
-  port: number;
+interface SessionsStatsPayload extends ActiveSessionRow {
   stats: SessionStats;
 }
 
@@ -131,17 +127,13 @@ const num = (v: unknown): number =>
   typeof v === "number" && Number.isFinite(v) ? v : 0;
 
 function blankSession(row: ActiveSessionRow, state: string): LiveSession {
+  const protocol = isProtocolKind(row.protocol) ? row.protocol : "vnc";
   return {
     sessionId: row.sessionId,
-    // Carried so a tile can show which protocol is live on it. The tile KEY
-    // deliberately does not change: two protocols to one machine use
-    // different ports, so `discovered:<address>:<port>` is already distinct
-    // and a VNC and an RDP session to one box get two tiles, which is
-    // correct, they are two different things to look at.
-    protocol: isProtocolKind(row.protocol) ? row.protocol : "vnc",
+    protocol,
     profileId: typeof row.profileId === "string" && row.profileId ? row.profileId : null,
     address: typeof row.address === "string" ? row.address : "",
-    port: num(row.port) || 5900,
+    port: Number.isFinite(row.port) ? row.port : DEFAULT_PORT[protocol],
     state,
     samples: [],
     latest: null,

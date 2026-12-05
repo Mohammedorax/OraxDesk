@@ -296,6 +296,24 @@ test("saved host cards expose distinct keyboard actions", async ({ page }) => {
   const card = page.getByRole("group", { name: /Studio Mac/ });
   const connect = card.getByRole("button", { name: "Connect to Studio Mac" });
   const edit = card.getByRole("button", { name: "Edit Studio Mac" });
+  const options = card.locator('button[aria-haspopup="menu"]');
+  await expect(options).toBeVisible();
+  await options.focus();
+  await options.press("Enter");
+  const menu = page.getByRole("menu");
+  const actions = menu.getByRole("menuitem", { disabled: false });
+  await expect(actions.first()).toBeFocused();
+  await page.keyboard.press("End");
+  await expect(actions.last()).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(options).toBeFocused();
+  await expect(page.getByRole("tab", { name: /Studio Mac/ })).toHaveCount(0);
+  await page.getByRole("button", { name: "List view", exact: true }).click();
+  const row = page.getByRole("row").filter({ hasText: "Studio Mac" });
+  await row.locator('button[aria-haspopup="menu"]').click();
+  await expect(menu).toBeVisible();
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Grid view", exact: true }).click();
   await expect(connect).toBeAttached();
   await edit.focus();
   await expect(edit).toBeFocused();
@@ -327,6 +345,9 @@ test("reports only verified credential storage and exposes vault unlock when loc
 });
 
 test("language lives in Appearance and runbooks remain opt-in across restarts", async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "userAgent", { get: () => "OraxDesk Linux test" });
+  });
   await openLibrary(page, "en", "dark");
   await expect(page.getByRole("button", { name: "Runbooks", exact: true })).toBeHidden();
   await page.getByRole("button", { name: "Preferences", exact: true }).click();
@@ -370,6 +391,7 @@ for (const autostartAvailable of [true, false]) {
     await page.getByRole("button", { name: "Preferences", exact: true }).click();
     const dialog = page.getByRole("dialog", { name: "Preferences" });
     await dialog.getByRole("button", { name: "Other settings", exact: true }).click();
+    await expect(dialog.getByRole("switch", { name: "Keep the menu bar visible during sessions" })).toHaveCount(0);
     const toggle = dialog.getByRole("switch", { name: "Start with Windows" });
     if (autostartAvailable) {
       await expect(toggle).toBeChecked();
@@ -378,41 +400,86 @@ for (const autostartAvailable of [true, false]) {
       await dialog.getByRole("searchbox").fill("Start with Windows");
       await expect(dialog.getByRole("status")).toContainText("No results");
     }
+    await dialog.getByRole("searchbox").fill("keep the menu bar visible");
+    await expect(dialog.getByRole("status")).toContainText("No results");
   });
 }
 
-test("session menus start hidden and bare Alt reveals them", async ({ page }) => {
-  await page.addInitScript(() => {
-    const menuStates: boolean[] = [];
-    let callbackId = 0;
-    Object.assign(window, {
-      menuStates,
-      isTauri: true,
-      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
-      __TAURI_INTERNALS__: {
-        metadata: {
-          currentWindow: { label: "session-e2e" },
-          currentWebview: { label: "session-e2e", windowLabel: "session-e2e" },
+for (const detached of [false, true]) {
+  test(`Windows ${detached ? "detached session" : "library"} menu is transient`, async ({ page }) => {
+    await page.addInitScript((detached) => {
+      Object.defineProperty(navigator, "userAgent", { get: () => "OraxDesk Windows test" });
+      const label = detached ? "session-e2e" : "main";
+      const menuStates: boolean[] = [];
+      const callbacks = new Map<number, (event: { payload: null }) => void>();
+      let callbackId = 0;
+      let dismissHandler: number | undefined;
+      let fullscreen = false;
+      localStorage.setItem("deskvnc.settings.v1", JSON.stringify({ onboarded: true, showSessionMenu: true }));
+      Object.assign(window, {
+        menuStates,
+        simulateFullscreen: () => { fullscreen = true; },
+        dismissMenu: () => {
+          if (dismissHandler !== undefined) callbacks.get(dismissHandler)?.({ payload: null });
         },
-        transformCallback: () => ++callbackId,
-        invoke: async (command: string, args?: { visible: boolean }) => {
-          if (command === "set_session_menu_visible" && args) menuStates.push(args.visible);
-          if (command === "plugin:event|listen") return ++callbackId;
-          return null;
+        isTauri: true,
+        __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
+        __TAURI_INTERNALS__: {
+          metadata: {
+            currentWindow: { label },
+            currentWebview: { label, windowLabel: label },
+          },
+          transformCallback: (callback: (event: { payload: null }) => void) => {
+            const id = ++callbackId;
+            callbacks.set(id, callback);
+            return id;
+          },
+          invoke: async (command: string, args?: { visible?: boolean; event?: string; handler?: number }) => {
+            if (command === "set_session_menu_visible" && typeof args?.visible === "boolean") {
+              menuStates.push(args.visible);
+              return args.visible && !fullscreen;
+            }
+            if (command === "plugin:event|listen") {
+              if (args?.event === "menu://dismiss") dismissHandler = args.handler;
+              return ++callbackId;
+            }
+            return command.startsWith("list_") || command === "inbox_list" ? [] : null;
+          },
         },
-      },
+      });
+    }, detached);
+    await page.goto(detached ? "/?sessionId=e2e" : "/");
+    const visible = () => page.evaluate(() => (window as unknown as { menuStates: boolean[] }).menuStates.at(-1));
+    await expect.poll(visible).toBe(false);
+    await page.keyboard.press("Alt+x");
+    await page.keyboard.press("Alt+Tab");
+    await page.keyboard.press("Control+Alt");
+    await page.keyboard.down("x");
+    await page.keyboard.press("Alt");
+    await page.keyboard.up("x");
+    expect(await visible()).toBe(false);
+    await page.keyboard.press("Alt");
+    await expect.poll(visible).toBe(true);
+    await page.keyboard.press("Escape");
+    await expect.poll(visible).toBe(false);
+    await page.keyboard.press("Alt");
+    await expect.poll(visible).toBe(true);
+    await page.evaluate(() => (window as unknown as { dismissMenu: () => void }).dismissMenu());
+    await expect.poll(visible).toBe(false);
+    await page.keyboard.press("Alt");
+    await expect.poll(visible).toBe(true);
+    await page.keyboard.press("Alt");
+    await expect.poll(visible).toBe(false);
+    const beforeFullscreen = await page.evaluate(() => {
+      const state = window as unknown as { simulateFullscreen: () => void; menuStates: boolean[] };
+      state.simulateFullscreen();
+      return state.menuStates.length;
     });
+    await page.keyboard.press("Alt");
+    await expect.poll(() => page.evaluate((index) =>
+      (window as unknown as { menuStates: boolean[] }).menuStates.slice(index), beforeFullscreen)).toEqual([true, false]);
   });
-  await page.goto("/?sessionId=e2e");
-  const states = () => page.evaluate(() => (window as unknown as { menuStates: boolean[] }).menuStates);
-  await expect.poll(async () => (await states()).at(-1)).toBe(false);
-  await page.keyboard.press("Alt+x");
-  expect((await states()).at(-1)).toBe(false);
-  await page.keyboard.press("Alt");
-  await expect.poll(async () => (await states()).at(-1)).toBe(true);
-  await page.keyboard.press("Alt");
-  await expect.poll(async () => (await states()).at(-1)).toBe(false);
-});
+}
 
 test("Nearby follows unsaved discoveries or the saved Network preference", async ({ page }) => {
   await page.addInitScript(() => {

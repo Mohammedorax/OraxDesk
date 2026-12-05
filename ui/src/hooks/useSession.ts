@@ -1077,7 +1077,7 @@ export function useSession(
       if (!inTauri()) {
         // Browser dev: same journey, minus the IPC (see mock.ts). Ad-hoc
         // sessions fall back to the endpoint key the shell uses.
-        const key = mockThumbnailKey(params.profileId, params.address, params.port);
+        const key = mockThumbnailKey(params.profileId, params.protocol, params.address, params.port);
         if (key) saveMockThumbnail(key, width, height, rgba);
         return key !== null;
       }

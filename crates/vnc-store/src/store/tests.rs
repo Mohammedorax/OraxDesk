@@ -1241,9 +1241,14 @@ fn recent_connections_are_persistent_and_separate_from_saved_hosts() {
         port: 0,
         protocol,
         connected_at: 123,
+        custom_name: false,
     };
+    // Data written by earlier versions lacks the custom-name marker.
+    store.set_setting("library.recent_connections", r#"[{"id":"old","name":"Work device","address":"MACHINE.","port":0,"protocol":"boundary","connectedAt":100}]"#).unwrap();
+    store
+        .edit_recent_connection("old", Some("Office display"))
+        .unwrap();
     for (id, address, protocol) in [
-        ("old", Some("MACHINE."), ProtocolKind::Boundary),
         ("new", Some("machine"), ProtocolKind::Boundary),
         ("manual", Some("machine"), ProtocolKind::Vnc),
         ("invited", None, ProtocolKind::Boundary),
@@ -1265,7 +1270,33 @@ fn recent_connections_are_persistent_and_separate_from_saved_hosts() {
             .iter()
             .map(|entry| entry.id.as_str())
             .collect::<Vec<_>>(),
-        ["invited", "manual", "new"]
+        ["invited", "manual", "old"]
     );
     assert!(recent[0].address.is_none());
+    assert_eq!(recent[2].name, "Office display");
+    assert!(recent[2].custom_name);
+    assert_eq!(recent[2].connected_at, 123);
+    assert!(reopened
+        .edit_recent_connection("invited", Some("Unsupported"))
+        .is_err());
+    assert!(reopened.save_recent_connection("invited").is_err());
+
+    let host = reopened.save_recent_connection("old").unwrap();
+    assert_eq!(host.friendly_name, "Office display");
+    assert_eq!(host.last_connected, Some(123));
+    assert_eq!(reopened.save_recent_connection("old").unwrap().id, host.id);
+    reopened.rename_host(&host.id, "Saved office").unwrap();
+    let updated = reopened.get_host(&host.id).unwrap().unwrap();
+    assert_eq!(updated.friendly_name, "Saved office");
+    assert_eq!(updated.last_connected, host.last_connected);
+    assert_eq!(updated.connect_count, host.connect_count);
+
+    // A repeat from an already-open menu must not recreate stale history.
+    reopened.edit_recent_connection("old", None).unwrap();
+    reopened.edit_recent_connection("old", None).unwrap();
+    assert!(reopened
+        .edit_recent_connection("old", Some("Stale"))
+        .is_err());
+    assert!(reopened.save_recent_connection("old").is_err());
+    assert_eq!(reopened.list_hosts().unwrap().len(), 1);
 }

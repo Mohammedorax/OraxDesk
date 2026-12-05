@@ -4,12 +4,15 @@
  */
 import {
   blankHostProfile,
+  discoveredThumbKey,
+  hostProtocol,
   type CredentialKind,
   type CredentialRequest,
   type DiscoveredHost,
   type HostGroup,
   type HostProfile,
   type HostTag,
+  type ProtocolKind,
 } from "./types";
 import { inTauri, type LocalKey } from "./tauri";
 
@@ -293,17 +296,6 @@ export function saveMockThumbnail(
 }
 
 /**
- * Thumbnail key for a machine that is not in the library.
- *
- * Mirrors `discoveredThumbKey` in `lib/types.ts` and `discovered_key` in
- * `src-tauri/src/thumbnail.rs`; duplicated here so the seeding below has no
- * import cycle with the components.
- */
-function discoveredKey(address: string, port: number): string {
-  return `discovered:${address}:${port}`;
-}
-
-/**
  * Which key a capture is stored under, browser-dev edition.
  *
  * Mirrors what the shell resolves from its session registry
@@ -314,11 +306,12 @@ function discoveredKey(address: string, port: number): string {
  */
 export function mockThumbnailKey(
   profileId: string | null,
+  protocol: ProtocolKind,
   address: string | null,
   port: number,
 ): string | null {
   if (profileId) return profileId;
-  return address ? discoveredKey(address, port) : null;
+  return address ? discoveredThumbKey(protocol, address, port) : null;
 }
 
 /** A recognisable fake desktop: gradient wallpaper with a window on top. */
@@ -372,7 +365,7 @@ function fakeDesktopRGBA(width: number, height: number, hue: number): Uint8Array
  * browser dev build cannot really run (there is no VNC server and no shell to
  * hold the session registry). This stands in for "you connected to this
  * machine once already": it writes a real PNG under the same
- * `discovered:<address>:<port>` key the Rust store uses and fires the same
+ * `discovered:<protocol>:<address>:<port>` key the Rust store uses and fires the same
  * update event, so everything downstream, request, fetch, blob, render, is
  * the production path.
  *
@@ -388,7 +381,7 @@ export function seedMockThumbnails(): string[] {
   const which = q.get("mockThumbs");
   const keys = [...q.getAll("mockThumb")];
   if (which === "discovered" || which === "all") {
-    for (const d of MOCK_DISCOVERED) keys.push(discoveredKey(d.address, d.port));
+    for (const d of MOCK_DISCOVERED) keys.push(discoveredThumbKey(hostProtocol(d), d.address, d.port));
   }
   if (which === "all") {
     for (const h of MOCK_HOSTS) keys.push(h.id);

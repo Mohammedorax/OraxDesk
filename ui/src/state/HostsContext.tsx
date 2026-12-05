@@ -64,11 +64,8 @@ function applyFavorites(list: HostProfile[], ids: Set<string>): HostProfile[] {
 
 /**
  * Session lifecycle broadcast (`src-tauri/src/commands/session.rs`). The
- * Library only cares about one of its payloads: `host-adopted`, sent when a
- * quick connect that ticked "remember this password" gained a host profile,
- * because the password had nowhere else to live. That host was created in
- * another window's session, so this is the only way the tile appears without
- * the user reopening the Library.
+ * Library refreshes saved hosts and connection history after mutations in
+ * another window, including automatic host adoption during a session.
  */
 const SESSIONS_EVENT = "sessions://event";
 
@@ -674,12 +671,11 @@ export function HostsProvider({ children }: { children: ReactNode }): ReactNode 
     };
   }, [refreshThumbnail]);
 
-  /** A session just turned itself into a saved host: re-read the list. */
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let cancelled = false;
     void safeListen<SessionsEvent>(SESSIONS_EVENT, (ev) => {
-      if (cancelled || (ev?.type !== "host-adopted" && ev?.type !== "connection-recorded")) return;
+      if (cancelled || (ev?.type !== "host-adopted" && ev?.type !== "connection-recorded" && ev?.type !== "library-changed")) return;
       void refresh();
     }).then((fn) => {
       if (cancelled) fn();

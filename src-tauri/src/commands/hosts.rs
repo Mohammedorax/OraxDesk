@@ -54,8 +54,8 @@ pub async fn save_host(
 /// a real name (no control characters, a sane length), a bare endpoint (no
 /// whitespace), and a port that can be dialled. Nothing here rewrites what
 /// was sent; a refusal is reported instead of a silent repair.
-fn validate_profile(profile: &HostProfile) -> Result<(), String> {
-    let name = profile.friendly_name.trim();
+fn validate_host_name(name: &str) -> Result<(), String> {
+    let name = name.trim();
     if name.is_empty() {
         return Err("a computer needs a name".into());
     }
@@ -65,6 +65,11 @@ fn validate_profile(profile: &HostProfile) -> Result<(), String> {
     if name.chars().any(char::is_control) {
         return Err("the name contains control characters".into());
     }
+    Ok(())
+}
+
+fn validate_profile(profile: &HostProfile) -> Result<(), String> {
+    validate_host_name(&profile.friendly_name)?;
     // A Boundary computer is saved by its lasting ID, for unattended
     // access. An invitation is temporary and is never a host.
     if profile.protocol == "boundary" {
@@ -260,6 +265,60 @@ pub async fn list_history(
 ) -> Result<Vec<HistoryEntry>, String> {
     let store = state.store.clone();
     super::blocking(move || store.list_history(host_id.as_deref(), limit.unwrap_or(100))).await
+}
+
+fn announce_library_change(app: &AppHandle) {
+    if let Err(error) = app.emit(
+        "sessions://event",
+        serde_json::json!({ "type": "library-changed" }),
+    ) {
+        tracing::warn!("could not announce the library change: {error}");
+    }
+}
+
+#[tauri::command]
+pub async fn rename_host(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host_id: String,
+    name: String,
+) -> Result<(), String> {
+    validate_host_name(&name)?;
+    let store = state.store.clone();
+    super::blocking(move || store.rename_host(&host_id, name.trim())).await?;
+    announce_library_change(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn edit_recent_connection(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    recent_id: String,
+    name: Option<String>,
+) -> Result<(), String> {
+    if let Some(name) = name.as_deref() {
+        validate_host_name(name)?;
+    }
+    let store = state.store.clone();
+    super::blocking(move || {
+        store.edit_recent_connection(&recent_id, name.as_deref().map(str::trim))
+    })
+    .await?;
+    announce_library_change(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn save_recent_connection(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    recent_id: String,
+) -> Result<HostProfile, String> {
+    let store = state.store.clone();
+    let profile = super::blocking(move || store.save_recent_connection(&recent_id)).await?;
+    announce_library_change(&app);
+    Ok(profile)
 }
 
 /// Thumbnail PNG for a host tile.

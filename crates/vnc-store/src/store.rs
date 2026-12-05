@@ -391,12 +391,16 @@ impl Store {
 
     pub fn get_host(&self, id: &str) -> Result<Option<HostProfile>> {
         let conn = self.conn.lock();
+        Self::read_host(&conn, id)
+    }
+
+    fn read_host(conn: &Connection, id: &str) -> Result<Option<HostProfile>> {
         let host = conn
             .query_row("SELECT * FROM hosts WHERE id = ?1", [id], host_from_row)
             .optional()?;
         match host {
             Some(mut h) => {
-                h.tags = host_tag_ids(&conn, id)?;
+                h.tags = host_tag_ids(conn, id)?;
                 Ok(Some(h))
             }
             None => Ok(None),
@@ -427,10 +431,16 @@ impl Store {
     pub fn save_host(&self, profile: &HostProfile) -> Result<()> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
+        Self::write_host(&tx, profile)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn write_host(tx: &rusqlite::Transaction<'_>, profile: &HostProfile) -> Result<()> {
         // The tag set is written as part of the same transaction as the
         // profile, so a tag that does not exist must be refused before
         // anything is written. See [`Store::set_host_tags`] for why.
-        check_tags_exist(&tx, &profile.tags)?;
+        check_tags_exist(tx, &profile.tags)?;
         let now = now_ts();
         tx.execute(
             "INSERT INTO hosts (
@@ -496,7 +506,20 @@ impl Store {
                 params![profile.id, tag_id],
             )?;
         }
-        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn rename_host(&self, id: &str, name: &str) -> Result<()> {
+        self.ensure_writable()?;
+        let changed = self.conn.lock().execute(
+            "UPDATE hosts SET friendly_name = ?1, updated_at = ?2 WHERE id = ?3",
+            params![name, now_ts(), id],
+        )?;
+        if changed == 0 {
+            return Err(Error::InvalidData(
+                "the saved computer is no longer available".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -912,38 +935,151 @@ impl Store {
     }
 
     /// Keep the ad-hoc connection list separate from saved hosts and credentials.
-    pub fn record_recent_connection(&self, entry: crate::RecentConnection) -> Result<()> {
-        const KEY: &str = "library.recent_connections";
-        const LIMIT: usize = 50;
+    pub fn record_recent_connection(&self, mut entry: crate::RecentConnection) -> Result<()> {
+        self.update_recent_connections(|entries| {
+            let address = entry.address.as_deref().map(normalize_address);
+            let matches_entry = |other: &crate::RecentConnection| {
+                other.id == entry.id
+                    || (address.is_some()
+                        && (
+                            other.protocol,
+                            other.address.as_deref().map(normalize_address).as_deref(),
+                            other.port,
+                        ) == (entry.protocol, address.as_deref(), entry.port))
+            };
+            let existing = entries
+                .iter()
+                .position(matches_entry)
+                .map(|index| entries.remove(index));
+            entries.retain(|other| !matches_entry(other));
+            if let Some(previous) = existing {
+                // Keep actions opened in another window attached to the same
+                // entry, and preserve names the user chose explicitly.
+                entry.id = previous.id;
+                if previous.custom_name {
+                    entry.name = previous.name;
+                    entry.custom_name = true;
+                }
+            }
+            entries.insert(0, entry);
+            entries.truncate(50);
+            Ok(())
+        })
+    }
+
+    pub fn edit_recent_connection(&self, id: &str, name: Option<&str>) -> Result<()> {
+        self.update_recent_connections(|entries| {
+            let index = entries.iter().position(|entry| entry.id == id);
+            if let Some(name) = name {
+                let entry = index
+                    .and_then(|index| entries.get_mut(index))
+                    .ok_or_else(|| {
+                        crate::Error::InvalidData(
+                            "the recent connection is no longer available".into(),
+                        )
+                    })?;
+                if entry.address.is_none() {
+                    return Err(crate::Error::InvalidData(
+                        "one-time invitations cannot be renamed".into(),
+                    ));
+                }
+                entry.name = name.to_owned();
+                entry.custom_name = true;
+            } else if let Some(index) = index {
+                entries.remove(index);
+            }
+            Ok(())
+        })
+    }
+
+    pub fn save_recent_connection(&self, id: &str) -> Result<HostProfile> {
         self.ensure_writable()?;
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let saved: Option<String> = tx
-            .query_row("SELECT value FROM settings WHERE key = ?1", [KEY], |row| {
-                row.get(0)
-            })
+        let entry = Self::read_recent_connections(&tx)?
+            .into_iter()
+            .find(|entry| entry.id == id)
+            .ok_or_else(|| {
+                Error::InvalidData("the recent connection is no longer available".into())
+            })?;
+        let address = entry
+            .address
+            .ok_or_else(|| Error::InvalidData("one-time invitations cannot be saved".into()))?;
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT id FROM hosts WHERE lower(rtrim(trim(address), '.')) = ?1
+             AND port = ?2 AND protocol = ?3 ORDER BY created_at, id LIMIT 1",
+                params![
+                    normalize_address(&address),
+                    entry.port,
+                    entry.protocol.as_str()
+                ],
+                |row| row.get(0),
+            )
             .optional()?;
-        let mut entries: Vec<crate::RecentConnection> = saved
+        if let Some(existing) = existing {
+            tx.execute(
+                "UPDATE hosts SET last_connected = ?1, connect_count = max(connect_count, 1)
+                 WHERE id = ?2 AND last_connected IS NULL",
+                params![entry.connected_at, existing],
+            )?;
+            let profile = Self::read_host(&tx, &existing)?.ok_or_else(|| {
+                Error::InvalidData("the saved computer is no longer available".into())
+            })?;
+            tx.commit()?;
+            return Ok(profile);
+        }
+        let profile = HostProfile {
+            friendly_name: if entry.name.trim().is_empty() {
+                address.clone()
+            } else {
+                entry.name
+            },
+            address,
+            port: entry.port,
+            protocol: entry.protocol.as_str().to_owned(),
+            last_connected: Some(entry.connected_at),
+            connect_count: 1,
+            ..HostProfile::default()
+        };
+        Self::write_host(&tx, &profile)?;
+        tx.commit()?;
+        Ok(profile)
+    }
+
+    const RECENT_CONNECTIONS_KEY: &str = "library.recent_connections";
+
+    fn read_recent_connections(conn: &Connection) -> Result<Vec<crate::RecentConnection>> {
+        let saved: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                [Self::RECENT_CONNECTIONS_KEY],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(saved
             .as_deref()
             .map(serde_json::from_str)
             .transpose()?
-            .unwrap_or_default();
-        let address = entry.address.as_deref().map(normalize_address);
-        entries.retain(|other| {
-            other.id != entry.id
-                && (address.is_none()
-                    || (
-                        other.protocol,
-                        other.address.as_deref().map(normalize_address).as_deref(),
-                        other.port,
-                    ) != (entry.protocol, address.as_deref(), entry.port))
-        });
-        entries.insert(0, entry);
-        entries.truncate(LIMIT);
+            .unwrap_or_default())
+    }
+
+    fn update_recent_connections(
+        &self,
+        edit: impl FnOnce(&mut Vec<crate::RecentConnection>) -> Result<()>,
+    ) -> Result<()> {
+        self.ensure_writable()?;
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut entries = Self::read_recent_connections(&tx)?;
+        edit(&mut entries)?;
         tx.execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            params![KEY, serde_json::to_string(&entries)?],
+            params![
+                Self::RECENT_CONNECTIONS_KEY,
+                serde_json::to_string(&entries)?
+            ],
         )?;
         tx.commit()?;
         Ok(())

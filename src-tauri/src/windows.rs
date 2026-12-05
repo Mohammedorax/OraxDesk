@@ -112,10 +112,21 @@ pub fn open_session_window(
         .inner_size(1280.0, 800.0)
         .min_inner_size(640.0, 480.0)
         .center()
-        .visible(!params.handoff)
+        .visible(!cfg!(windows) && !params.handoff)
         .focused(params.focus)
         .build()?;
     apply_brand_icon(&window);
+    #[cfg(windows)]
+    {
+        crate::menu::watch_native_menu_loop(&window);
+        set_menu_visible(&window, false);
+        if !params.handoff {
+            window.show()?;
+            if params.focus {
+                let _ = window.set_focus();
+            }
+        }
+    }
     Ok(window)
 }
 
@@ -174,8 +185,13 @@ pub fn set_fullscreen_on_monitor(
 ) -> Result<(), String> {
     if !fullscreen {
         window.set_fullscreen(false).map_err(|e| e.to_string())?;
-        set_menu_visible(window, true);
-        let _ = window.emit("menu://visibility", ());
+        #[cfg(windows)]
+        dismiss_menu(window);
+        #[cfg(not(windows))]
+        {
+            set_menu_visible(window, true);
+            let _ = window.emit("menu://visibility", ());
+        }
         return Ok(());
     }
 
@@ -203,8 +219,17 @@ pub fn set_fullscreen_on_monitor(
             .map_err(|e| e.to_string())?;
     }
     window.set_fullscreen(true).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    dismiss_menu(window);
+    #[cfg(not(windows))]
     set_menu_visible(window, false);
     Ok(())
+}
+
+#[cfg(windows)]
+pub fn dismiss_menu(window: &WebviewWindow) {
+    set_menu_visible(window, false);
+    let _ = window.emit_to(window.label(), "menu://dismiss", ());
 }
 
 /// Show or hide the window's menu bar.
@@ -220,23 +245,36 @@ pub fn set_fullscreen_on_monitor(
 pub fn set_menu_visible(window: &WebviewWindow, visible: bool) {
     #[cfg(not(target_os = "macos"))]
     {
-        if window
-            .is_menu_visible()
-            .is_ok_and(|current| current == visible)
+        let target = window.clone();
+        // Tauri's visibility query blocks while accessing the menu. Run the
+        // entire check and update on the UI thread so a queued relabel cannot
+        // wait on a menu lock held by the calling worker.
+        if let Err(error) =
+            window.run_on_main_thread(move || update_menu_visibility(&target, visible))
         {
-            return;
-        }
-        let r = if visible {
-            window.show_menu()
-        } else {
-            window.hide_menu()
-        };
-        if let Err(e) = r {
-            tracing::debug!(visible, "could not change menu visibility: {e}");
+            tracing::debug!(visible, %error, "could not schedule menu visibility change");
         }
     }
     #[cfg(target_os = "macos")]
     {
         let _ = (window, visible);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn update_menu_visibility(window: &WebviewWindow, visible: bool) {
+    if window
+        .is_menu_visible()
+        .is_ok_and(|current| current == visible)
+    {
+        return;
+    }
+    let r = if visible {
+        window.show_menu()
+    } else {
+        window.hide_menu()
+    };
+    if let Err(e) = r {
+        tracing::debug!(visible, "could not change menu visibility: {e}");
     }
 }

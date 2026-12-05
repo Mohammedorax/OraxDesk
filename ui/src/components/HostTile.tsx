@@ -1,9 +1,10 @@
 /** Host tiles for the Library grid: saved hosts and the discovered-but-unsaved band. */
 import { memo, useCallback, useEffect, useRef, type ReactNode } from "react";
-import type { DiscoveredHost, HostProfile, OsHint } from "../lib/types";
+import type { DiscoveredHost, HostProfile, OsHint, ProtocolKind } from "../lib/types";
 import {
   DEFAULT_PORT,
   discoveredThumbKey,
+  legacyBoundaryThumbKey,
   hostMac,
   hostProtocol,
   isWindowsNameSource,
@@ -17,7 +18,7 @@ import { createVisibleOnce, type VisibleOnce } from "../lib/visibleOnce";
 import { useHosts } from "../state/HostsContext";
 import { useLivePreviews, useTileActivity } from "../state/SessionsContext";
 import type { TileActivity } from "../state/sessionActivity";
-import { IconKey, IconMonitor, IconZap, IconEdit, IconLock, IconAlert, IconPlus } from "./icons";
+import { IconKey, IconMonitor, IconMore, IconZap, IconEdit, IconLock, IconAlert, IconPlus } from "./icons";
 
 /**
  * The OS badge.
@@ -280,32 +281,132 @@ function watchTile(el: Element, onVisible: () => void): () => void {
  * write paths (a save, and the capture event from another window) go
  * through `refreshThumbnail`, which was never behind this gate.
  */
-function useThumbnailWhenVisible(
-  key: string,
+function useThumbnailWhenVisible<Element extends HTMLElement>(
+  key: string | null,
   signal: unknown,
   request: (key: string) => void,
-): (el: HTMLDivElement | null) => void {
-  const elRef = useRef<HTMLDivElement | null>(null);
+  fallbackKey?: string | null,
+  legacyKey?: string | null,
+): (el: Element | null) => void {
+  const elRef = useRef<Element | null>(null);
   const seen = useRef(new Set<string>());
   useEffect(() => {
     const el = elRef.current;
-    if (!el) return;
+    if (!el || !key) return;
+    const requestKeys = (): void => {
+      request(key);
+      if (fallbackKey) request(fallbackKey);
+      if (legacyKey) request(legacyKey);
+    };
     // A webview with no observer falls back to the old behaviour: ask on
     // render. Eager, but never wrong, and every webview we ship in has one.
     if (seen.current.has(key) || typeof IntersectionObserver === "undefined") {
-      request(key);
+      requestKeys();
       return;
     }
     return watchTile(el, () => {
       seen.current.add(key);
-      request(key);
+      requestKeys();
     });
-  }, [key, signal, request]);
+  }, [key, fallbackKey, legacyKey, signal, request]);
   // Stable, so React never detaches and re-attaches the element on a
   // re-render of an already-watched tile.
-  return useCallback((el: HTMLDivElement | null) => {
+  return useCallback((el: Element | null) => {
     elRef.current = el;
   }, []);
+}
+
+function useHostThumbnail<Element extends HTMLElement>(
+  protocol: ProtocolKind,
+  address: string | null,
+  port: number,
+  profileId?: string,
+  thumbnailAt?: number | null,
+) {
+  const { thumbnailUrl, requestThumbnail } = useHosts();
+  const endpointKey = address ? discoveredThumbKey(protocol, address, port) : null;
+  const legacyKey = address ? legacyBoundaryThumbKey(protocol, address, port) : null;
+  const key = profileId ?? endpointKey;
+  const thumb = (key ? thumbnailUrl(key) : null)
+    ?? (profileId && endpointKey ? thumbnailUrl(endpointKey) : null)
+    ?? (legacyKey ? thumbnailUrl(legacyKey) : null);
+  const ref = useThumbnailWhenVisible<Element>(
+    key,
+    thumbnailAt,
+    requestThumbnail,
+    profileId ? endpointKey : null,
+    legacyKey,
+  );
+  return { thumb, ref };
+}
+
+export function LibraryThumbnail({
+  host,
+  large = false,
+}: {
+  host: {
+    address: string | null;
+    port: number;
+    protocol: ProtocolKind;
+    profileId?: string;
+    thumbnailAt?: number | null;
+  };
+  large?: boolean;
+}): ReactNode {
+  const { ref, thumb } = useHostThumbnail<HTMLSpanElement>(
+    host.protocol, host.address, host.port, host.profileId, host.thumbnailAt,
+  );
+  return (
+    <span
+      ref={ref}
+      aria-hidden="true"
+      className={classNames(
+        "inline-flex shrink-0 items-center justify-center",
+        large
+          ? "aspect-[16/10] w-full overflow-hidden rounded-t-lg bg-inset text-tertiary"
+          : "h-6 w-9 overflow-hidden rounded-sm bg-inset text-tertiary",
+      )}
+    >
+      {thumb ? (
+        <img src={thumb} alt="" draggable={false} className="h-full w-full object-cover" />
+      ) : (
+        <IconMonitor size={large ? 36 : 16} />
+      )}
+    </span>
+  );
+}
+
+export type HostMenuPosition = Pick<MouseEvent, "clientX" | "clientY"> & {
+  forHostButton?: boolean;
+};
+
+export function HostOptionsButton({
+  name,
+  onOpen,
+}: {
+  name: string;
+  onOpen: (position: HostMenuPosition) => void;
+}): ReactNode {
+  const t = useT();
+  const label = t("host.optionsAria", { name });
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      aria-haspopup="menu"
+      title={label}
+      className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-sm text-secondary hover:bg-inset hover:text-primary focus-visible:outline-2 focus-visible:outline-accent"
+      onClick={(e) => {
+        e.stopPropagation();
+        const rect = e.currentTarget.getBoundingClientRect();
+        onOpen({ clientX: rect.left, clientY: rect.bottom, forHostButton: true });
+      }}
+      onKeyDown={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
+    >
+      <IconMore size={16} aria-hidden="true" />
+    </button>
+  );
 }
 
 function HostTileView({
@@ -324,13 +425,12 @@ function HostTileView({
   onConnect: () => void;
   onEdit: () => void;
   onWake: () => void;
-  onContextMenu: (e: React.MouseEvent) => void;
+  onContextMenu: (position: HostMenuPosition) => void;
   /** True when the library holds more than one protocol; see
    *  {@link ProtocolBadge} for why it is all-or-nothing. */
   showProtocol?: boolean;
 }): ReactNode {
   const t = useT();
-  const { thumbnailUrl, requestThumbnail } = useHosts();
   const { livePreviews } = useLivePreviews();
 
   // Ask unconditionally rather than only when `thumbnailAt` is set. The PNG on
@@ -338,9 +438,10 @@ function HostTileView({
   // the two drift apart easily (an ad-hoc session writes a file against no
   // profile row at all). A host without one costs a single empty IPC reply,
   // whereas trusting a stale null leaves a tile permanently blank.
-  const tileRef = useThumbnailWhenVisible(host.id, host.thumbnailAt, requestThumbnail);
+  const { ref: tileRef, thumb } = useHostThumbnail<HTMLDivElement>(
+    hostProtocol(host), host.address, host.port, host.id, host.thumbnailAt,
+  );
 
-  const thumb = thumbnailUrl(host.id);
   // Subscribed to this host's key only: another session's stats tick, or a
   // preview frame for another tile, no longer repaints this one.
   const activity = useTileActivity(host.id);
@@ -367,7 +468,10 @@ function HostTileView({
         "active:scale-[0.98]",
       )}
       onDoubleClick={onConnect}
-      onContextMenu={onContextMenu}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        onContextMenu(e);
+      }}
     >
       {/* 16:10 live preview, thumbnail, or hashed-color placeholder */}
       <div className="relative aspect-[16/10] w-full overflow-hidden bg-inset">
@@ -428,6 +532,7 @@ function HostTileView({
               <IconKey size={14} />
             </span>
           ) : null}
+          <HostOptionsButton name={host.friendlyName} onOpen={onContextMenu} />
         </div>
         <div className="flex items-center gap-1.5 text-xs text-secondary">
           <span className="shrink-0 rounded-sm bg-inset px-1.5 py-px text-2xs font-medium text-tertiary">
@@ -569,14 +674,14 @@ export function DiscoveredTile({
   const inList = view === "list";
   const { thumbnailUrl, requestThumbnail } = useHosts();
   const { livePreviews } = useLivePreviews();
-  const key = discoveredThumbKey(host.address, host.port);
+  const key = discoveredThumbKey(hostProtocol(host), host.address, host.port);
 
   // The tile asks for its own image. Leaving this to the Library was the
   // reason a Nearby machine never showed one: the grid read the cache but
   // nothing ever populated it for an endpoint key, so the lookup was null on
   // every render no matter how many screenshots were on disk. Asked when the
   // tile can be seen, as a saved host's tile is.
-  const tileRef = useThumbnailWhenVisible(key, null, requestThumbnail);
+  const tileRef = useThumbnailWhenVisible<HTMLDivElement>(key, null, requestThumbnail);
 
   const image = thumb ?? thumbnailUrl(key);
   const activity = useTileActivity(key);

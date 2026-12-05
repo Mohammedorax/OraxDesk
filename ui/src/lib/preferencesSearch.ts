@@ -1,4 +1,4 @@
-import { normalizeArabicSearch } from "./util";
+import { isWindows, normalizeArabicSearch } from "./util";
 import type { MessageKey, Translate } from "./i18n";
 
 const INDEX = {
@@ -28,7 +28,8 @@ export function findPreferences(query: string, t: Translate, windowsStartup = fa
     const [heading, ...entries] = INDEX[tab];
     const title = t(heading);
     const keys: readonly MessageKey[] = tab === "Other" && windowsStartup ? [...entries, "prefs.windowsStartup"] : entries;
-    const matches = keys.map((key) => t(key)).filter((label) =>
+    const availableKeys = keys.filter((key) => key !== "prefs.showSessionMenu" || !isWindows);
+    const matches = availableKeys.map((key) => t(key)).filter((label) =>
       words.every((word) => normalize(label).includes(word)),
     );
     return matches.length ? matches.map((label) => ({ tab, label })) :

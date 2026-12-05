@@ -58,6 +58,9 @@ commit.**
 | `add_tag_to_hosts` | `invoke("add_tag_to_hosts", { hostIds, tagId })` | `void` |
 | `remove_tag_from_hosts` | `invoke("remove_tag_from_hosts", { hostIds, tagId })` | `void` |
 | `list_history` | `invoke("list_history", { hostId? limit? })` | `HistoryEntry[]` (newest first, `limit` defaults to 100) |
+| `rename_host` | `invoke("rename_host", { hostId, name })` | `null` |
+| `edit_recent_connection` | `invoke("edit_recent_connection", { recentId, name })` | `null` (pass `name: null` to remove) |
+| `save_recent_connection` | `invoke("save_recent_connection", { recentId })` | `HostProfile` (existing or newly saved profile) |
 | `get_thumbnail` | `invoke("get_thumbnail", { hostId })` | `ArrayBuffer`, raw PNG bytes, **empty** when there is no thumbnail |
 
 `set_hosts_group`, `add_tag_to_hosts` and `remove_tag_from_hosts` are the
@@ -1601,7 +1604,7 @@ lookup key, not a secret, and is rate limited server side.
 | `undock_session` | `invoke("undock_session", { sessionId, title })` | `void` |
 | `attach_session_view` | `invoke("attach_session_view", { sessionId, onEvent })` | `SessionConnectOutcome` |
 | `submit_terminal_checkpoint` | `invoke("submit_terminal_checkpoint", { sessionId, checkpointId, cols, rows, content })` | `void` |
-| `set_session_menu_visible` | `invoke("set_session_menu_visible", { visible })` | `void` |
+| `set_session_menu_visible` | `invoke("set_session_menu_visible", { visible })` | `boolean`, the requested visibility after applying the fullscreen rule |
 | `release_session_claim` | `invoke("release_session_claim", { sessionId })` | `void` |
 | `forget_certificate` | `invoke("forget_certificate", { host, port })` | `void` |
 
