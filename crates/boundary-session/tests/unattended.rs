@@ -87,7 +87,7 @@ async fn upload_resumes_with_the_same_helper_after_reconnect() -> anyhow::Result
         access.enabled = true;
         for peer in [&key, &other_key] {
             let id = peer.public().to_string();
-            access.trust(&id, "Helper", false)?;
+            access.trust(&id, "Helper", true)?;
             assert!(access.allow_tools(&id, true));
         }
         access.save(&access_path)?;
@@ -95,7 +95,7 @@ async fn upload_resumes_with_the_same_helper_after_reconnect() -> anyhow::Result
             local(),
             unattended::SecretKey::generate(),
             access_path,
-            || Ok(Box::new(Fake)),
+            || Ok(Box::new(OutageDesktop { moved: false })),
         );
         let address = loop {
             if let Some(Notice::Ready { address, .. }) = listener.notices.recv().await {
@@ -181,6 +181,10 @@ async fn upload_resumes_with_the_same_helper_after_reconnect() -> anyhow::Result
                 task.abort();
                 assert!(task.await.unwrap_err().is_cancelled());
                 assert!(registry.health().await.is_err());
+                first.input(Input::Move { x: 1.0, y: 1.0 })?;
+                first.frames.wait_for(|frame| {
+                    frame.as_ref().is_some_and(|frame| frame.rgba[0] < 100)
+                }).await?;
             }
             let offset = (chunk * CHUNK_BYTES) as u64;
             let data = vec![chunk as u8; CHUNK_BYTES];
@@ -313,6 +317,29 @@ async fn upload_resumes_with_the_same_helper_after_reconnect() -> anyhow::Result
         Ok(())
     })
     .await?
+}
+
+struct OutageDesktop {
+    moved: bool,
+}
+
+impl Desktop for OutageDesktop {
+    fn capture(&mut self) -> anyhow::Result<Frame> {
+        let mut frame = Fake.capture()?;
+        if self.moved {
+            frame.rgba.fill(64);
+        }
+        Ok(frame)
+    }
+
+    fn input(&mut self, input: Input) -> anyhow::Result<()> {
+        if matches!(input, Input::Move { .. }) {
+            self.moved = true;
+        }
+        Ok(())
+    }
+
+    fn release(&mut self) {}
 }
 
 struct Fake;

@@ -17,8 +17,8 @@
 
 use boundary_provision::{autostart, network::Profile};
 use boundary_session::{
+    unattended::{self, Access, Listener, Notice, SecretKey, MIN_PASSWORD},
     Approval, Event, Grants, Session,
-    unattended::{self, Access, Listener, MIN_PASSWORD, Notice, SecretKey},
 };
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -669,6 +669,7 @@ impl Model {
         }
         let mut finished = None;
         let mut invitation = None;
+        let mut received = Vec::new();
         if let Some(session) = self.session.as_mut() {
             while let Ok(event) = session.events.try_recv() {
                 match event {
@@ -706,7 +707,7 @@ impl Model {
                     // On the helper's side only.
                     Event::Tools(_) | Event::Clipboard(_) | Event::Paired { .. } => {}
                     Event::Activity(line) => keep(&mut self.activity, line),
-                    Event::ReceivedFile(path) => self.keep_received_file(path),
+                    Event::ReceivedFile(path) => received.push(path),
                     Event::ClipboardTooLong(value) => self.clipboard_too_long = value,
                     Event::Finished(result) => finished = Some(result),
                 }
@@ -818,20 +819,17 @@ impl Model {
             // The helper gave up, or nobody answered in time.
             self.ask = None;
         }
-        let mut received = Vec::new();
-        self.active.retain_mut(|active| {
-            loop {
-                match active.session.events.try_recv() {
-                    Ok(Event::Control(control)) => active.control = control,
-                    Ok(Event::Activity(line)) => keep(&mut active.activity, line),
-                    Ok(Event::ReceivedFile(path)) => received.push(path),
-                    Ok(Event::ClipboardTooLong(value)) => active.clipboard_too_long = value,
-                    Ok(Event::Finished(_)) | Err(mpsc::error::TryRecvError::Disconnected) => {
-                        break false;
-                    }
-                    Ok(_) => {}
-                    Err(mpsc::error::TryRecvError::Empty) => break true,
+        self.active.retain_mut(|active| loop {
+            match active.session.events.try_recv() {
+                Ok(Event::Control(control)) => active.control = control,
+                Ok(Event::Activity(line)) => keep(&mut active.activity, line),
+                Ok(Event::ReceivedFile(path)) => received.push(path),
+                Ok(Event::ClipboardTooLong(value)) => active.clipboard_too_long = value,
+                Ok(Event::Finished(_)) | Err(mpsc::error::TryRecvError::Disconnected) => {
+                    break false;
                 }
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => break true,
             }
         });
         for path in received {
@@ -1005,11 +1003,14 @@ impl Support {
         };
         if raise {
             show_main(app);
-        } else if new_files
-            && let Some(window) = app.get_webview_window("main")
-            && window.is_focused().is_ok_and(|focused| !focused)
-        {
-            let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
+        } else if new_files {
+            if let Some(window) = app
+                .get_webview_window("main")
+                .filter(|window| window.is_focused().is_ok_and(|focused| !focused))
+            {
+                let _ =
+                    window.request_user_attention(Some(tauri::UserAttentionType::Informational));
+            }
         }
         let Ok(value) = serde_json::to_value(&view) else {
             return;
