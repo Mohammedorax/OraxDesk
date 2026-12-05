@@ -43,6 +43,10 @@ probes exist and matter more than the socket options:
   5,000,000 rows read/day, 5 GB storage. Capacity at normal use is roughly
   5,000–8,000 devices active per day.
 - **Number lookup**: unauthenticated, rate limited per client address.
+  The Worker configuration adds separate Cloudflare Rate Limiting bindings for
+  registration, number lookups, and invitation-code resolution. Counters are
+  shared across isolates within a Cloudflare location and remain approximate.
+  The local guard remains active in self-hosted configurations without bindings.
 - **Address publication**: TTL one hour. A stale address is treated as no
   address (`GET /v1/devices/{id}/address` returns 404).
 - **Registration**: once at start plus a 48-hour keep-alive; `last_seen_at` is
@@ -51,8 +55,21 @@ probes exist and matter more than the socket options:
 **A Worker cannot report the account's daily usage by itself.** The counter
 lives in Cloudflare's analytics, not in the D1 database the Worker owns, so a
 "70% of quota" alert needs the GraphQL Analytics API with an account-scoped
-token. Until that exists, the honest answer is the one the inbox gives: one
-explicit refresh, never a background poller.
+token. Use `workersInvocationsAdaptive` filtered by script name and
+`d1AnalyticsAdaptiveGroups` filtered by database ID. Worker requests include
+health checks and retries. D1 row counts include indexes and maintenance;
+neither dataset gives per-device usage on its own.
+
+Baseline for the two complete days of 3–4 December 2026 (Asia/Aden), read via
+Cloudflare GraphQL for the production Worker and its D1 database:
+
+- Worker: 1,482 invocations, 0 invocation errors, CPU P95 3.6 ms,
+  Worker execution-duration P95 125 ms across routes.
+- D1: 1,314 read queries and 570 write queries, scanning 5,645 rows and
+  writing 1,555 rows.
+
+Worker duration excludes client network latency and does not establish a P95 for
+individual operations such as resolving a code.
 
 ## Local resources
 

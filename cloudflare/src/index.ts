@@ -33,21 +33,8 @@ async function handle(request: Request, env: Env): Promise<Response> {
     if (method === "GET" && path === "/healthz") return await health(env);
 
     if (method === "POST" && path === "/v1/devices") {
-      // Registration is the one endpoint with no limit of its own, and every
-      // registration writes a device row that nothing ever deletes. An
-      // anonymous caller could fill the table with keys it had minted a
-      // moment earlier.
-      //
-      // The limiter is per isolate, so this is a speed bump rather than a
-      // quota: the real bound is the edge rate limiting in front of the
-      // Worker, which is not configured in this repository and is therefore
-      // an operational assumption rather than something this code can rely
-      // on. What this does is make the cheap abuse expensive.
-      if (!registerLimiter.allow(clientIp(request))) {
-        throw new ApiError(429, "rate_limited", "Too many registrations from this address", {
-          "retry-after": "60",
-        });
-      }
+      await enforceLimit(request, registerLimiter, env.REGISTER_LIMIT,
+        "Too many registrations from this address");
       requireJsonContentType(request);
       const raw = await readBody(request);
       return await registerDevice(env, request, parseObject(raw), raw);
@@ -56,14 +43,8 @@ async function handle(request: Request, env: Env): Promise<Response> {
     if (path.startsWith("/v1/devices/by-number/")) {
       const number = path.slice("/v1/devices/by-number/".length);
       if (method === "GET" && !number.includes("/")) {
-        // The nine digit number is a BILLION values read one at a time with
-        // no authentication, so this is the one endpoint where a flood is
-        // cheap. It gets the tightest window of the three.
-        if (!directoryLimiter.allow(clientIp(request))) {
-          throw new ApiError(429, "rate_limited", "Too many lookups from this address", {
-            "retry-after": "60",
-          });
-        }
+        await enforceLimit(request, directoryLimiter, env.NUMBER_LOOKUP_LIMIT,
+          "Too many lookups from this address");
         return await getDeviceByNumber(env, number);
       }
     }
@@ -128,13 +109,8 @@ async function handle(request: Request, env: Env): Promise<Response> {
     }
 
     if (method === "POST" && path === "/v1/signals/resolve") {
-      // Per-isolate speed bump against code guessing; the single-use row is the
-      // real bound. Edge rate limiting sits in front of this in production.
-      if (!resolveLimiter.allow(clientIp(request))) {
-        throw new ApiError(429, "rate_limited", "Too many code attempts", {
-          "retry-after": "60",
-        });
-      }
+      await enforceLimit(request, resolveLimiter, env.RESOLVE_CODE_LIMIT,
+        "Too many code attempts");
       requireJsonContentType(request);
       const raw = await readBody(request);
       return await resolveSignal(env, parseObject(raw));
@@ -156,6 +132,18 @@ async function handle(request: Request, env: Env): Promise<Response> {
         "retry-after": "5",
       }),
     );
+  }
+}
+
+async function enforceLimit(
+  request: Request,
+  local: { allow(key: string): boolean },
+  regional: RateLimit | undefined,
+  message: string,
+): Promise<void> {
+  const key = clientIp(request);
+  if (!local.allow(key) || (regional && !(await regional.limit({ key })).success)) {
+    throw new ApiError(429, "rate_limited", message, { "retry-after": "60" });
   }
 }
 

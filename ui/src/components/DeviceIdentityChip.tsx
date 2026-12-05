@@ -121,12 +121,14 @@ export function DeviceIdentityChip({ prominent = false }: { prominent?: boolean 
   const receiving = view?.unattended;
   const issue = unattendedIssue(receiving);
   const off = receiving?.enabled === false;
-  const look = deviceStatusLook(off && !asked ? "no-address" : status);
+  const lostAddress = status === "published" && receiving?.reachable === false;
+  const look = deviceStatusLook(lostAddress || (off && !asked) ? "no-address" : status);
   const tone = issue && status !== "revoked" ? (issue.recoverable ? "warn" : "bad") : look.tone;
   const sentence = checking ? t("device.status.checking") :
-    asked ? t(look.labelKey) :
+    status === "revoked" ? t(look.labelKey) :
     off ? t("device.receivingOff") :
     issue ? t(issue.label) :
+    asked ? t(look.labelKey) :
     receiving?.reachable ? t("device.receivingReady") :
     receiving?.enabled ? t("device.receivingStarting") : t(look.labelKey);
 

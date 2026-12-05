@@ -11,7 +11,7 @@ iroh/QUIC. Nothing here ever carries screen, input or clipboard data.
 |---|---|
 | P2 — schema and migrations | implemented, tested locally |
 | P3 — API and authentication | implemented, 62/62 Worker tests + 13/13 schema tests, `tsc` clean |
-| P4 — security hardening and limits | done: per-IP resolve limit, `/healthz` config status, per-device cap, key rotation (`key_id`, migration 0002), 15-minute cleanup Cron |
+| P4 — security hardening and limits | done: per-IP limits with location-local Worker rate-limit bindings, `/healthz` config status, per-device cap, key rotation (`key_id`, migration 0002), 15-minute cleanup Cron |
 | P5 — Rust client | verified: `cargo test -p orax-registry` 8/8, `clippy -D warnings` clean, `cargo check
  -p deskvncviewer` clean; six Tauri commands wired (`commands/registry.rs`) |
 | P6 — key separation and the device directory | implemented: the registry key is its own key (never the identity key), and a device publishes its address so a helper can find it by id. 62/62 Worker tests + 13/13 schema tests, `tsc` clean |

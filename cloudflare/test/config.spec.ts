@@ -1,6 +1,7 @@
 import { SELF, env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { isDevelopmentInvitationKey } from "../src/crypto";
+import worker from "../src/index";
 import type { Env } from "../src/env";
 import { createSignal } from "../src/signals";
 
@@ -43,5 +44,44 @@ describe("the development invitation key", () => {
     expect(response.status).toBe(200);
     const body = (await response.json()) as { invitation_key: string };
     expect(body.invitation_key).toBe("ok");
+  });
+});
+
+describe("production safeguards", () => {
+  it("enforces the shared rate limit before looking up the number", async () => {
+    const response = await worker.fetch(
+      new Request("https://registry.test/v1/devices/by-number/987654321", {
+        headers: { "cf-connecting-ip": "192.0.2.91" },
+      }),
+      {
+        DB: env.DB,
+        INVITATION_KEY: DEV_KEY,
+        NUMBER_LOOKUP_LIMIT: {
+          async limit({ key }) {
+            expect(key).toBe("192.0.2.91");
+            return { success: false };
+          },
+        },
+      },
+    );
+    expect(response.status).toBe(429);
+    expect(response.headers.get("retry-after")).toBe("60");
+  });
+
+  it("returns a retryable error when D1 is unavailable", async () => {
+    const db = {
+      prepare() {
+        throw new Error("private database details");
+      },
+    } as unknown as D1Database;
+    const response = await worker.fetch(
+      new Request("https://registry.test/v1/devices/by-number/987654321", {
+        headers: { "cf-connecting-ip": "192.0.2.92" },
+      }),
+      { DB: db, INVITATION_KEY: DEV_KEY },
+    );
+    expect(response.status).toBe(503);
+    expect(response.headers.get("retry-after")).toBe("5");
+    expect(await response.json()).toEqual({ error: { code: "unavailable", message: "The registry is temporarily unavailable" } });
   });
 });

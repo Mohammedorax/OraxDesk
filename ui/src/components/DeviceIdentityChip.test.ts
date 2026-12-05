@@ -102,6 +102,18 @@ it("shows a localized status when the Support app owns incoming connections", as
     expect(host.textContent).toContain(t("device.receivingReady"));
     expect(host.textContent).not.toContain(t("device.receivingElsewhereHint"));
 
+    check.mockResolvedValueOnce("published");
+    const checkButton = Array.from(host.querySelectorAll("button"))
+      .find((button) => button.getAttribute("aria-label") === t("device.status.check"));
+    expect(checkButton).toBeDefined();
+    await act(async () => checkButton!.click());
+    expect(host.textContent).toContain(t("device.status.published"));
+
+    supportState.mockReturnValue({ unattended: { ...unattended, enabled: false, error: false, failureReason: undefined } });
+    await render();
+    expect(host.textContent).toContain(t("device.receivingOff"));
+    expect(host.textContent).not.toContain(t("device.status.published"));
+
     const checkButton = host.querySelector<HTMLButtonElement>(`button[aria-label="${t("device.status.check")}"]`)!;
     check.mockResolvedValueOnce("unknown");
     await act(async () => { checkButton.click(); });

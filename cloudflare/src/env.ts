@@ -1,5 +1,8 @@
 export interface Env {
   DB: D1Database;
+  REGISTER_LIMIT?: RateLimit;
+  NUMBER_LOOKUP_LIMIT?: RateLimit;
+  RESOLVE_CODE_LIMIT?: RateLimit;
   INVITATION_KEY: string;
   /** Rotation window: rows sealed under the previous key stay readable. */
   INVITATION_KEY_ID?: string;

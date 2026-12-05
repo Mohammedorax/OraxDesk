@@ -1597,6 +1597,10 @@ lookup key, not a secret, and is rate limited server side.
 | `read_local_clipboard` | `invoke("read_local_clipboard")` | `string` |
 | `pending_credential_request` | `invoke("pending_credential_request", { sessionId })` | `CredentialRequest \| null` |
 | `boundary_permission` | `invoke("boundary_permission", { sessionId })` | `object \| null` |
+| `undock_session` | `invoke("undock_session", { sessionId, title })` | `void` |
+| `attach_session_view` | `invoke("attach_session_view", { sessionId, onEvent })` | `SessionConnectOutcome` |
+| `submit_terminal_checkpoint` | `invoke("submit_terminal_checkpoint", { sessionId, checkpointId, cols, rows, content })` | `void` |
+| `set_session_menu_visible` | `invoke("set_session_menu_visible", { visible })` | `void` |
 | `release_session_claim` | `invoke("release_session_claim", { sessionId })` | `void` |
 | `forget_certificate` | `invoke("forget_certificate", { host, port })` | `void` |
 
@@ -1606,7 +1610,10 @@ whose damage tracking cannot be trusted. `set_prefer_scancodes` is the wire
 half of "Match my local keyboard layout". `pending_credential_request` lets a
 late-subscribing window pick up a prompt the shell parked in
 `AppState::pending_prompts`. `forget_certificate` drops a stored TOFU pin.
-`release_session_claim` gives up the claim a window holds on a session id.
+`release_session_claim` gives up the claim a window holds on a session id. The undock and attach
+commands transfer the view of an existing live session. The terminal checkpoint
+is accepted from the current owner during handoff. The menu command changes the
+invoking window's native menu visibility outside fullscreen.
 
 ## Support app, `commands/support.rs`
 
@@ -1624,6 +1631,7 @@ late-subscribing window pick up a prompt the shell parked in
 | `support_set_control` | `invoke("support_set_control", { allowed })` | `void` |
 | `support_set_tools` | `invoke("support_set_tools", { allowed })` | `void` |
 | `support_pair` | `invoke("support_pair")` | `void` |
+| `support_set_receive_requests` | `invoke("support_set_receive_requests", { enabled })` | `void` |
 | `support_set_unattended` | `invoke("support_set_unattended", { enabled })` | `void` |
 | `support_end_unattended` | `invoke("support_end_unattended", { id })` | `void` |
 | `support_stop_unattended_tools` | `invoke("support_stop_unattended_tools", { id })` | `void` |

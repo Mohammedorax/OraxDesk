@@ -517,10 +517,14 @@ the connection with a protocol error. It costs one counter in the existing loop.
 - **SIMD intrinsics.** The remaining hot loops are already memory-bound or
   auto-vectorised; hand-written NEON/AVX would add per-architecture code paths
   and a second correctness surface for single-digit gains.
-- **`decode_jpeg_to_rgba`.** In the shipping path JPEG rects are handed to the
-  webview as `RectPayload::Jpeg` and decoded on the GPU
-  (`createImageBitmap`), so the Rust software decoder only runs for thumbnails.
-  Optimising `zune-jpeg`'s output normalisation would not move any budget.
+- **`decode_jpeg_to_rgba`.** The native forwarder normally decodes JPEG tiles
+  into RGBA before sending them to the webview. This avoids the per-tile browser
+  decoding overhead measured on WebView2. The wire format retains JPEG support.
+  The `jpeg` Criterion group in `crates/vnc-core/benches/decode.rs` measures
+  native decoding across several tile sizes. Compound frames still pack their
+  rects into a newly allocated buffer. A single large, exclusively owned RGBA
+  rect can reuse its existing buffer when crossing the Tauri channel.
+
 - **The per-rect output `Vec`.** Every decoder allocates its `RectPayload::Rgba`
   buffer, and at 1080p that is an 8.3 MB allocation whose first touch is a
   string of page faults. Pooling it would be a real win, but `RectPayload` is

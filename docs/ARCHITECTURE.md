@@ -43,7 +43,7 @@ allowed to know about all of it.
 
 | Layer | Crate | Responsibility |
 | --- | --- | --- |
-| Contract | `remote-core` | The protocol-neutral session contract: `SessionEvent`/`ClientCommand`, `RectPayload`, `ConnectOptions`, credentials, the retry ladder (`reconnect`), `NamedKey`, and the classical Arabic X11 keysym table the VNC and RDP input paths share. Every protocol crate depends on it. |
+| Contract | `remote-core` | The protocol-neutral session contract: `SessionEvent`/`ClientCommand`, `RectPayload`, `ConnectOptions`, credentials, the retry ladder (`reconnect`), `NamedKey`, and the classical Arabic X11 keysym table the VNC and RDP input paths share. The VNC, RDP, and SSH session crates depend on it. |
 | Contract | `remote-pixel` | Pixel format conversion shared by every decoder: channel order, endianness, row padding — one implementation instead of one per protocol. |
 | Protocol | `vnc-core` | UI-agnostic RFB core: handshake 3.3–3.8, security (VNC auth, VeNCrypt, RA2, Apple DH), every common encoding, dirty-rect assembly, keysym input. |
 | Protocol | `rdp-core` | The RDP session: connection sequence (X.224, MCS, licensing, capability exchange), channel map, run loop, EGFX, input lowering, the fast-path encoder. |
@@ -111,15 +111,15 @@ flowchart BT
     rdp --> auth
     ssh --> contract
     ssh --> sshT
-    pdu --> contract
     codecs --> pixel
     auth --> pdu
-    sshT --> contract
     store --> contract
     discovery --> contract
     files --> sshT
     capture --> vnc
 
+    contract --> transport
+    contract --> lease
     limb --> contract
     limb --> lease
     perception --> contract
@@ -359,7 +359,7 @@ so treat them as provenance rather than links. Public technical notes live in
 
 ## Building
 
-Prerequisites: **Rust 1.82 or newer**, **Node 22 or newer**, and the
+Prerequisites: **Rust 1.95 or newer**, **Node 22 or newer**, and the
 [Tauri 2 system dependencies](https://v2.tauri.app/start/prerequisites/) for
 your platform.
 

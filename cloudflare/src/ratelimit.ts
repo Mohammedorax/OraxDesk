@@ -1,14 +1,8 @@
 /**
- * A small fixed-window limiter. It is per isolate, so it is a speed bump, not a
- * global quota: exact cross-isolate limits need a Durable Object (paid), or
- * the edge rate limiting in front of the Worker, which is not configured in
- * this repository and is therefore an operational assumption rather than
- * something this code can rely on.
- *
- * The real bound on abuse is the single-use code, the per-device cap in D1 and
- * that edge limit. What this limiter is for is making the cheap abuse
- * expensive, and for not being the thing that gets in the way of an honest
- * client.
+ * A fixed-window limiter shared within one isolate. It rejects bursts
+ * immediately before consulting the Worker rate-limit binding, which shares
+ * approximate counters across isolates in the same Cloudflare location.
+ * Self-hosted configurations without a binding retain the local guard.
  */
 export class FixedWindowLimiter {
   private readonly hits = new Map<string, { start: number; count: number }>();

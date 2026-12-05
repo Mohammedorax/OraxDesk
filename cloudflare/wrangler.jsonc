@@ -12,6 +12,11 @@
   "triggers": {
     "crons": ["*/15 * * * *"]
   },
+  "ratelimits": [
+    { "name": "REGISTER_LIMIT", "namespace_id": "301", "simple": { "limit": 20, "period": 60 } },
+    { "name": "NUMBER_LOOKUP_LIMIT", "namespace_id": "302", "simple": { "limit": 30, "period": 60 } },
+    { "name": "RESOLVE_CODE_LIMIT", "namespace_id": "303", "simple": { "limit": 20, "period": 60 } }
+  ],
   "d1_databases": [
     {
       "binding": "DB",
