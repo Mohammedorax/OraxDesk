@@ -111,6 +111,25 @@ describe("remote clipboard paste", () => {
     }
   });
 
+  it.each([
+    [{ keysym: 0xffe3, keycode: 0x1d }, { keysym: 0x76, keycode: 0x2f }],
+    [{ keysym: 0xffeb, keycode: 0xdb }, { keysym: 0x76, keycode: 0x2f }],
+    [{ keysym: 0xffe1, keycode: 0x2a }, { keysym: 0xff63, keycode: 0xd2 }],
+  ])("sends virtual paste only after the clipboard is prepared", async (modifier, key) => {
+    const { canvas, input, sent } = setup(async () => true);
+    try {
+      input.sendVirtualKey([modifier], key);
+      expect(keyEvents(sent)).toHaveLength(0);
+      await Promise.resolve();
+      expect(keyEvents(sent)).toEqual([
+        [modifier.keysym, true], [key.keysym, true], [key.keysym, false], [modifier.keysym, false],
+      ]);
+    } finally {
+      input.detach();
+      canvas.remove();
+    }
+  });
+
   it("restores Ctrl when the paste event arrives without a modifier keydown", async () => {
     const { canvas, input, sent } = setup(async () => true);
     input.focus();
@@ -120,6 +139,36 @@ describe("remote clipboard paste", () => {
       }));
       await Promise.resolve();
       expect(keyEvents(sent)).toEqual([[0xffe3, true], [0x76, true], [0x76, false], [0xffe3, false]]);
+    } finally {
+      input.detach();
+      canvas.remove();
+    }
+  });
+
+  it("sends the physical V shortcut under an Arabic keyboard layout", async () => {
+    const { canvas, input, sent } = setup(async () => true);
+    input.focus();
+    try {
+      document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", {
+        code: "KeyV", key: "ر", ctrlKey: true, bubbles: true, cancelable: true,
+      }));
+      await Promise.resolve();
+      expect(keyEvents(sent)).toEqual([[0xffe3, true], [0x76, true], [0x76, false], [0xffe3, false]]);
+    } finally {
+      input.detach();
+      canvas.remove();
+    }
+  });
+
+  it("keeps an AltGr glyph on the typing path instead of reading the clipboard", () => {
+    const push = vi.fn(async () => true);
+    const { canvas, input } = setup(push);
+    input.focus();
+    try {
+      document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", {
+        code: "KeyV", key: "@", altKey: true, ctrlKey: true, bubbles: true, cancelable: true,
+      }));
+      expect(push).not.toHaveBeenCalled();
     } finally {
       input.detach();
       canvas.remove();

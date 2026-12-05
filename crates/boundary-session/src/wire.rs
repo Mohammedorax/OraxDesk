@@ -72,6 +72,20 @@ pub enum Key {
     Meta,
     Space,
     Letter(char),
+    Symbol(char),
+    Insert,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Button {
@@ -106,6 +120,10 @@ impl Input {
                 key: Key::Letter(c),
                 ..
             } => ensure!(c.is_ascii_alphanumeric(), "Invalid shortcut key"),
+            Self::Key {
+                key: Key::Symbol(c),
+                ..
+            } => ensure!("`-=[]\\;',./".contains(*c), "Invalid shortcut symbol"),
             _ => {}
         }
         Ok(())
@@ -170,6 +188,8 @@ pub enum Message {
         grants: Option<Grants>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         screen_quality: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extended_keys: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         upload_resume: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -288,6 +308,7 @@ mod tests {
             old,
             Message::Granted {
                 screen_quality: None,
+                extended_keys: None,
                 ..
             }
         ));
@@ -296,6 +317,7 @@ mod tests {
             tools: None,
             grants: None,
             screen_quality: Some(true),
+            extended_keys: Some(true),
             upload_resume: Some(true),
             file_integrity: Some(true),
         };

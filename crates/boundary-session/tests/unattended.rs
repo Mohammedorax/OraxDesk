@@ -10,6 +10,59 @@ use std::{path::PathBuf, time::Duration};
 use tokio::time::timeout;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_receiver_asks_for_approval_with_no_access_file() -> anyhow::Result<()> {
+    timeout(Duration::from_secs(15), async {
+        let dir = tempfile::tempdir()?;
+        let access_path = dir.path().join("access.json");
+        let mut listener = unattended::listen_with_requests(
+            local(),
+            unattended::SecretKey::generate(),
+            access_path.clone(),
+            || Ok(Box::new(Fake)),
+        );
+        let address = loop {
+            match listener.notices.recv().await {
+                Some(Notice::Ready { address, .. }) => break address,
+                Some(Notice::Finished(result)) => panic!("listener ended: {result:?}"),
+                Some(_) => {}
+                None => panic!("listener stopped"),
+            }
+        };
+        let helper = unattended::connect_to(
+            Ok(address),
+            "Request test".into(),
+            None,
+            unattended::SecretKey::generate(),
+            local(),
+        );
+        loop {
+            match listener.notices.recv().await {
+                Some(Notice::Ask { answer, .. }) => {
+                    assert!(
+                        answer
+                            .send(unattended::Asked {
+                                approval: Approval::View,
+                                tools: false,
+                                grants: None,
+                                pair: false,
+                            })
+                            .is_ok()
+                    );
+                    break;
+                }
+                Some(Notice::Refused { reason, .. }) => panic!("unexpected refusal: {reason}"),
+                Some(_) => {}
+                None => panic!("listener stopped"),
+            }
+        }
+        assert!(!outcome(helper).await.map_err(anyhow::Error::msg)?);
+        assert!(!access_path.exists());
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn upload_resumes_with_the_same_helper_after_reconnect() -> anyhow::Result<()> {
     use boundary_session::tools::{Reply, Request};
     const ID: &str = "2a171c6c-6d65-4b63-b62f-dced1d174fab";

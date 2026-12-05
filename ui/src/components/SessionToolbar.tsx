@@ -208,6 +208,9 @@ export interface SessionToolbarProps {
   onPassthrough: (v: boolean) => void;
   /** Open the "why we need Accessibility" explainer before any OS prompt. */
   onCapturePermission: () => void;
+  onSmartKeyboard: () => void;
+  onDock?: () => void;
+  docking: boolean;
   onSendCombo: (combo: "ctrl-alt-del" | "cmd-tab" | "win" | "alt-f4" | "escape") => void;
   onClipboardSend: () => void;
   clipboardAvailable?: boolean;
@@ -1300,6 +1303,7 @@ export function SessionToolbar(props: SessionToolbarProps): ReactNode {
               />
               <div className="mt-1 border-t border-subtle pt-1">
                 <p className="px-2.5 py-1 text-2xs text-tertiary">{t("session.sendToRemote")}</p>
+                <MenuRow disabled={props.viewOnly} onClick={() => { setOpenMenu(null); props.onSmartKeyboard(); }}>{t("session.smartKeyboard")}</MenuRow>
                 <MenuRow onClick={() => props.onSendCombo("ctrl-alt-del")}>Ctrl+Alt+Del</MenuRow>
                 <MenuRow onClick={() => props.onSendCombo("cmd-tab")}>Cmd/Alt+Tab</MenuRow>
                 <MenuRow onClick={() => props.onSendCombo("win")}>{t("session.keyWindows")}</MenuRow>
@@ -1308,6 +1312,7 @@ export function SessionToolbar(props: SessionToolbarProps): ReactNode {
               </div>
             </div>
           ) : null}
+          {props.onDock && <MenuRow disabled={props.docking} onClick={props.onDock}>{t("session.dockTab")}</MenuRow>}
           {/*
             What folded away, offered back.
 

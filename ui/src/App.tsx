@@ -30,6 +30,7 @@ import { syncSessionMenu } from "./lib/menuSync";
 import { PREF_HIDE_TOOLBAR, readToolbarHidden, writeBoolPref } from "./lib/prefs";
 import { installContextMenuSuppressor } from "./lib/contextMenu";
 import { checkDailyUpdate, UPDATE_RETRY_MS } from "./lib/updater";
+import type { SessionParams } from "./hooks/useSession";
 import { useSessionMenuVisibility } from "./hooks/useSessionMenuVisibility";
 
 const Library = lazy(() =>
@@ -184,6 +185,7 @@ function MainShell(): ReactNode {
     activeTab,
     close,
     removeSessionPane,
+    open: openTab,
     closePane,
     select,
     selectRelative,
@@ -210,6 +212,17 @@ function MainShell(): ReactNode {
       undocking.current.delete(sessionId);
     }
   }, [push, removeSessionPane, t]);
+  useEffect(() => {
+    if (!inTauri()) return;
+    const incoming = safeListen<SessionParams>("session://return-to-tabs", (params) => {
+      if (params.sessionId) openTab(params.sessionId, { ...params, handoff: true });
+    });
+    const abandoned = safeListen<string>("session://return-cancelled", removeSessionPane);
+    return () => {
+      void incoming.then((unlisten) => unlisten?.());
+      void abandoned.then((unlisten) => unlisten?.());
+    };
+  }, [openTab, removeSessionPane]);
   useSessionMenuVisibility(activeId !== null);
   useEffect(() => {
     if (!inTauri()) return;

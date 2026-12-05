@@ -82,6 +82,7 @@ export interface SupportView {
   networkError: string | null;
   unattended: {
     enabled: boolean;
+    receiveRequests?: boolean;
     reachable: boolean;
     machineId: string;
     autostart: boolean;
@@ -175,6 +176,7 @@ export const support = {
   setControl: (allowed: boolean) => mustInvoke("support_set_control", { allowed }),
   setTools: (allowed: boolean, grants?: BoundaryGrants) => mustInvoke("support_set_tools", { allowed, grants }),
   pair: () => mustInvoke("support_pair"),
+  setReceiveRequests: (enabled: boolean) => mustInvoke("support_set_receive_requests", { enabled }),
   setUnattended: (enabled: boolean) => mustInvoke("support_set_unattended", { enabled }),
   setHelper: (id: string, control: boolean, grants: BoundaryGrants) =>
     mustInvoke("support_set_helper", { id, control, tools: grants.tools, grants }),

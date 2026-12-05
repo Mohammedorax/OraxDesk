@@ -36,6 +36,7 @@ pub enum Event {
         peer: String,
         control: bool,
         screen_quality: bool,
+        extended_keys: bool,
     },
     Control(bool),
     /// On the helper's side: the person changed whether commands and files
@@ -761,6 +762,7 @@ where
             tools: tools.then_some(tools_now.legacy_allowed()),
             grants: separate_grants.then_some(tools_now),
             screen_quality: jpeg.then_some(true),
+            extended_keys: Some(true),
             upload_resume: (separate_grants && worker.resumable_uploads.is_some()).then_some(true),
             file_integrity: separate_grants.then_some(true),
         },
@@ -771,6 +773,7 @@ where
             peer,
             control: allowed,
             screen_quality: jpeg,
+            extended_keys: true,
         })
         .await?;
     // Ignore the initial false UI value; subsequent changes are local permission decisions.
@@ -1523,25 +1526,28 @@ pub(crate) async fn watch_session(
     })
     .await
     .context(ConnectionFailure::ApprovalTimedOut)??;
-    let (control, tools, grants, screen_quality, upload_resume, file_integrity) = match grant {
-        Message::Granted {
-            control,
-            tools,
-            grants,
-            screen_quality,
-            upload_resume,
-            file_integrity,
-        } => (
-            control,
-            tools,
-            grants,
-            screen_quality == Some(true),
-            upload_resume == Some(true),
-            file_integrity == Some(true),
-        ),
-        Message::Refused(reason) => bail!("{reason}"),
-        _ => return Err(ConnectionFailure::Declined.into()),
-    };
+    let (control, tools, grants, screen_quality, extended_keys, upload_resume, file_integrity) =
+        match grant {
+            Message::Granted {
+                control,
+                tools,
+                grants,
+                screen_quality,
+                extended_keys,
+                upload_resume,
+                file_integrity,
+            } => (
+                control,
+                tools,
+                grants,
+                screen_quality == Some(true),
+                extended_keys == Some(true),
+                upload_resume == Some(true),
+                file_integrity == Some(true),
+            ),
+            Message::Refused(reason) => bail!("{reason}"),
+            _ => return Err(ConnectionFailure::Declined.into()),
+        };
     // Only a host that answered about tools serves them. One that did not is
     // older than they are, and a request sent to it would wait on a stream
     // nothing reads.
@@ -1563,6 +1569,7 @@ pub(crate) async fn watch_session(
             peer: connection.remote_id().to_string(),
             control,
             screen_quality,
+            extended_keys,
         })
         .await?;
     let events = worker.events.clone();

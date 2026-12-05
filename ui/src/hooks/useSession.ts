@@ -141,6 +141,8 @@ export interface SessionApi {
   screens: RemoteScreen[];
   stats: SessionStats | null;
   connectionQuality: ConnectionQuality | null;
+  firstFrameMs: number | null;
+  recoveryFrameMs: number | null;
   certPrompt: CertPromptState | null;
   /** The SSH tunnel gateway needs a trust decision before connecting. */
   sshHostKeyPrompt: SshHostKeyPromptState | null;
@@ -375,6 +377,8 @@ export function useSession(
   const [screens, setScreens] = useState<RemoteScreen[]>([]);
   const [stats, setStats] = useState<SessionStats | null>(null);
   const [connectionQuality, setConnectionQuality] = useState<ConnectionQuality | null>(null);
+  const [firstFrameMs, setFirstFrameMs] = useState<number | null>(null);
+  const [recoveryFrameMs, setRecoveryFrameMs] = useState<number | null>(null);
   const [certPrompt, setCertPrompt] = useState<CertPromptState | null>(null);
   const [sshHostKeyPrompt, setSshHostKeyPrompt] = useState<SshHostKeyPromptState | null>(null);
   const [credentialRequest, setCredentialRequest] = useState<CredentialRequest | null>(null);
@@ -423,6 +427,11 @@ export function useSession(
      * session for it to reach.
      */
     let connectInFlight = false;
+    let firstFrameStarted: number | null = null;
+    let recoveryStarted: number | null = null;
+    let recovered = false;
+    setFirstFrameMs(null);
+    setRecoveryFrameMs(null);
 
     if (!inTauri()) {
       // Browser dev: run a small synthetic session so the screen is explorable.
@@ -453,6 +462,17 @@ export function useSession(
     void initTrace();
     const channel = new Channel<ArrayBuffer>();
     let pendingRgba: ArrayBuffer | null = null;
+    const receiveFrame = (frame: FrameMessage): void => {
+      if (firstFrameStarted !== null) {
+        setFirstFrameMs(performance.now() - firstFrameStarted);
+        firstFrameStarted = null;
+      }
+      if (recovered && recoveryStarted !== null) {
+        setRecoveryFrameMs(performance.now() - recoveryStarted);
+        recoveryStarted = null;
+      }
+      bridgeRef.current.onFrame(frame);
+    };
     channel.onmessage = (data: ArrayBuffer) => {
       if (cancelled) return;
       if (pendingRgba !== null) {
@@ -461,7 +481,7 @@ export function useSession(
         const frame = bindDetachedRgba(header, data);
         if (frame) {
           traceMark("frame_rx", header.byteLength + data.byteLength);
-          bridgeRef.current.onFrame(frame);
+          receiveFrame(frame);
           return;
         }
         console.warn("[render] detached RGBA payload did not match its descriptor");
@@ -480,7 +500,7 @@ export function useSession(
             console.warn(`[render] frame message failed to parse (${data.byteLength}B), update dropped`);
             break;
           }
-          bridgeRef.current.onFrame(msg);
+          receiveFrame(msg);
           break;
         }
         case MSG_CURSOR: {
@@ -518,6 +538,18 @@ export function useSession(
           const next = normalizeState(ev.state);
           if (!next) break; // unknown/garbled, never render it
           setState(next);
+          if (next.state === "reconnecting") {
+            if (recoveryStarted === null) {
+              recoveryStarted = performance.now();
+              setRecoveryFrameMs(null);
+            }
+            recovered = false;
+          } else if (next.state === "connected") {
+            recovered = true;
+          } else if (next.state === "disconnected") {
+            recoveryStarted = null;
+            recovered = false;
+          }
           if (next.state === "connecting" || next.state === "reconnecting" || next.state === "disconnected") {
             setConnectionQuality(null);
             setStats(null);
@@ -673,6 +705,7 @@ export function useSession(
         const boundaryPassword = temporaryPassword.current;
         temporaryPassword.current = undefined;
         const attaching = params.handoff && connectNonce === 0;
+        if (!attaching && params.protocol !== "ssh") firstFrameStarted = performance.now();
         const outcome = attaching
           ? await invoke<SessionConnectOutcome>("attach_session_view", { sessionId: params.sessionId, onEvent: channel })
           : await invoke<SessionConnectOutcome>("connect_session", {
@@ -708,9 +741,11 @@ export function useSession(
         if (attaching && !cancelled) {
           // The handoff URL is single-use. A later viewer retry follows the
           // ordinary session-window path while keeping the same session id.
-          const viewerUrl = new URL(window.location.href);
-          viewerUrl.searchParams.delete("handoff");
-          window.history.replaceState(window.history.state, "", viewerUrl);
+          if (new URLSearchParams(window.location.search).has("handoff")) {
+            const viewerUrl = new URL(window.location.href);
+            viewerUrl.searchParams.delete("handoff");
+            window.history.replaceState(window.history.state, "", viewerUrl);
+          }
           if (params.protocol !== "ssh") void safeInvoke("refresh_session", { sessionId: params.sessionId }, null);
         }
         repromptRef.current = false;
@@ -1167,7 +1202,7 @@ export function useSession(
 
   return {
     state, established, desktopName, boundaryControl, boundaryFiles, boundaryClipboard, boundaryAudio, audioReady, screens, stats, certPrompt, sshHostKeyPrompt, credentialRequest, lastCredentialAnswer, remoteClipboard, bellTick,
-    sshAttached, sshNotice, connectionQuality, boundaryScreenQuality,
+    sshAttached, sshNotice, connectionQuality, firstFrameMs, recoveryFrameMs, boundaryScreenQuality,
     sendInput, sendTerminalInput, sendTerminalResize, disconnect, reconnectNow, setQuality, setViewOnly, setPresentationVisible, refreshScreen,
     requestResize, sendClipboard, releaseAllKeys, captureThumbnail, trustCertificate, setAlwaysRefresh,
     dismissCertPrompt, acceptSshHostKey, dismissSshHostKeyPrompt,

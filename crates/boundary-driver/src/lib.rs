@@ -610,7 +610,7 @@ async fn drive(
         tokio::select! {
             event = session.events.recv() => match event {
                 Some(Event::Status(status)) => emit(events, SessionEvent::StateChanged(SessionState::Authenticating { method: status })).await?,
-                Some(Event::Connected { control, screen_quality, .. }) => {
+                Some(Event::Connected { control, screen_quality, extended_keys, .. }) => {
                     // The first `Connected` is when this attempt became a live
                     // link: the ladder measures stability from it and
                     // classifies this attempt's failures by it (see
@@ -618,6 +618,7 @@ async fn drive(
                     connected_at.get_or_insert_with(Instant::now);
                     allowed = control;
                     quality_available = screen_quality;
+                    input.extended_keys = extended_keys;
                     if let Some(client) = session.tools() {
                         grants = client.grants();
                         grants.files &= client.supports_file_panel();
@@ -629,7 +630,7 @@ async fn drive(
                 }
                 Some(Event::Control(control)) => {
                     allowed = control;
-                    input = InputState::default();
+                    input.reset();
                     session.input(Input::Release)?;
                     permission(events, allowed, grants, quality_available).await?;
                 }
@@ -694,10 +695,10 @@ async fn drive(
                 None | Some(ClientCommand::Disconnect) | Some(ClientCommand::CancelCredentials) => return Ok(()),
                 Some(ClientCommand::SetViewOnly(value)) => {
                     *view_only = value;
-                    input = InputState::default();
+                    input.reset();
                     session.input(Input::Release)?;
                 }
-                Some(ClientCommand::ReleaseAllKeys) => { input = InputState::default(); session.input(Input::Release)?; }
+                Some(ClientCommand::ReleaseAllKeys) => { input.reset(); session.input(Input::Release)?; }
                 Some(command @ (ClientCommand::Pointer { .. } | ClientCommand::Key { .. })) if allowed && !*view_only => {
                     for event in input.translate(command, size) { session.input(event)?; }
                 }
@@ -783,8 +784,16 @@ fn set_screen_quality(session: &Session, preset: QualityPreset) {
 struct InputState {
     buttons: u16,
     modifiers: u8,
+    shortcut_keys: HashMap<u32, Key>,
+    extended_keys: bool,
 }
 impl InputState {
+    fn reset(&mut self) {
+        self.buttons = 0;
+        self.modifiers = 0;
+        self.shortcut_keys.clear();
+    }
+
     fn translate(&mut self, command: ClientCommand, size: (u16, u16)) -> Vec<Input> {
         let mut out = Vec::new();
         match command {
@@ -813,6 +822,7 @@ impl InputState {
                 let special = match keysym {
                     0xff0d => Some(Key::Enter),
                     0xff09 => Some(Key::Tab),
+                    0x20 => Some(Key::Space),
                     0xff1b => Some(Key::Escape),
                     0xff08 => Some(Key::Backspace),
                     0xffff => Some(Key::Delete),
@@ -824,6 +834,19 @@ impl InputState {
                     0xff57 => Some(Key::End),
                     0xff55 => Some(Key::PageUp),
                     0xff56 => Some(Key::PageDown),
+                    0xff63 if self.extended_keys => Some(Key::Insert),
+                    0xffbe if self.extended_keys => Some(Key::F1),
+                    0xffbf if self.extended_keys => Some(Key::F2),
+                    0xffc0 if self.extended_keys => Some(Key::F3),
+                    0xffc1 if self.extended_keys => Some(Key::F4),
+                    0xffc2 if self.extended_keys => Some(Key::F5),
+                    0xffc3 if self.extended_keys => Some(Key::F6),
+                    0xffc4 if self.extended_keys => Some(Key::F7),
+                    0xffc5 if self.extended_keys => Some(Key::F8),
+                    0xffc6 if self.extended_keys => Some(Key::F9),
+                    0xffc7 if self.extended_keys => Some(Key::F10),
+                    0xffc8 if self.extended_keys => Some(Key::F11),
+                    0xffc9 if self.extended_keys => Some(Key::F12),
                     0xffe1 | 0xffe2 => Some(Key::Shift),
                     0xffe3 | 0xffe4 => Some(Key::Control),
                     0xffe9 | 0xffea => Some(Key::Alt),
@@ -835,6 +858,7 @@ impl InputState {
                         Key::Control => 1,
                         Key::Alt => 2,
                         Key::Meta => 4,
+                        Key::Shift => 8,
                         _ => 0,
                     };
                     if down {
@@ -844,18 +868,25 @@ impl InputState {
                     }
                     out.push(Input::Key { key, down });
                 } else {
-                    let code = if keysym & 0xff000000 == 0x01000000 {
+                    let code = if let Some(ch) = remote_core::char_for_arabic_keysym(keysym) {
+                        u32::from(ch)
+                    } else if keysym & 0xff000000 == 0x01000000 {
                         keysym & 0x00ffffff
-                    } else {
+                    } else if keysym <= 0xff {
                         keysym
+                    } else {
+                        // Unknown X11 keysyms are not Unicode characters.
+                        return out;
                     };
                     if let Some(c) = char::from_u32(code).filter(|c| !c.is_control()) {
-                        if c.is_ascii_alphanumeric() && (self.modifiers != 0 || !down) {
-                            out.push(Input::Key {
-                                key: Key::Letter(c.to_ascii_lowercase()),
-                                down,
-                            });
-                        } else if down {
+                        if !down {
+                            if let Some(key) = self.shortcut_keys.remove(&keysym) {
+                                out.push(Input::Key { key, down });
+                            }
+                        } else if let Some(key) = self.shortcut_key(c) {
+                            self.shortcut_keys.insert(keysym, key);
+                            out.push(Input::Key { key, down });
+                        } else {
                             out.push(Input::Text(c.to_string()));
                         }
                     }
@@ -864,6 +895,19 @@ impl InputState {
             _ => {}
         }
         out
+    }
+
+    fn shortcut_key(&self, c: char) -> Option<Key> {
+        if self.modifiers == 0 {
+            return None;
+        }
+        if c.is_ascii_alphanumeric() {
+            Some(Key::Letter(c.to_ascii_lowercase()))
+        } else if self.extended_keys && "`-=[]\\;',./".contains(c) {
+            Some(Key::Symbol(c))
+        } else {
+            None
+        }
     }
 }
 #[cfg(test)]
@@ -897,7 +941,53 @@ mod tests {
             (640, 360),
         );
         assert!(matches!(&events[0], Input::Text(s) if s == "λ"));
+        let events = state.translate(
+            ClientCommand::Key {
+                keysym: 0x05d6,
+                keycode: None,
+                down: true,
+            },
+            (640, 360),
+        );
+        assert!(matches!(events.as_slice(), [Input::Text(s)] if s == "ض"));
     }
+    #[test]
+    fn sends_extended_shortcuts_only_after_the_peer_advertises_support() {
+        let mut state = InputState::default();
+        let key = |keysym, down| ClientCommand::Key {
+            keysym,
+            keycode: None,
+            down,
+        };
+        assert!(state.translate(key(0xffc1, true), (0, 0)).is_empty());
+        state.extended_keys = true;
+        state.translate(key(0xffe9, true), (0, 0));
+        assert!(matches!(
+            state.translate(key(0xffc1, true), (0, 0)).as_slice(),
+            [Input::Key {
+                key: Key::F4,
+                down: true
+            }]
+        ));
+        state.reset();
+        state.translate(key(0xffe3, true), (0, 0));
+        assert!(matches!(
+            state.translate(key(0x2f, true), (0, 0)).as_slice(),
+            [Input::Key {
+                key: Key::Symbol('/'),
+                down: true
+            }]
+        ));
+        state.translate(key(0xffe3, false), (0, 0));
+        assert!(matches!(
+            state.translate(key(0x2f, false), (0, 0)).as_slice(),
+            [Input::Key {
+                key: Key::Symbol('/'),
+                down: false
+            }]
+        ));
+    }
+
     #[test]
     fn bad_invitation_is_never_registered() {
         let driver = BoundaryDriver::default();

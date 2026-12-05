@@ -4,6 +4,7 @@ import { BoundaryProviderSetup } from "./BoundaryProviderSetup";
 import { DeviceNumber } from "./DeviceNumber";
 import { RegistryCodePanel } from "./RegistryCodePanel";
 import { writeClipboard } from "../lib/tauri";
+import { accessCodeStrength, generateAccessCode, type AccessCodeGroup } from "../lib/accessCode";
 import { Dialog, Select } from "./primitives";
 import { useI18n, useT } from "../lib/i18n";
 import {
@@ -472,6 +473,17 @@ function UnattendedSettings({ view, run }: { view: SupportView; run: Run }): Rea
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
   const [fullAccess, setFullAccess] = useState(u.passwordFullAccess ?? false);
+  const [generator, setGenerator] = useState(false);
+  const [revealCode, setRevealCode] = useState(false);
+  const [length, setLength] = useState(20);
+  const [groups, setGroups] = useState<AccessCodeGroup[]>(["lower", "upper", "digits", "symbols"]);
+  const minimum = fullAccess ? 16 : u.minPassword;
+  const strength = accessCodeStrength(password, minimum);
+  const strengthLabels = ["gethelp.codeWeak", "gethelp.codeFair", "gethelp.codeGood", "gethelp.codeStrong"] as const;
+  const groupLabels = [
+    ["lower", "gethelp.codeLower"], ["upper", "gethelp.codeUpper"],
+    ["digits", "gethelp.codeDigits"], ["symbols", "gethelp.codeSymbols"],
+  ] as const;
   const [local, setLocal] = useState("");
   const setNewPassword = () => {
     setLocal("");
@@ -487,6 +499,7 @@ function UnattendedSettings({ view, run }: { view: SupportView; run: Run }): Rea
       support.setPassword(password, fullAccess).then(() => {
         setPassword("");
         setConfirm("");
+        setRevealCode(false);
       }),
     );
   };
@@ -494,6 +507,15 @@ function UnattendedSettings({ view, run }: { view: SupportView; run: Run }): Rea
     <section className="flex flex-col gap-2 text-sm">
       <h3 className="font-semibold">{t("gethelp.unattended")}</h3>
       <p className="text-secondary">{t("gethelp.unattendedIntro")}</p>
+      <label className="flex items-center gap-2">
+        <input type="checkbox" checked={u.receiveRequests !== false} onChange={(event) => run(() => support.setReceiveRequests(event.target.checked))} />
+        {t("gethelp.receiveRequests")}
+      </label>
+      {u.receiveRequests !== false && !issue && (
+        <p role="status" className={u.reachable ? "text-xs text-success" : "text-xs text-secondary"}>
+          {t(u.reachable ? "gethelp.receiverReady" : "gethelp.starting")}
+        </p>
+      )}
       <label className="flex items-center gap-2">
         <input type="checkbox" checked={u.enabled} onChange={(event) => run(() => support.setUnattended(event.target.checked))} />
         {t("gethelp.allowUnattended")}
@@ -545,7 +567,7 @@ function UnattendedSettings({ view, run }: { view: SupportView; run: Run }): Rea
         </ul>
       )}
       <p className="mt-2 text-xs text-secondary">{t("gethelp.unattendedPassword")}</p>
-      <p className="text-xs text-secondary">{t("gethelp.unattendedPasswordHint", { min: fullAccess ? 16 : u.minPassword })}</p>
+      <p className="text-xs text-secondary">{t("gethelp.unattendedPasswordHint", { min: minimum })}</p>
       <label className="flex items-start gap-2 text-sm">
         <input type="checkbox" checked={fullAccess} onChange={(event) => setFullAccess(event.target.checked)} />
         <span>{t("gethelp.fullAccessCode")}</span>
@@ -553,18 +575,57 @@ function UnattendedSettings({ view, run }: { view: SupportView; run: Run }): Rea
       {fullAccess || u.passwordFullAccess ? (
         <p className="text-xs text-secondary">{t(u.passwordFullAccess ? "gethelp.fullAccessCodeActive" : "gethelp.fullAccessCodeHint")}</p>
       ) : null}
+      <label className="flex items-center gap-2 text-sm">
+        <input type="checkbox" checked={generator} onChange={(event) => setGenerator(event.target.checked)} />
+        {t("gethelp.generateCode")}
+      </label>
+      {generator ? (
+        <div className="flex flex-wrap items-center gap-3 rounded-md border border-subtle p-3">
+          <label className="flex items-center gap-2">
+            {t("gethelp.codeLength")}
+            <input className="field w-20" type="number" min={minimum} max={128} value={length}
+              onChange={(event) => setLength(Number(event.target.value))} />
+          </label>
+          {groupLabels.map(([group, label]) => (
+            <label key={group} className="flex items-center gap-1.5">
+              <input type="checkbox" checked={groups.includes(group)}
+                onChange={(event) => setGroups((current) => event.target.checked
+                  ? [...current, group] : current.filter((value) => value !== group))} />
+              {t(label)}
+            </label>
+          ))}
+          <button type="button" className="btn-secondary"
+            disabled={!groups.length || !Number.isInteger(length) || length < minimum || length > 128}
+            onClick={() => {
+              const generated = generateAccessCode(length, groups);
+              setPassword(generated);
+              setConfirm(generated);
+              setRevealCode(true);
+              setLocal("");
+            }}>
+            {t("gethelp.makeCode")}
+          </button>
+        </div>
+      ) : null}
+      <label className="flex items-center gap-2 text-sm">
+        <input type="checkbox" checked={revealCode} onChange={(event) => setRevealCode(event.target.checked)} />
+        {t("gethelp.revealCode")}
+      </label>
       <div className="flex flex-wrap gap-2">
         <input
-          type="password"
+          type={revealCode ? "text" : "password"}
           autoComplete="new-password"
+          maxLength={1024}
+          aria-describedby="access-code-strength"
           placeholder={t("gethelp.newPassword")}
           className="field max-w-48"
           value={password}
           onChange={(event) => setPassword(event.target.value)}
         />
         <input
-          type="password"
+          type={revealCode ? "text" : "password"}
           autoComplete="new-password"
+          maxLength={1024}
           placeholder={t("gethelp.repeatPassword")}
           className="field max-w-48"
           value={confirm}
@@ -576,7 +637,7 @@ function UnattendedSettings({ view, run }: { view: SupportView; run: Run }): Rea
           // Both boxes, not just the first: a password that was typed once
           // and never repeated is not a password anybody can set, and the
           // button said it was ready.
-          disabled={Array.from(password).length < (fullAccess ? 16 : u.minPassword) || confirm === ""}
+          disabled={Array.from(password).length < minimum || confirm === ""}
           onClick={setNewPassword}
         >
           {t("gethelp.setPassword")}
@@ -587,7 +648,13 @@ function UnattendedSettings({ view, run }: { view: SupportView; run: Run }): Rea
           </button>
         ) : null}
       </div>
-      {local ? <p className="text-danger">{local}</p> : null}
+      <div id="access-code-strength" className="flex items-center gap-2 text-xs text-secondary">
+        <span>{t("gethelp.codeStrength")}</span>
+        <meter className="w-28" min={0} max={3} low={1} high={2} optimum={3} value={strength}
+          aria-label={t("gethelp.codeStrength")} />
+        {password ? <span>{t(strengthLabels[strength])}</span> : null}
+      </div>
+      {local ? <p role="alert" className="text-danger">{local}</p> : null}
       {issue && <p className={issue.recoverable ? "text-warning" : "text-danger"}>{t(issue.detail)}</p>}
       {u.message && !u.failureReason && (
         <details className="text-xs text-secondary">

@@ -230,6 +230,8 @@ export function keyEventToIds(e: Pick<KeyboardEvent, "key" | "code">): KeyIds | 
 
 /** Well-known keysyms for the "Send key" menu. */
 export const KEYSYM = {
+  Shift_L: 0xffe1,
+  Insert: 0xff63,
   Control_L: 0xffe3,
   Alt_L: 0xffe9,
   Delete: 0xffff,

@@ -6,8 +6,8 @@ const deviceId = "d".repeat(64);
 const defaultOrigin = "https://orax-registry.oraxhome.workers.dev";
 const customOrigin = "https://registry.example";
 
-async function installRegistryFixture(page: Page, lookupError?: string, windowMode?: "windows", lang = "en", failInitialSession = false) {
-  await page.addInitScript(({ deviceId, defaultOrigin, lookupError, windowMode, localNumber, lang, failInitialSession }) => {
+async function installRegistryFixture(page: Page, lookupError?: string, windowMode?: "windows", lang = "en", failInitialSession = false, recentHistory = false) {
+  await page.addInitScript(({ deviceId, defaultOrigin, lookupError, windowMode, localNumber, lang, failInitialSession, recentHistory }) => {
       localStorage.setItem("deskvnc.language", lang);
       const savedHosts: unknown[] = [];
       localStorage.setItem("deskvnc.settings.v1", JSON.stringify({ onboarded: true, windowMode }));
@@ -85,6 +85,12 @@ async function installRegistryFixture(page: Page, lookupError?: string, windowMo
               case "stop_discovery":
               case "scan_network": discoveryCalls.push(command); return null;
               case "machine_identity": return { id: deviceId, number: localNumber };
+              case "get_app_setting":
+                if (args.key === "library.recent_connections" && recentHistory) return JSON.stringify([
+                  { id: "direct", name: "Device from history", address: deviceId, port: 0, protocol: "boundary", connectedAt: 1760000000 },
+                  { id: "attended", name: "Old invitation", address: null, port: 0, protocol: "boundary", connectedAt: 1760000000 },
+                ]);
+                return null;
               case "list_hosts": return savedHosts;
               case "save_host":
                 savedHosts.push(args.profile);
@@ -94,6 +100,10 @@ async function installRegistryFixture(page: Page, lookupError?: string, windowMo
               case "files_connect":
                 return { status: "connected", host: "Boundary support", username: "", home: "/test-remote", peer: deviceId };
               case "files_local_home": return "/test-local";
+              case "files_clipboard_paths": return ["/test-local/copied.txt"];
+              case "files_upload":
+                registryCalls.push({ command, args });
+                return ["upload-1"];
               case "files_list":
               case "files_local_list": return [];
               case "plugin:event|listen":
@@ -104,7 +114,7 @@ async function installRegistryFixture(page: Page, lookupError?: string, windowMo
           },
         },
       });
-  }, { deviceId, defaultOrigin, lookupError, windowMode, localNumber, lang, failInitialSession });
+  }, { deviceId, defaultOrigin, lookupError, windowMode, localNumber, lang, failInitialSession, recentHistory });
   await page.goto("/");
   return {
     readDiscoveryCalls: () => page.evaluate(() => (window as unknown as { discoveryCalls: string[] }).discoveryCalls),
@@ -214,6 +224,21 @@ for (const width of [360, 1120]) {
   });
 }
 
+test("lists reusable history under All hosts on reload and filters it by search", async ({ page }) => {
+  await installRegistryFixture(page, undefined, undefined, "en", false, true);
+  await page.reload();
+  const remembered = page.getByRole("button", { name: /Device from history/ });
+  await expect(remembered).toBeVisible();
+  await expect(page.getByText("Old invitation")).toHaveCount(0);
+  const search = page.getByRole("combobox", { name: "Search hosts" });
+  await search.fill("not present");
+  await expect(remembered).toHaveCount(0);
+  await search.fill("from history");
+  await expect(remembered).toBeVisible();
+  await remembered.click();
+  await expect(page.getByRole("tab", { name: /Device from history/ })).toBeVisible();
+});
+
 test("opens an Arabic-Indic device number directly from search", async ({ page }) => {
   const { readCalls } = await installRegistryFixture(page, undefined, undefined, "ar");
   await page.getByRole("combobox", { name: "البحث في الأجهزة" }).fill("١٣٥ ٧٩٠ ٢٤٦");
@@ -305,6 +330,26 @@ test("clipboard and file permissions update independently in a connected session
   await expect(filesDenied).toBeDisabled();
   await expect(clipboardDenied).toBeDisabled();
   await expect(session).toHaveAttribute("aria-selected", "true");
+});
+
+test("sends copied files to the remote home without choosing a destination", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 820 });
+  const { readCalls } = await installRegistryFixture(page);
+  await page.getByRole("button", { name: "Help & requests", exact: true }).click();
+  const help = page.getByRole("dialog", { name: "Help & requests center" });
+  await help.getByRole("textbox", { name: "Device number or invitation code" }).fill(number);
+  await help.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(page.getByRole("tab", { name: new RegExp(`${number}.*connected`, "i") })).toBeVisible();
+  await page.evaluate(() => {
+    (window as unknown as { updateTransferGrants: (grants: { files: boolean; clipboard: boolean }) => void })
+      .updateTransferGrants({ files: true, clipboard: false });
+  });
+  await page.getByRole("button", { name: "Send a file", exact: true }).click();
+  await page.getByRole("button", { name: "Send copied files", exact: true }).click();
+  await expect.poll(readCalls).toContainEqual({
+    command: "files_upload",
+    args: expect.objectContaining({ localPaths: ["/test-local/copied.txt"], remoteDir: "/test-remote" }),
+  });
 });
 
 test("switches file browser panes in a narrow session and shows both when widened", async ({ page }) => {

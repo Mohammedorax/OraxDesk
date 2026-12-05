@@ -683,6 +683,12 @@ export function Preferences({
                   onChange={(discoverNearby) => update({ discoverNearby })}
                 />
                 <Toggle
+                  label={t("prefs.wakeBeforeConnect")}
+                  description={t("prefs.wakeBeforeConnectHint")}
+                  value={settings.wakeBeforeConnect === true}
+                  onChange={(wakeBeforeConnect) => update({ wakeBeforeConnect })}
+                />
+                <Toggle
                   label={t("prefs.deepNames")}
                   description={t("prefs.deepNamesHint")}
                   value={deepNames}

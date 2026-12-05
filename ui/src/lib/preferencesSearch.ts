@@ -12,7 +12,7 @@ const INDEX = {
     "prefs.typeLocalPaste", "session.showRemotePointer", "session.myPointer"],
   Clipboard: ["prefs.tabClipboard", "prefs.clipboardSync", "prefs.clipboardOnFocus", "prefs.clipboardOnPaste"],
   Security: ["prefs.tabSecurity", "prefs.credentialStorage"],
-  Network: ["prefs.tabNetwork", "prefs.showNearby", "prefs.discoverNearby", "prefs.deepNames", "prefs.probeRdp", "prefs.socks5", "prefs.registryCheckTitle"],
+  Network: ["prefs.tabNetwork", "prefs.showNearby", "prefs.discoverNearby", "prefs.wakeBeforeConnect", "prefs.deepNames", "prefs.probeRdp", "prefs.socks5", "prefs.registryCheckTitle"],
   Agents: ["prefs.tabAgents", "prefs.hideAgentCounts"],
   Other: ["prefs.tabOther", "prefs.showRunbooks", "prefs.showSessionMenu", "library.aboutAndHelp"],
 } as const satisfies Record<string, readonly MessageKey[]>;

@@ -75,6 +75,9 @@ pub struct Access {
     /// Off means every unattended connection is refused, paired or not.
     #[serde(default)]
     pub enabled: bool,
+    /// Local approval is available by default while the desktop app is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receive_requests: Option<bool>,
     #[serde(default)]
     pub helpers: Vec<Helper>,
     /// Argon2id, as `salt$hash` in hex. Never the password itself.
@@ -133,7 +136,11 @@ fn yes() -> bool {
     true
 }
 impl Access {
-    /// Read the access file. A missing file is no access at all.
+    pub fn receives_requests(&self) -> bool {
+        self.receive_requests.unwrap_or(true)
+    }
+
+    /// A missing access file allows local approval only.
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read(path) {
             Ok(bytes) => {
@@ -322,7 +329,27 @@ pub fn listen<F>(options: HostOptions, key: SecretKey, access_path: PathBuf, des
 where
     F: Fn() -> Result<Box<dyn Desktop>> + Send + Sync + 'static,
 {
-    spawn_listener(options, key, access_path, false, desktop)
+    spawn_listener(options, key, access_path, ListenerMode::Unattended, desktop)
+}
+
+/// Listen in the signed-in app, where a person can approve a connection by number.
+pub fn listen_with_requests<F>(
+    options: HostOptions,
+    key: SecretKey,
+    access_path: PathBuf,
+    desktop: F,
+) -> Listener
+where
+    F: Fn() -> Result<Box<dyn Desktop>> + Send + Sync + 'static,
+{
+    spawn_listener(options, key, access_path, ListenerMode::Desktop, desktop)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListenerMode {
+    Unattended,
+    Desktop,
+    Login,
 }
 
 /// Listen as [`listen`] does, on a computer where nobody has signed in yet.
@@ -338,14 +365,14 @@ pub fn listen_at_login<F>(
 where
     F: Fn() -> Result<Box<dyn Desktop>> + Send + Sync + 'static,
 {
-    spawn_listener(options, key, access_path, true, desktop)
+    spawn_listener(options, key, access_path, ListenerMode::Login, desktop)
 }
 
 fn spawn_listener<F>(
     options: HostOptions,
     key: SecretKey,
     access_path: PathBuf,
-    login: bool,
+    mode: ListenerMode,
     desktop: F,
 ) -> Listener
 where
@@ -359,7 +386,7 @@ where
         let result = tokio::select! {
             biased;
             _ = stop.cancelled() => Ok(()),
-            result = run_listener(&notices_tx, &stop, options, key, &access_path, login, desktop) => result,
+            result = run_listener(&notices_tx, &stop, options, key, &access_path, mode, desktop) => result,
         };
         let _ = notices_tx.send(Notice::Finished(result)).await;
     });
@@ -372,7 +399,7 @@ async fn run_listener<F>(
     options: HostOptions,
     key: SecretKey,
     access_path: &Path,
-    login: bool,
+    mode: ListenerMode,
     desktop: Arc<F>,
 ) -> Result<()>
 where
@@ -465,8 +492,26 @@ where
             } else {
                 "Unnamed helper".to_string()
             };
+        let login = mode == ListenerMode::Login;
         let decision = match Access::load(access_path) {
-            Ok(access) => authorize(&access, &peer, password.as_deref(), &mut throttle).await,
+            Ok(access) => {
+                let decision = if mode == ListenerMode::Desktop
+                    && !access.enabled
+                    && access.receives_requests()
+                {
+                    Decision::Ask
+                } else {
+                    authorize(&access, &peer, password.as_deref(), &mut throttle).await
+                };
+                if mode == ListenerMode::Desktop
+                    && decision == Decision::Ask
+                    && !access.receives_requests()
+                {
+                    Decision::Refuse("Connection requests are switched off on that computer".into())
+                } else {
+                    decision
+                }
+            }
             Err(error) => Decision::Refuse(format!("{error:#}")),
         };
         let pending_approval = if !login && decision == Decision::Ask {
@@ -664,6 +709,9 @@ async fn ask(
         // A failed save still lets this session in; it only means the next
         // one asks again.
         let saved = Access::load(access_path).and_then(|mut access| {
+            if !access.enabled {
+                return Ok(());
+            }
             access.trust(peer, name, control)?;
             if let Some(helper) = access.helpers.iter_mut().find(|helper| helper.id == peer) {
                 helper.set_grants(grants);

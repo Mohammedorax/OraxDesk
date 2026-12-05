@@ -9,12 +9,16 @@ describe("sessionReport", () => {
       state: { state: "reconnecting", reason: "secret invite at 192.0.2.5", symbol: "timed-out", attempt: 1, next_retry_ms: 500 },
       quality: updateConnectionQuality(null, { route: "relay", rttMs: 287, receivedFps: 0.5, screenSlow: true }),
       stats: null,
+      firstFrameMs: 1234.56,
+      recoveryFrameMs: 2500.2,
       size: { w: 1280, h: 800 },
       localOffline: false,
     });
     expect(text).toContain("Measurements: last connected sample");
     expect(text).toContain("Route: relay");
     expect(text).toContain("RTT: 287 ms");
+    expect(text).toContain("Connect to first framebuffer: 1235 ms");
+    expect(text).toContain("Interruption to recovered framebuffer: 2500 ms");
     expect(text).toContain("Received frames: 0.5 fps");
     expect(text).toContain("Received picture: 1280x800");
     expect(text).toContain("Failure code: timed-out");

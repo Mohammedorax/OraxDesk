@@ -34,6 +34,7 @@ export interface Settings {
   compact: boolean;
   showNearby: boolean;
   discoverNearby: boolean;
+  wakeBeforeConnect: boolean;
   showRunbooks: boolean;
   showSessionMenu: boolean;
   onboarded: boolean;
@@ -85,6 +86,7 @@ export const DEFAULTS: Settings = {
   compact: false,
   showNearby: false,
   discoverNearby: false,
+  wakeBeforeConnect: false,
   showRunbooks: false,
   showSessionMenu: false,
   onboarded: false,
@@ -111,6 +113,7 @@ export function loadSettings(): Settings {
     if (!raw) return DEFAULTS;
     const merged = { ...DEFAULTS, ...(JSON.parse(raw) as Partial<Settings>) };
     merged.discoverNearby = merged.discoverNearby === true;
+    merged.wakeBeforeConnect = merged.wakeBeforeConnect === true;
     merged.showNearby = merged.showNearby === true;
     merged.showRunbooks = merged.showRunbooks === true;
     merged.showSessionMenu = merged.showSessionMenu === true;

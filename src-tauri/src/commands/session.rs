@@ -3686,10 +3686,17 @@ pub async fn undock_session(
     title: String,
 ) -> Result<(), String> {
     validate_session_id(&session_id)?;
-    let target = windows::session_label(&session_id);
-    if window.label() != windows::MAIN_WINDOW_LABEL || app.get_webview_window(&target).is_some() {
+    let standalone = windows::session_label(&session_id);
+    let returning = window.label() == standalone;
+    let target = if returning {
+        windows::MAIN_WINDOW_LABEL
+    } else if window.label() == windows::MAIN_WINDOW_LABEL
+        && app.get_webview_window(&standalone).is_none()
+    {
+        &standalone
+    } else {
         return Err("session cannot be moved from this window".into());
-    }
+    };
     let (profile_id, address, port, protocol, view, ready, terminal_ready) = {
         let sessions = state.sessions.lock();
         let entry = sessions
@@ -3735,6 +3742,31 @@ pub async fn undock_session(
             return Err("terminal checkpoint was not received".into());
         }
     }
+    if returning {
+        let params = serde_json::json!({
+            "sessionId": session_id, "profileId": profile_id,
+            "address": address, "port": port, "name": title, "protocol": protocol.as_str(),
+        });
+        if let Err(error) = app.emit_to(target, "session://return-to-tabs", params) {
+            view.lock().cancel_handoff();
+            return Err(error.to_string());
+        }
+        if !matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(15), ready).await,
+            Ok(Ok(()))
+        ) {
+            let mut view = view.lock();
+            if view.label != target {
+                view.cancel_handoff();
+                drop(view);
+                let _ = app.emit_to(target, "session://return-cancelled", &session_id);
+                return Err("the tab did not attach".into());
+            }
+        }
+        windows::focus_session_window(&app, target);
+        let _ = window.destroy();
+        return Ok(());
+    }
     let params = windows::SessionWindowParams {
         session_id: &session_id,
         profile_id: profile_id.as_deref(),
@@ -3766,7 +3798,7 @@ pub async fn undock_session(
             return Err("the new viewer did not attach".into());
         }
     }
-    windows::focus_session_window(&app, &target);
+    windows::focus_session_window(&app, target);
     Ok(())
 }
 
@@ -3780,14 +3812,19 @@ pub async fn attach_session_view(
     on_event: Channel<InvokeResponseBody>,
 ) -> Result<SessionConnectOutcome, String> {
     validate_session_id(&session_id)?;
-    let target = windows::session_label(&session_id);
-    if window.label() != target {
+    let standalone = windows::session_label(&session_id);
+    let target = window.label().to_owned();
+    let source = if target == standalone {
+        windows::MAIN_WINDOW_LABEL
+    } else if target == windows::MAIN_WINDOW_LABEL {
+        &standalone
+    } else {
         return Err("invalid session viewer".into());
-    }
+    };
     let mut sessions = state.sessions.lock();
     let entry = sessions
         .get_mut(&session_id)
-        .filter(|entry| entry.window_label == windows::MAIN_WINDOW_LABEL)
+        .filter(|entry| entry.window_label == source)
         .ok_or("session is no longer available")?;
     let mut facts = entry.facts.lock();
     if !matches!(facts.state, SessionState::Connected) {

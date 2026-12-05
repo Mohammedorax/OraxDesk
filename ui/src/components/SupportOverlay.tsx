@@ -50,7 +50,7 @@ export function SupportOverlay(): ReactNode {
           inputPermission={view.inputPermission}
           audioAvailable={view.audioAvailable}
           note={t("support.noteUnpaired")}
-          pairable
+          pairable={view.unattended.enabled}
           onDecide={(decision, allowTools, pair, grants) => support.answerAsk(decision, allowTools, pair, grants)}
         />
       ) : null}
@@ -184,15 +184,17 @@ function Approval({
 }
 
 function Activity({ lines }: { lines: string[] }): ReactNode {
+  const t = useT();
   if (lines.length === 0) return null;
   return (
-    <div className="mt-1">
+    <details className="mt-1">
+      <summary className="cursor-pointer text-xs">{t("support.sessionActivity")}</summary>
       {lines.map((line, index) => (
         <p key={index} className="mono truncate text-2xs opacity-90">
           {line}
         </p>
       ))}
-    </div>
+    </details>
   );
 }
 

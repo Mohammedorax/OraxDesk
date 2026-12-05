@@ -239,6 +239,7 @@ struct HelperView {
 #[serde(rename_all = "camelCase")]
 struct UnattendedView {
     enabled: bool,
+    receive_requests: bool,
     reachable: bool,
     machine_id: String,
     autostart: bool,
@@ -565,6 +566,10 @@ impl Model {
         }
         self.last_start = Some(Instant::now());
         // The primary display: nobody is there to pick another.
+        if self.displays.is_empty() {
+            self.displays = boundary_platform::displays().unwrap_or_default();
+            self.display = self.displays.first().map(|d| d.id);
+        }
         let Some(display) = self.displays.first().map(|d| d.id) else {
             self.fail("No display found to share unattended".into());
             self.failure_reason = Some(UnattendedFailure::NoDisplay);
@@ -600,13 +605,13 @@ impl Model {
             },
             None => boundary_session::HostOptions::default(),
         };
-        self.listener = Some(unattended::listen(
+        self.listener = Some(unattended::listen_with_requests(
             options,
             key,
             self.access_path.clone(),
             move || boundary_platform::open(display),
         ));
-        self.say("Starting unattended access");
+        self.say("Starting the connection receiver");
     }
     fn halt(&mut self) {
         self.listener = None;
@@ -623,7 +628,11 @@ impl Model {
             self.start_listener();
         } else {
             self.halt();
-            self.say("Unattended access is off. Nobody can connect without your approval");
+            if self.access.receives_requests() {
+                self.start_listener();
+            } else {
+                self.say("Unattended access and connection requests are off");
+            }
         }
         Ok(())
     }
@@ -735,8 +744,11 @@ impl Model {
                 match notice {
                     Notice::Ready { .. } => {
                         self.reachable = true;
-                        self.message =
-                            "Unattended access is on. Paired helpers can connect any time".into();
+                        self.message = if self.access.enabled {
+                            "Unattended access is on. Paired helpers can connect any time".into()
+                        } else {
+                            "Ready to receive connection requests".into()
+                        };
                         self.message_error = false;
                         self.failure_reason = None;
                     }
@@ -777,6 +789,9 @@ impl Model {
                         separate_grants,
                         answer,
                     } => {
+                        if !self.access.receives_requests() {
+                            continue;
+                        }
                         self.ask = Some(Ask {
                             name,
                             peer,
@@ -817,7 +832,7 @@ impl Model {
                 self.fail(format!("Unattended access stopped: {error:#}"));
             }
         }
-        if self.access.enabled
+        if (self.access.enabled || self.access.receives_requests())
             && self.listener.is_none()
             && self.last_start.is_none_or(|t| t.elapsed() > RETRY)
         {
@@ -895,6 +910,7 @@ impl Model {
             network_error: self.network_error.clone(),
             unattended: UnattendedView {
                 enabled: self.access.enabled,
+                receive_requests: self.access.receives_requests(),
                 reachable: self.reachable,
                 machine_id: self.machine.clone(),
                 autostart: self.autostart,
@@ -1273,6 +1289,27 @@ pub async fn support_set_password(
     })
 }
 #[tauri::command]
+pub async fn support_set_receive_requests(
+    app: AppHandle,
+    support: Shared<'_>,
+    enabled: bool,
+) -> Result<(), String> {
+    support.act(&app, |m| {
+        m.access.receive_requests = Some(enabled);
+        m.save()?;
+        if enabled {
+            m.start_listener();
+        } else {
+            m.ask = None;
+            if !m.access.enabled {
+                m.halt();
+            }
+        }
+        Ok(())
+    })
+}
+
+#[tauri::command]
 pub async fn support_set_autostart(
     app: AppHandle,
     support: Shared<'_>,
@@ -1348,7 +1385,7 @@ pub async fn support_answer_ask(
         } else {
             Grants::default()
         };
-        let pair = allowed && pair;
+        let pair = allowed && pair && m.access.enabled;
         ask.answer
             .send(unattended::Asked {
                 approval,

@@ -17,15 +17,27 @@ interface ReportInput {
   stats: SessionStats | null;
   size: { w: number; h: number } | null;
   localOffline: boolean;
+  firstFrameMs?: number | null;
+  recoveryFrameMs?: number | null;
 }
 
-export function sessionReport({ protocol, state, quality, stats, size, localOffline }: ReportInput): string {
+export function sessionReport({
+  protocol, state, quality, stats, size, localOffline, firstFrameMs, recoveryFrameMs,
+}: ReportInput): string {
   const lines = [
     "OraxDesk connection diagnostics",
     `Protocol: ${protocol}`,
     `State: ${state.state}`,
     `Local network offline: ${localOffline ? "yes" : "not reported"}`,
   ];
+  for (const [label, value] of [
+    ["Connect to first framebuffer", firstFrameMs],
+    ["Interruption to recovered framebuffer", recoveryFrameMs],
+  ] as const) {
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+      lines.push(`${label}: ${Math.round(value)} ms`);
+    }
+  }
   const sample = quality?.sample;
   if (state.state !== "connected" && (sample || stats || size)) {
     lines.push("Measurements: last connected sample");
@@ -44,6 +56,14 @@ export function sessionReport({ protocol, state, quality, stats, size, localOffl
   }
   if (typeof rate === "number" && Number.isFinite(rate) && rate >= 0) {
     lines.push(`Received frames: ${rate.toFixed(1)} fps`);
+  }
+  for (const [label, value] of [
+    ["Receive rate", stats?.throughput_bps],
+    ["Send rate", stats?.throughput_up_bps],
+  ] as const) {
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+      lines.push(`${label}: ${Math.round(value / 1000)} kbps`);
+    }
   }
   if (size && Number.isSafeInteger(size.w) && Number.isSafeInteger(size.h) && size.w > 0 && size.h > 0) {
     lines.push(`Received picture: ${size.w}x${size.h}`);

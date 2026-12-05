@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-support-set-receive-requests"
+description = "Enables the support_set_receive_requests command without any pre-configured scope."
+commands.allow = ["support_set_receive_requests"]
+
+[[permission]]
+identifier = "deny-support-set-receive-requests"
+description = "Denies the support_set_receive_requests command without any pre-configured scope."
+commands.deny = ["support_set_receive_requests"]

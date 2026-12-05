@@ -38,6 +38,7 @@
 
     "allow-connect-session",
     "allow-attach-session-view",
+    "allow-undock-session",
     "allow-disconnect-session",
     "allow-send-input",
     "allow-trace-enabled",

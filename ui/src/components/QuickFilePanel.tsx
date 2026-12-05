@@ -19,6 +19,13 @@ export function QuickFilePanel({ files, host, onClose, onManage, paused = false 
   const inFlight = useRef(false);
   const destination = files.conn.state === "connected" ? files.remote.path || files.conn.home : "";
 
+  async function send(selected: string[]) {
+    if (!selected.length || !destination) return;
+    setPaths(selected);
+    if (await files.upload(selected, destination)) setPaths([]);
+    else setError(t("session.fileQueueFailed"));
+  }
+
   async function action(work: () => Promise<void>) {
     if (inFlight.current) return;
     inFlight.current = true;
@@ -51,7 +58,7 @@ export function QuickFilePanel({ files, host, onClose, onManage, paused = false 
         ) : null}
         <div className="flex flex-wrap gap-2">
           <button type="button" className="btn-secondary min-h-9" disabled={!destination || busy}
-            onClick={() => void action(async () => { setPaths(await pickLocalFiles()); })}>
+            onClick={() => void action(async () => { await send(await pickLocalFiles()); })}>
             {t("session.selectFiles")}
           </button>
           <button type="button" className="btn-secondary min-h-9" disabled={!destination || busy}
@@ -59,7 +66,7 @@ export function QuickFilePanel({ files, host, onClose, onManage, paused = false 
               const copied = await files.readClipboardFiles();
               if (copied === null) setError(t("session.fileSelectionFailed"));
               else if (copied.length === 0) setError(t("files.clipboardEmpty"));
-              else setPaths(copied);
+              else await send(copied);
             })}>
             {t("session.selectCopiedFiles")}
           </button>
@@ -73,10 +80,7 @@ export function QuickFilePanel({ files, host, onClose, onManage, paused = false 
             </ul>
             <div className="flex flex-wrap gap-2">
               <button type="button" className="btn-primary min-h-9" disabled={!destination || busy}
-                onClick={() => void action(async () => {
-                  if (await files.upload(paths, destination)) setPaths([]);
-                  else setError(t("session.fileQueueFailed"));
-                })}>
+                onClick={() => void action(() => send(paths))}>
                 {t("session.queueFiles")}
               </button>
               <button type="button" className="btn-secondary min-h-9" disabled={busy} onClick={() => setPaths([])}>

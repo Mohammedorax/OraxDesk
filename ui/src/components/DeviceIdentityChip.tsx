@@ -157,7 +157,7 @@ export function DeviceIdentityChip({ prominent = false }: { prominent?: boolean 
       <span aria-hidden="true" className={classNames("absolute inset-y-0 start-0 w-[3px]", DEVICE_TONE_CLASS[tone])} />
       <button
         type="button"
-        onClick={copy}
+        onClick={(event) => { event.stopPropagation(); copy(); }}
         aria-label={`${t("device.copyNumber")}: ${groupDigits(identity.number)}. ${sentence}`}
         title={`${t("device.numberHint")} ${t("device.copyNumber")}`}
         className={classNames("group col-start-2 row-start-1 flex min-w-0 flex-col items-center gap-1 rounded-md text-center transition-colors hover:bg-inset",

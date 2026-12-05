@@ -633,7 +633,7 @@ export function HostsProvider({ children }: { children: ReactNode }): ReactNode 
     // `mustInvoke`: the Rust side refuses when the host has no MAC address
     // stored, and that refusal used to be swallowed, so the caller said
     // "Magic packet sent" for a packet that was never sent.
-    await mustInvoke("wake_host", { profileId: hostId });
+    await mustInvoke("wake_host", { profileId: hostId }, 5000);
   }, []);
 
   const thumbnailUrl = useCallback((key: string): string | null => thumbs[key] ?? null, [thumbs]);

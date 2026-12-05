@@ -92,6 +92,7 @@
     "allow-support-set-tools",
     "allow-support-pair",
     "allow-support-set-unattended",
+    "allow-support-set-receive-requests",
     "allow-support-set-helper",
     "allow-support-remove-helper",
     "allow-support-set-password",

@@ -299,34 +299,80 @@ export function Library({
     [tabbed, selectSession, mountSessionTab, hasTab, push, t],
   );
 
+  const waking = useRef(new Set<string>());
+  const openSessionWithWake = useCallback(async (
+    options: OpenSessionOptions,
+    label: string,
+    propagateError = false,
+  ): Promise<void> => {
+    if (settings.wakeBeforeConnect !== true) return openSession(options, label, propagateError);
+    const host = hosts.find((host) => options.profileId
+      ? host.id === options.profileId
+      : hostProtocol(host) === options.protocol && host.port === options.port
+        && host.address.toLowerCase() === options.address?.toLowerCase());
+    if (!host?.wolMac) return openSession(options, label, propagateError);
+    if (waking.current.has(host.id)) return;
+    waking.current.add(host.id);
+    try {
+      const active = await safeInvoke<Pick<HostProfile, "address" | "port" | "protocol">[]>(
+        "list_active_sessions", undefined, [],
+      );
+      const alreadyLive = active.some((session) => session.protocol === hostProtocol(host)
+        && session.port === host.port && session.address.toLowerCase() === host.address.toLowerCase());
+      if (!alreadyLive) {
+        let sent = false;
+        try {
+          await wakeHost(host.id);
+          sent = true;
+          push("info", t("library.wakeWaiting", { name: host.friendlyName, seconds: 8 }));
+        } catch (error) {
+          push("warning", t("library.wakeFailed", { name: host.friendlyName, reason: describeError(error) }));
+        }
+        if (sent) {
+          // Send a second packet batch in case the adapter missed the first.
+          // After this bounded grace period, the real session reports readiness.
+          await new Promise((resolve) => window.setTimeout(resolve, 4000));
+          void wakeHost(host.id).catch(() => undefined);
+          await new Promise((resolve) => window.setTimeout(resolve, 4000));
+        }
+      }
+      await openSession(options, label, propagateError);
+    } finally {
+      waking.current.delete(host.id);
+    }
+  }, [settings.wakeBeforeConnect, hosts, openSession, wakeHost, push, t]);
+
+  // Tiles keep their click handler when the host has not changed. Read the
+  // current connection policy through a stable handler after a preference changes.
+  const connectHostAction = useRef<(host: HostProfile, forceNew?: boolean) => void>(() => {});
+  connectHostAction.current = (host, forceNew = false) => {
+    const protocol = hostProtocol(host);
+    if (inTauri()) {
+      void openSessionWithWake({ profileId: host.id, forceNew }, host.friendlyName);
+      return;
+    }
+    // Browser dev: no shell to resolve anything, so mount the mock session
+    // directly. `profileId` rides along exactly as the shell would set it,
+    // so the mock session's thumbnail capture attaches to this host.
+    if (tabbed) {
+      const id = devSessionId();
+      openTab(id, {
+        sessionId: id,
+        profileId: host.id,
+        address: host.address,
+        port: host.port,
+        name: host.friendlyName,
+        protocol,
+      });
+      return;
+    }
+    window.location.search =
+      `?sessionId=dev&profileId=${encodeURIComponent(host.id)}` +
+      `&name=${encodeURIComponent(host.friendlyName)}` +
+      (protocol === "vnc" ? "" : `&protocol=${protocol}`);
+  };
   const connectHost = useCallback(
-    (host: HostProfile, forceNew = false): void => {
-      const protocol = hostProtocol(host);
-      if (inTauri()) {
-        void openSession({ profileId: host.id, forceNew }, host.friendlyName);
-        return;
-      }
-      // Browser dev: no shell to resolve anything, so mount the mock session
-      // directly. `profileId` rides along exactly as the shell would set it,
-      // so the mock session's thumbnail capture attaches to this host.
-      if (tabbed) {
-        const id = devSessionId();
-        openTab(id, {
-          sessionId: id,
-          profileId: host.id,
-          address: host.address,
-          port: host.port,
-          name: host.friendlyName,
-          protocol,
-        });
-        return;
-      }
-      window.location.search =
-        `?sessionId=dev&profileId=${encodeURIComponent(host.id)}` +
-        `&name=${encodeURIComponent(host.friendlyName)}` +
-        (protocol === "vnc" ? "" : `&protocol=${protocol}`);
-    },
-    [openSession, tabbed, openTab],
+    (host: HostProfile, forceNew = false) => connectHostAction.current(host, forceNew), [],
   );
 
   const connectAdHoc = useCallback(
@@ -342,7 +388,7 @@ export function Library({
           : t("library.connectingTo", { address: label }),
       );
       if (inTauri()) {
-        void openSession({ address, port, protocol, title }, label);
+        void openSessionWithWake({ address, port, protocol, title }, label);
         return;
       }
       // Endpoint rides along exactly as the shell sets it: an ad-hoc session
@@ -365,7 +411,7 @@ export function Library({
         `&name=${encodeURIComponent(label)}` +
         (protocol === "vnc" ? "" : `&protocol=${protocol}`);
     },
-    [openSession, tabbed, openTab, push, t],
+    [openSessionWithWake, tabbed, openTab, push, t],
   );
 
   // Resolve a nine-digit device number through the app's effective registry,
@@ -647,13 +693,14 @@ export function Library({
     ]));
   }, [orderedHosts, tags]);
 
-  const savedRecentEndpoints = useMemo(() => new Set(hosts
-    .filter((host) => host.lastConnected !== null)
-    .map((host) => JSON.stringify([host.protocol, host.address.toLowerCase(), host.port]))), [hosts]);
-  const visibleRecentConnections = selection.kind === "recents"
+  const savedHistoryEndpoints = useMemo(() => new Set(hosts
+    .filter((host) => selection.kind === "all" || host.lastConnected !== null)
+    .map((host) => JSON.stringify([host.protocol, host.address.toLowerCase(), host.port]))), [hosts, selection.kind]);
+  const visibleRecentConnections = selection.kind === "recents" || selection.kind === "all"
     ? recentConnections.filter((entry) =>
       (entry.address === null
-        || !savedRecentEndpoints.has(JSON.stringify([entry.protocol, entry.address.toLowerCase(), entry.port])))
+        ? selection.kind === "recents"
+        : !savedHistoryEndpoints.has(JSON.stringify([entry.protocol, entry.address.toLowerCase(), entry.port])))
       && matchesNormalizedSearch(searchQuery, normalizeArabicSearch(
         [entry.address === null ? t("library.recentInvitation") : entry.name, entry.address ?? ""].join(" "),
       ).toLowerCase()))
@@ -1676,7 +1723,8 @@ export function Library({
 
   // ------------------------------------------------------------ render
 
-  const nothingSaved = !loading && hosts.length === 0;
+  const nothingSaved = !loading && hosts.length === 0
+    && !recentConnections.some((entry) => entry.address !== null);
   /**
    * The window is genuinely empty: nothing saved, nothing discovered, and no
    * failed read to explain the gap.
@@ -1760,7 +1808,7 @@ export function Library({
             <HelpCenter
               mode={helpView}
               onModeChange={setHelpView}
-              openMachine={(options, title) => openSession(options, title, true)}
+              openMachine={(options, title) => openSessionWithWake(options, title, true)}
               openInvitationTab={tabbed ? mountSessionTab : undefined}
               groups={groups}
               tags={tags}

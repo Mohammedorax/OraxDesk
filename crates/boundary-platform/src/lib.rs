@@ -254,11 +254,45 @@ fn native_key(key: Key) -> enigo::Key {
         Key::Alt => E::Alt,
         Key::Meta => E::Meta,
         Key::Space => E::Space,
+        #[cfg(not(target_os = "macos"))]
+        Key::Insert => E::Insert,
+        // Extended Apple keyboards expose this position as Help.
+        #[cfg(target_os = "macos")]
+        Key::Insert => E::Help,
+        Key::F1 => E::F1,
+        Key::F2 => E::F2,
+        Key::F3 => E::F3,
+        Key::F4 => E::F4,
+        Key::F5 => E::F5,
+        Key::F6 => E::F6,
+        Key::F7 => E::F7,
+        Key::F8 => E::F8,
+        Key::F9 => E::F9,
+        Key::F10 => E::F10,
+        Key::F11 => E::F11,
+        Key::F12 => E::F12,
         // Windows accelerators match virtual keys. A Unicode keystroke
         // may fall back to typing a character instead of triggering Paste.
         #[cfg(windows)]
         Key::Letter(c) if c.is_ascii_alphanumeric() => E::Other(c.to_ascii_uppercase() as u32),
         Key::Letter(c) => E::Unicode(c),
+        #[cfg(windows)]
+        Key::Symbol(c) => match c {
+            ';' => E::Other(0xba),
+            '=' => E::Other(0xbb),
+            ',' => E::Other(0xbc),
+            '-' => E::Other(0xbd),
+            '.' => E::Other(0xbe),
+            '/' => E::Other(0xbf),
+            '`' => E::Other(0xc0),
+            '[' => E::Other(0xdb),
+            '\\' => E::Other(0xdc),
+            ']' => E::Other(0xdd),
+            '\'' => E::Other(0xde),
+            _ => E::Unicode(c),
+        },
+        #[cfg(not(windows))]
+        Key::Symbol(c) => E::Unicode(c),
     }
 }
 

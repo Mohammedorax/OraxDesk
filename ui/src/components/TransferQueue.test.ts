@@ -116,7 +116,7 @@ it("only requests copied files when the connected panel has a destination", asyn
   }
 });
 
-it("reviews copied file names and the remote folder before the quick panel starts an upload", async () => {
+it("sends copied files directly to the current remote folder", async () => {
   const host = document.createElement("div");
   const root = createRoot(host);
   const readClipboardFiles = vi.fn(async () => ["C:/QA/large.bin"]);
@@ -146,10 +146,7 @@ it("reviews copied file names and the remote folder before the quick panel start
     expect(readClipboardFiles).not.toHaveBeenCalled();
     await act(async () => { button(tNow()("session.selectCopiedFiles")).click(); });
     expect(readClipboardFiles).toHaveBeenCalledOnce();
-    expect(host.textContent).toContain("large.bin");
     expect(host.textContent).toContain("/chosen");
-    expect(upload).not.toHaveBeenCalled();
-    await act(async () => { button(tNow()("session.queueFiles")).click(); });
     expect(upload).toHaveBeenCalledExactlyOnceWith(["C:/QA/large.bin"], "/chosen");
   } finally {
     act(() => root.unmount());

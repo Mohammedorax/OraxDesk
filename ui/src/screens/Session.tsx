@@ -14,6 +14,7 @@ import {
 import { WebGLRenderer } from "../render/WebGLRenderer";
 import { SessionInput } from "../render/input";
 import { KEY_COMBO } from "../render/keysyms";
+import { SmartKeyboard } from "../components/SmartKeyboard";
 import {
   useSession,
   readSessionParams,
@@ -391,6 +392,8 @@ function SessionView({
   const [alwaysRefresh, setAlwaysRefresh] = useState(stored.alwaysRefresh);
   const [recallSignal, setRecallSignal] = useState(0);
   const [connectionInfoOpen, setConnectionInfoOpen] = useState(false);
+  const [smartKeyboardOpen, setSmartKeyboardOpen] = useState(false);
+  const [docking, setDocking] = useState(false);
   /**
    * The invitation form, open over a session whose code is spent.
    *
@@ -462,6 +465,9 @@ function SessionView({
   const [scrimFading, setScrimFading] = useState(false);
   const [filesOpen, setFilesOpen] = useState(false);
   const [quickFilesOpen, setQuickFilesOpen] = useState(false);
+  const [pendingUploads, setPendingUploads] = useState<string[]>([]);
+  const queueClipboardFiles = useRef<() => Promise<boolean>>(async () => false);
+  const filesConnection = useRef<Promise<void> | null>(null);
   const [endAction, setEndAction] = useState<((keepCheckpoints?: boolean) => void) | null>(null);
   const guardEndRef = useRef((action: () => void) => action());
   const [audioMuted, setAudioMuted] = useState(false);
@@ -641,7 +647,9 @@ function SessionView({
       // both the master sync switch and its own preference: with either off,
       // nothing leaves this machine implicitly.
       onForwardedPaste: async () => {
-        if (isBoundary && !sessionRef.current.boundaryClipboard) return true;
+        if (isBoundary && !sessionRef.current.boundaryClipboard) {
+          return sessionRef.current.boundaryFiles ? !(await queueClipboardFiles.current()) : true;
+        }
         if (
           !readBoolPref(PREF_CLIPBOARD_AUTO, true) ||
           !readBoolPref(PREF_CLIPBOARD_ON_PASTE, true)
@@ -652,6 +660,7 @@ function SessionView({
         const outcome = await pushClipboardRef.current(true);
         if (outcome === "unreadable") {
           if (isBoundary && sessionRef.current.boundaryFiles) {
+            if (await queueClipboardFiles.current()) return false;
             push("info", t("session.clipboardFileHint"), {
               label: t("session.fileTransfer"),
               run: () => setFilesOpen(true),
@@ -662,6 +671,7 @@ function SessionView({
         }
         return outcome === "sent" || outcome === "unchanged";
       },
+      onLocalFilePaste: () => { void queueClipboardFiles.current(); },
       onPasteSyncTimeout: () => push("warning", t("session.clipboardSendFailed")),
       onAppHotkey: (e) => {
         // Something has already acted on this. Claim it anyway rather than
@@ -1752,11 +1762,12 @@ function SessionView({
   }, []);
 
   /** Open the sidecar on demand; safe to call repeatedly. */
-  const ensureFilesConnected = useCallback((): void => {
+  const ensureFilesConnected = useCallback((): Promise<void> | undefined => {
     const api = filesRef.current;
     if (!filesAvailable || !params.address) return;
+    if (filesConnection.current) return filesConnection.current;
     if (api.conn.state !== "idle" && api.conn.state !== "error") return;
-    void api.connect({
+    const connection = api.connect({
       host: params.address,
       port: 22,
       // Empty means "the same user as here"; Rust fills it in and loads any
@@ -1764,7 +1775,11 @@ function SessionView({
       username: "",
       auth: "stored",
       profileId: params.profileId,
+    }).finally(() => {
+      if (filesConnection.current === connection) filesConnection.current = null;
     });
+    filesConnection.current = connection;
+    return connection;
   }, [filesAvailable, params.address, params.profileId]);
 
   useEffect(() => {
@@ -1776,10 +1791,41 @@ function SessionView({
       } else if (filesRef.current.conn.state !== "idle") {
         filesRef.current.suspend();
       }
-    } else if (filesOpen || quickFilesOpen || reconnectFileQueue) {
+    } else if (filesOpen || quickFilesOpen || reconnectFileQueue || pendingUploads.length > 0) {
       ensureFilesConnected();
     }
-  }, [isBoundary, filesAvailable, filesOpen, quickFilesOpen, ensureFilesConnected, session.state.state, reconnectFileQueue]);
+  }, [isBoundary, filesAvailable, filesOpen, quickFilesOpen, ensureFilesConnected,
+    session.state.state, reconnectFileQueue, pendingUploads.length]);
+
+  queueClipboardFiles.current = async () => {
+    if (!ownsKeyboardRef.current || sessionRef.current.state.state !== "connected" || !filesAvailable) return false;
+    await ensureFilesConnected();
+    if (!ownsKeyboardRef.current || sessionRef.current.state.state !== "connected"
+      || !sessionRef.current.boundaryFiles) return false;
+    const paths = await filesRef.current.readClipboardFiles();
+    if (!paths?.length || !ownsKeyboardRef.current || sessionRef.current.state.state !== "connected"
+      || !sessionRef.current.boundaryFiles) return false;
+    setPendingUploads((queued) => [...queued, ...paths]);
+    setQuickFilesOpen(true);
+    return true;
+  };
+
+  useEffect(() => {
+    if (!pendingUploads.length) return;
+    if (!filesAvailable || session.state.state !== "connected") {
+      setPendingUploads([]);
+      return;
+    }
+    if (files.conn.state !== "connected") return;
+    const destination = files.remote.path || files.conn.home;
+    if (!destination) return;
+    setPendingUploads([]);
+    void filesRef.current.upload(pendingUploads, destination).then((queued) => {
+      setQuickFilesOpen(true);
+      if (queued) push("info", t("session.sendingFiles", { count: pendingUploads.length, target: destination }));
+      else push("warning", t("session.fileQueueFailed"));
+    });
+  }, [pendingUploads, filesAvailable, session.state.state, files.conn, files.remote.path, push, t]);
 
   /**
    * Same host, same "same user as here" stored credential as the file
@@ -1848,11 +1894,8 @@ function SessionView({
               setDropCount(null);
               const paths = payload.paths ?? [];
               if (paths.length === 0) return;
-              const target = dropDir();
-              void filesRef.current.upload(paths, target).then((queued) => {
-                if (queued) push("info", t("session.sendingFiles", { count: paths.length, target }));
-                else setQuickFilesOpen(true);
-              });
+              setPendingUploads((queued) => [...queued, ...paths]);
+              setQuickFilesOpen(true);
               break;
             }
             default:
@@ -1870,7 +1913,7 @@ function SessionView({
       cancelled = true;
       unlisten?.();
     };
-  }, [filesAvailable, owns, ensureFilesConnected, dropDir, push]);
+  }, [filesAvailable, owns, ensureFilesConnected]);
 
   // ------------------------------------------------------------- actions
 
@@ -2332,6 +2375,7 @@ function SessionView({
       : lastMeasurements.current;
     void writeClipboard(sessionReport({
       ...measurements, protocol: params.protocol, state: st, localOffline,
+      firstFrameMs: session.firstFrameMs, recoveryFrameMs: session.recoveryFrameMs,
     })).then((copied) => push(copied ? "success" : "warning",
       t(copied ? "session.diagnosticsCopied" : "session.diagnosticsCopyFailed")));
   };
@@ -2429,6 +2473,15 @@ function SessionView({
           onPassthrough={togglePassthrough}
           onCapturePermission={() => setShowCaptureHelp(true)}
           onSendCombo={sendCombo}
+          onSmartKeyboard={() => setSmartKeyboardOpen(true)}
+          onDock={!embedded && inTauri() ? () => {
+            if (docking) return;
+            setDocking(true);
+            void mustInvoke("undock_session", { sessionId: params.sessionId, title: sessionTitle })
+              .catch(() => push("warning", t("session.dockTabFailed")))
+              .finally(() => setDocking(false));
+          } : undefined}
+          docking={docking}
           onClipboardSend={() => void clipboardSend()}
           clipboardAvailable={!isBoundary || session.boundaryClipboard}
           boundaryFiles={isBoundary}
@@ -2741,6 +2794,10 @@ function SessionView({
       ) : null}
 
       {/* One shelf per window: in tabbed view the library shell owns it. */}
+      {smartKeyboardOpen && connected && !viewOnly && (
+        <SmartKeyboard onClose={() => setSmartKeyboardOpen(false)}
+          onSend={(modifiers, key) => inputRef.current?.sendVirtualKey(modifiers, key)} />
+      )}
       {embedded ? null : <ToastShelf />}
     </div>
   );

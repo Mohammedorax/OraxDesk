@@ -454,6 +454,7 @@ fn main() {
             "support_set_tools",
             "support_pair",
             "support_set_unattended",
+            "support_set_receive_requests",
             "support_set_helper",
             "support_remove_helper",
             "support_set_password",

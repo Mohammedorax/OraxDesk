@@ -55,6 +55,14 @@ async function installIpcFixture(
       ipcCalls: calls,
       readCheckpoint: () => checkpointContent,
       finishHandoff: (ok: boolean) => finishHandoff?.(ok),
+      returnToTabs: () => {
+        for (const [id, event] of listeners) {
+          if (event === "session://return-to-tabs") callbacks.get(id)?.({ event, id, payload: {
+            sessionId, profileId: host.id, address: host.address, port: 5900,
+            name: host.friendlyName, protocol: "vnc",
+          } });
+        }
+      },
       isTauri: true,
       __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
       __TAURI_INTERNALS__: {
@@ -68,6 +76,10 @@ async function installIpcFixture(
           calls.push(command);
           switch (command) {
             case "list_hosts": return [host];
+            case "machine_identity": return { id: "local-machine", number: "975310864" };
+            case "set_local_clipboard":
+              if (args.text !== "975310864") throw new Error("not a plain device number");
+              return null;
             case "capture_status": return { state: "inactive" };
             case "plugin:event|listen":
               listeners.set(Number(args.handler), String(args.event));
@@ -107,7 +119,10 @@ async function installIpcFixture(
         },
       },
     });
-  }, { host: terminal ? { ...host, protocol: "ssh" } : host, label, sessionId, terminal, toolbarShortcut });
+  }, {
+    host: { ...host, wolMac: "02:00:00:00:00:01", ...(terminal ? { protocol: "ssh" } : {}) },
+    label, sessionId, terminal, toolbarShortcut,
+  });
 }
 
 function readCalls(page: Page) {
@@ -140,6 +155,69 @@ for (const shortcut of ["shift-m", "shift-b"] as const) {
   });
 }
 
+test("wakes a configured host before connecting only after the Network setting is enabled", async ({ page }) => {
+  await installIpcFixture(page, "main");
+  await page.goto("/");
+  await page.getByRole("button", { name: "Preferences", exact: true }).click();
+  const prefs = page.getByRole("dialog", { name: "Preferences" });
+  await prefs.getByRole("button", { name: "Network", exact: true }).click();
+  const wake = prefs.getByRole("switch", { name: "Wake then connect" });
+  await expect(wake).toHaveAttribute("aria-checked", "false");
+  await wake.click();
+  await expect(wake).toHaveAttribute("aria-checked", "true");
+  await page.keyboard.press("Escape");
+  await expect(prefs).toHaveCount(0);
+  await page.getByRole("button", { name: "Connect to Test desktop", exact: true }).click();
+  await expect(page.getByText("Wake packet sent to Test desktop. Connecting in 8 seconds.")).toBeVisible();
+  expect(await readCalls(page)).not.toContain("open_session_window");
+  await expect(page.getByRole("tab", { name: /Test desktop.*connected/i })).toBeVisible({ timeout: 15000 });
+  expect((await readCalls(page)).filter((command) =>
+    command === "wake_host" || command === "open_session_window",
+  )).toEqual(["wake_host", "wake_host", "open_session_window"]);
+});
+
+test("copying the device number leaves the active session in the tab strip", async ({ page }) => {
+  await installIpcFixture(page, "main");
+  await page.goto("/");
+  await page.getByRole("button", { name: "Connect to Test desktop", exact: true }).click();
+  const session = page.getByRole("tab", { name: /Test desktop.*connected/i });
+  await expect(session).toBeVisible();
+  await session.click();
+  await page.getByRole("tab", { name: "Library" }).click();
+  const copy = page.getByRole("button", { name: /Copy number: 975 310 864/ });
+  await copy.click();
+  await copy.press("Enter");
+  const tabBox = (await session.boundingBox())!;
+  const copyBox = (await copy.boundingBox())!;
+  await page.mouse.move(tabBox.x + 12, tabBox.y + tabBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(copyBox.x + copyBox.width / 2, copyBox.y + copyBox.height / 2, { steps: 6 });
+  await page.mouse.up();
+  await expect.poll(async () => (await readCalls(page)).filter((cmd) => cmd === "set_local_clipboard")).toHaveLength(2);
+  await expect(session).toBeVisible();
+  const calls = await readCalls(page);
+  expect(calls).not.toContain("undock_session");
+  expect(calls.filter((cmd) => cmd === "open_session_window")).toHaveLength(1);
+  expect(calls).not.toContain("wake_host");
+});
+
+test("opens the smart keyboard from additional session options", async ({ page }) => {
+  await installIpcFixture(page, "main");
+  await page.goto("/");
+  await page.getByRole("button", { name: "Connect to Test desktop", exact: true }).click();
+  await expect(page.getByRole("tab", { name: /Test desktop.*connected/i })).toBeVisible();
+  await page.getByRole("button", { name: "More…", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Keyboard", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Smart keyboard", exact: true }).click();
+  const panel = page.getByRole("dialog", { name: "Smart keyboard" });
+  const control = panel.getByRole("button", { name: "Ctrl", exact: true });
+  await control.click();
+  await expect(control).toHaveAttribute("aria-pressed", "true");
+  await panel.getByRole("button", { name: "F4", exact: true }).click();
+  await expect(control).toHaveAttribute("aria-pressed", "false");
+  await expect.poll(() => readCalls(page)).toContain("send_input");
+});
+
 test("keeps the tab on attachment failure and removes it after a new viewer attaches", async ({ page, context }) => {
   await installIpcFixture(page, "main");
   await page.goto("/");
@@ -169,6 +247,11 @@ test("keeps the tab on attachment failure and removes it after a new viewer atta
   expect(await readCalls(detached)).not.toContain("connect_session");
   await finishHandoff(page, true);
   await expect(tab).toHaveCount(0);
+  await expect.poll(async () => (await readCalls(page)).filter((command) => command === "connect_session")).toHaveLength(1);
+  await page.evaluate(() => (window as unknown as { returnToTabs(): void }).returnToTabs());
+  await expect(tab).toHaveAttribute("aria-selected", "true");
+  await expect.poll(() => readCalls(page)).toContain("attach_session_view");
+  expect((await readCalls(page)).filter((command) => command === "connect_session")).toHaveLength(1);
 });
 
 test("restores the SSH terminal and replays output without reconnecting", async ({ page, context }) => {

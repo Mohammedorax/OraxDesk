@@ -8,6 +8,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 For releases below 1.0, minor releases could contain breaking changes
 to stored data and to the IPC contract between the Rust core and the frontend.
 
+## 1.3.3 — 2026-12-05
+
+- Merge reusable connection history into All Hosts and include it in search.
+- Start device-number reception automatically while the desktop app is running, with local approval for new requests.
+- Add a session keyboard and extend shortcut forwarding while keeping compatibility with earlier receivers.
+- Return a standalone session to the main tab strip without reopening its connection, and require an explicit drag outside the window to detach.
+- Offer optional Wake-on-LAN before connecting to a saved device and keep copying the device number separate from window actions.
+- Add time to the first framebuffer, recovery time and transfer rates to copied connection diagnostics.
+
 ## 1.3.2 — 2026-12-05
 
 - Show recent sessions even when the saved-host library is still empty.
