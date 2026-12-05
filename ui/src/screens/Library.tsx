@@ -1,5 +1,5 @@
 /** The Library, home surface (PRD/03 §2, PRD/11 §3.1). */
-import { normalizeDeviceNumber, registryErrorKind } from "../lib/help";
+import { deviceNumberForEndpoint, normalizeDeviceNumber, registryErrorKind } from "../lib/help";
 import {
   useCallback,
   useEffect,
@@ -73,7 +73,7 @@ import { HostDialog, draftFromHost, type HostDraft } from "../components/HostDia
 import { loadRdpDefaults } from "../lib/rdpDefaults";
 import { QuickConnect } from "../components/QuickConnect";
 import { HelpCenter, type HelpCenterView } from "../components/HelpCenter";
-import { IPC_CONTRACT_VERSION, importRdpFiles, mustInvoke } from "../lib/tauri";
+import { IPC_CONTRACT_VERSION, importRdpFiles, mustInvoke, writeClipboard } from "../lib/tauri";
 import { DeviceIdentityChip } from "../components/DeviceIdentityChip";
 import { registry } from "../lib/support";
 import { ContextMenu, Dialog, EmptyState, Select, TileSkeleton, type MenuItem } from "../components/primitives";
@@ -708,6 +708,21 @@ export function Library({
   const savedHistoryEndpoints = useMemo(() => new Set(hosts
     .filter((host) => selection.kind === "all" || host.lastConnected !== null)
     .map((host) => historyEndpoint(host.protocol, host.address, host.port))), [hosts, selection.kind]);
+  const [recentDeviceNumbers, setRecentDeviceNumbers] = useState<ReadonlyMap<string, string>>(new Map());
+  useEffect(() => {
+    let active = true;
+    void Promise.all(recentConnections
+      .filter((entry) => entry.protocol === "boundary" && entry.address !== null)
+      .map(async (entry) => {
+        const number = await deviceNumberForEndpoint(entry.address).catch(() => null);
+        return [entry.id, number] as const;
+      })).then((pairs) => {
+      if (active) setRecentDeviceNumbers(new Map(pairs.flatMap(([id, number]) => number === null ? [] : [[id, number] as const])));
+    });
+    return () => { active = false; };
+  }, [recentConnections]);
+
+  const menuDeviceNumber = recentMenu ? recentDeviceNumbers.get(recentMenu.entry.id) : undefined;
   const visibleRecentConnections = selection.kind === "recents" || selection.kind === "all"
     ? recentConnections.filter((entry) =>
       (entry.address === null
@@ -2027,7 +2042,11 @@ export function Library({
                             <span className="block truncate">
                               {entry.address === null ? t("library.recentInvitation") : entry.name}
                             </span>
-                            {entry.address !== null && entry.address !== entry.name ? (
+                            {recentDeviceNumbers.get(entry.id) && recentDeviceNumbers.get(entry.id) !== entry.name ? (
+                              <bdi dir="ltr" className="block truncate text-xs text-secondary">
+                                {recentDeviceNumbers.get(entry.id)}
+                              </bdi>
+                            ) : entry.address !== null && entry.protocol !== "boundary" && entry.address !== entry.name ? (
                               <bdi className="block truncate text-xs text-secondary" title={entry.address}>
                                 {entry.address}
                               </bdi>
@@ -2220,6 +2239,12 @@ export function Library({
           x={recentMenu.x}
           y={recentMenu.y}
           items={[
+            ...(menuDeviceNumber ? [{
+              label: t("device.copyNumber"),
+              onSelect: () => void writeClipboard(menuDeviceNumber).then((copied) => {
+                push(copied ? "success" : "danger", t(copied ? "device.copied" : "gethelp.copyFailed"));
+              }),
+            }] : []),
             ...(recentMenu.entry.address === null ? [] : [
               {
                 label: t("library.menuRename"),

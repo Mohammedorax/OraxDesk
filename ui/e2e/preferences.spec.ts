@@ -411,17 +411,10 @@ for (const detached of [false, true]) {
       Object.defineProperty(navigator, "userAgent", { get: () => "OraxDesk Windows test" });
       const label = detached ? "session-e2e" : "main";
       const menuStates: boolean[] = [];
-      const callbacks = new Map<number, (event: { payload: null }) => void>();
       let callbackId = 0;
-      let dismissHandler: number | undefined;
-      let fullscreen = false;
       localStorage.setItem("deskvnc.settings.v1", JSON.stringify({ onboarded: true, showSessionMenu: true }));
       Object.assign(window, {
         menuStates,
-        simulateFullscreen: () => { fullscreen = true; },
-        dismissMenu: () => {
-          if (dismissHandler !== undefined) callbacks.get(dismissHandler)?.({ payload: null });
-        },
         isTauri: true,
         __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
         __TAURI_INTERNALS__: {
@@ -429,57 +422,25 @@ for (const detached of [false, true]) {
             currentWindow: { label },
             currentWebview: { label, windowLabel: label },
           },
-          transformCallback: (callback: (event: { payload: null }) => void) => {
-            const id = ++callbackId;
-            callbacks.set(id, callback);
-            return id;
-          },
-          invoke: async (command: string, args?: { visible?: boolean; event?: string; handler?: number; target?: { kind: string; label: string } }) => {
+          transformCallback: () => ++callbackId,
+          invoke: async (command: string, args?: { visible?: boolean }) => {
             if (command === "set_session_menu_visible" && typeof args?.visible === "boolean") {
               menuStates.push(args.visible);
-              return args.visible && !fullscreen;
+              return args.visible;
             }
-            if (command === "plugin:event|listen") {
-              if (args?.event === "menu://dismiss" && args.target?.kind === "Window" && args.target.label === label) {
-                dismissHandler = args.handler;
-              }
-              return ++callbackId;
-            }
+            if (command === "plugin:event|listen") return ++callbackId;
             return command.startsWith("list_") || command === "inbox_list" ? [] : null;
           },
         },
       });
     }, detached);
     await page.goto(detached ? "/?sessionId=e2e" : "/");
-    const visible = () => page.evaluate(() => (window as unknown as { menuStates: boolean[] }).menuStates.at(-1));
-    await expect.poll(visible).toBe(false);
-    await page.keyboard.press("Alt+x");
-    await page.keyboard.press("Alt+Tab");
-    await page.keyboard.press("Control+Alt");
-    await page.keyboard.down("x");
+    const states = () => page.evaluate(() => (window as unknown as { menuStates: boolean[] }).menuStates);
+    await expect.poll(states).toEqual([false]);
+    // WebView2 owns Alt on Windows. DOM events must not toggle the menu a second time.
     await page.keyboard.press("Alt");
-    await page.keyboard.up("x");
-    expect(await visible()).toBe(false);
-    await page.keyboard.press("Alt");
-    await expect.poll(visible).toBe(true);
     await page.keyboard.press("Escape");
-    await expect.poll(visible).toBe(false);
-    await page.keyboard.press("Alt");
-    await expect.poll(visible).toBe(true);
-    await page.evaluate(() => (window as unknown as { dismissMenu: () => void }).dismissMenu());
-    await expect.poll(visible).toBe(false);
-    await page.keyboard.press("Alt");
-    await expect.poll(visible).toBe(true);
-    await page.keyboard.press("Alt");
-    await expect.poll(visible).toBe(false);
-    const beforeFullscreen = await page.evaluate(() => {
-      const state = window as unknown as { simulateFullscreen: () => void; menuStates: boolean[] };
-      state.simulateFullscreen();
-      return state.menuStates.length;
-    });
-    await page.keyboard.press("Alt");
-    await expect.poll(() => page.evaluate((index) =>
-      (window as unknown as { menuStates: boolean[] }).menuStates.slice(index), beforeFullscreen)).toEqual([true, false]);
+    expect(await states()).toEqual([false]);
   });
 }
 

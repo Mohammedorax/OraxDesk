@@ -518,14 +518,26 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
 
 #[cfg(windows)]
 pub fn watch_native_menu_loop(window: &WebviewWindow) {
-    use std::cell::RefCell;
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
+    use webview2_com::{
+        AcceleratorKeyPressedEventHandler, FocusChangedEventHandler,
+        Microsoft::Web::WebView2::Win32::*,
+    };
     use windows_sys::Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         UI::{
+            Input::KeyboardAndMouse::{
+                GetKeyState, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+            },
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
-            WindowsAndMessaging::{WM_EXITMENULOOP, WM_NCDESTROY},
+            WindowsAndMessaging::{PostMessageW, WM_APP, WM_EXITMENULOOP, WM_NCDESTROY},
         },
     };
+
+    const WM_ORAX_MENU_KEY: u32 = WM_APP + 31;
 
     thread_local! {
         static MENU_WINDOWS: RefCell<HashMap<HWND, WebviewWindow>> = RefCell::new(HashMap::new());
@@ -545,6 +557,19 @@ pub fn watch_native_menu_loop(window: &WebviewWindow) {
             MENU_WINDOWS.with(|windows| {
                 windows.borrow_mut().remove(&hwnd);
             });
+        }
+        if message == WM_ORAX_MENU_KEY {
+            let window = MENU_WINDOWS.with(|windows| windows.borrow().get(&hwnd).cloned());
+            if let Some(window) = window {
+                if window.is_menu_visible().unwrap_or(false) {
+                    crate::windows::dismiss_menu(&window);
+                } else if wparam == usize::from(VK_MENU)
+                    && window.is_fullscreen().is_ok_and(|full| !full)
+                {
+                    crate::windows::set_menu_visible(&window, true);
+                }
+            }
+            return 0;
         }
         // Preserve the normal native menu and keyboard processing.
         let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
@@ -570,8 +595,68 @@ pub fn watch_native_menu_loop(window: &WebviewWindow) {
             return;
         }
         MENU_WINDOWS.with(|windows| {
-            windows.borrow_mut().insert(hwnd.0, window);
+            windows.borrow_mut().insert(hwnd.0, window.clone());
         });
+        let handle = hwnd.0 as usize;
+        if let Err(error) = window.with_webview(move |webview| {
+            let controller = webview.controller();
+            let candidate = Rc::new(Cell::new(false));
+            let reset = candidate.clone();
+            let listener = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut key = 0;
+                let mut kind = COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;
+                let mut physical = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+                // The event args remain valid for this callback only.
+                unsafe {
+                    args.VirtualKey(&mut key)?;
+                    args.KeyEventKind(&mut kind)?;
+                    args.PhysicalKeyStatus(&mut physical)?;
+                }
+                let down = matches!(
+                    kind,
+                    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                        | COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+                );
+                let modifiers_up = || {
+                    [VK_CONTROL, VK_SHIFT, VK_LWIN, VK_RWIN]
+                        .into_iter()
+                        .all(|modifier| unsafe { GetKeyState(i32::from(modifier)) } >= 0)
+                };
+                let notify = if key == u32::from(VK_MENU) {
+                    if down {
+                        if !physical.WasKeyDown.as_bool() {
+                            candidate.set(modifiers_up());
+                        }
+                        false
+                    } else {
+                        candidate.replace(false) && modifiers_up()
+                    }
+                } else {
+                    candidate.set(false);
+                    down && key == u32::from(VK_ESCAPE)
+                };
+                if notify {
+                    // Defer menu changes until WebView2 returns from its synchronous input event.
+                    unsafe { PostMessageW(handle as HWND, WM_ORAX_MENU_KEY, key as usize, 0) };
+                }
+                Ok(())
+            }));
+            let lost_focus = FocusChangedEventHandler::create(Box::new(move |_, _| {
+                reset.set(false);
+                Ok(())
+            }));
+            let result = unsafe {
+                controller
+                    .add_AcceleratorKeyPressed(&listener, &mut 0)
+                    .and_then(|()| controller.add_LostFocus(&lost_focus, &mut 0))
+            };
+            if let Err(error) = result {
+                tracing::warn!(%error, "could not watch WebView2 menu keys");
+            }
+        }) {
+            tracing::warn!(%error, "could not access WebView2 to watch menu keys");
+        }
     }) {
         tracing::warn!(%error, "could not schedule native menu loop installation");
     }

@@ -27,6 +27,16 @@ export function normalizeDeviceNumber(text: string): string | null {
   return /^\d{9}$/.test(digits) ? digits : null;
 }
 
+/** Match the registry's public numbering algorithm for existing direct device records. */
+export async function deviceNumberForEndpoint(endpoint: string | null): Promise<string | null> {
+  if (endpoint === null || !/^[0-9a-f]{64}$/i.test(endpoint) || !globalThis.crypto?.subtle) {
+    return null;
+  }
+  const key = Uint8Array.from(endpoint.match(/../g)!, (byte) => Number.parseInt(byte, 16));
+  const digest = await crypto.subtle.digest("SHA-256", key);
+  return String(new DataView(digest).getUint32(0) % 1_000_000_000).padStart(9, "0");
+}
+
 function compact(text: string): string {
   return text.trim().replaceAll(" ", "").replaceAll("-", "");
 }

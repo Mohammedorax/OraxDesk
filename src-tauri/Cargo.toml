@@ -85,4 +85,5 @@ tauri-plugin-global-shortcut = "2"
 # The agent plane's named pipe on Windows, with its owner only ACL (04 §2.1).
 [target.'cfg(windows)'.dependencies]
 local-pipe = { path = "../crates/local-pipe" }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+webview2-com = "0.39"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

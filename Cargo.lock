@@ -2326,6 +2326,7 @@ dependencies = [
  "vnc-input-capture",
  "vnc-store",
  "vnc-transport",
+ "webview2-com",
  "windows-sys 0.61.2",
 ]
 

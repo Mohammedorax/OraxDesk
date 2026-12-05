@@ -140,6 +140,9 @@ async function installRegistryFixture(page: Page, lookupError?: string, windowMo
                   return Array.from(png, (byte) => byte.charCodeAt(0));
                 }
                 return null;
+              case "set_local_clipboard":
+                registryCalls.push({ command, args });
+                return null;
               case "get_app_setting":
                 if (args.key === "library.recent_connections" && recentHistory) return JSON.stringify(recentEntries);
                 return null;
@@ -335,6 +338,10 @@ test("renames, saves and clears history from the recent connection menu", async 
   await page.setViewportSize({ width: 1120, height: 720 });
   const { readCalls } = await installRegistryFixture(page, undefined, undefined, "en", false, true);
   const actions = page.getByRole("button", { name: "Actions for Device from history" });
+  await expect(page.getByText("723943787", { exact: true })).toBeVisible();
+  await actions.click();
+  await page.getByRole("menuitem", { name: "Copy number", exact: true }).click();
+  await expect.poll(readCalls).toContainEqual({ command: "set_local_clipboard", args: { text: "723943787" } });
   await actions.focus();
   await actions.press("Enter");
   let menu = page.getByRole("menu");

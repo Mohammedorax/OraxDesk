@@ -10,7 +10,7 @@ export function useSessionMenuVisibility(inSession: boolean) {
   const isRevealed = useEffectEvent(() => revealed);
   const temporaryMenu = isWindows || (inSession && !settings.showSessionMenu);
   useEffect(() => {
-    if (!temporaryMenu) {
+    if (!temporaryMenu || (isWindows && inTauri())) {
       setRevealed(false);
       return;
     }
