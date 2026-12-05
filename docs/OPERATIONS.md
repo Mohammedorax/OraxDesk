@@ -89,8 +89,13 @@ Raw measurements: [health](https://api.globalping.io/v1/measurements/2FOPzA2DUF5
 and [unknown number](https://api.globalping.io/v1/measurements/2cUN6HIiPrYxfQAUs00021d5v).
 The QA record is revoked; the public lookup still returns the record with its
 revocation marker, without trying to connect to it. No real device number or
-invitation code was shared with the probes. These samples do not measure code
-creation or resolution.
+invitation code was shared with the probes.
+
+Cloudflare Workers Observability also reported three successful creation
+requests from Yemen over the preceding seven-day query window. Their Worker
+wall time was 1,345 ms at the median and 1,368 ms at P95. The only successful
+resolution in the query took 744 ms. The sample is too small to establish a
+regional service-level result, and Worker wall time excludes the client network.
 
 ## Local resources
 
