@@ -15,6 +15,7 @@ async function installRegistryFixture(page: Page, lookupError?: string, windowMo
       const registryCalls: { command: string; args: Record<string, unknown> }[] = [];
       const discoveryCalls: string[] = [];
       let configuredOrigin = defaultOrigin;
+      let clipboardText: string | null = null;
       let callbackId = 0;
       const callbacks = new Map<number, (value: unknown) => void>();
       const listeners = new Map<number, string>();
@@ -38,6 +39,7 @@ async function installRegistryFixture(page: Page, lookupError?: string, windowMo
         discoveryCalls,
         showOrigin,
         disconnectSession,
+        setClipboardTextForPaste: (text: string) => { clipboardText = text; },
         showSupportApproval: (inputPermission: boolean, audioAvailable: boolean) => {
           for (const [id, event] of listeners) {
             if (event === "support://state") callbacks.get(id)?.({ event, id, payload: {
@@ -45,6 +47,13 @@ async function installRegistryFixture(page: Page, lookupError?: string, windowMo
               unattended: { enabled: true, active: [], ask: {
                 name: "Test helper", peer: "test-peer", tools: true, separateGrants: true,
               } },
+            } });
+          }
+        },
+        showReceivedFiles: (receivedFiles: number) => {
+          for (const [id, event] of listeners) {
+            if (event === "support://state") callbacks.get(id)?.({ event, id, payload: {
+              receivedFiles, sharing: false, connected: false, unattended: { active: [], ask: null },
             } });
           }
         },
@@ -72,6 +81,12 @@ async function installRegistryFixture(page: Page, lookupError?: string, windowMo
               case "registry_set_origin":
                 registryCalls.push({ command, args });
                 configuredOrigin = String(args.url);
+                return null;
+              case "registry_check_receiver":
+                registryCalls.push({ command, args });
+                return true;
+              case "support_received_files":
+                registryCalls.push({ command, args });
                 return null;
               case "registry_lookup_number":
                 registryCalls.push({ command, args: { ...args, effectiveOrigin: args.url || configuredOrigin } });
@@ -117,6 +132,7 @@ async function installRegistryFixture(page: Page, lookupError?: string, windowMo
               case "files_connect":
                 return { status: "connected", host: "Boundary support", username: "", home: "/test-remote", peer: deviceId };
               case "files_local_home": return "/test-local";
+              case "read_local_clipboard": return clipboardText;
               case "files_clipboard_paths": return ["/test-local/copied.txt"];
               case "support_answer_ask":
                 registryCalls.push({ command, args });
@@ -515,4 +531,56 @@ test("keeps Nearby visibility and automatic discovery independent", async ({ pag
   await expect(page.getByRole("button", { name: "Nearby", exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Find computers on my network" }).click();
   await expect.poll(readDiscoveryCalls).toEqual(["start_discovery", "stop_discovery", "scan_network"]);
+});
+
+test("checks readiness without sending a connection request", async ({ page }) => {
+  const { readCalls } = await installRegistryFixture(page);
+  await page.getByRole("button", { name: "Help & requests", exact: true }).click();
+  const help = page.getByRole("dialog", { name: "Help & requests center" });
+  const target = help.getByRole("textbox", { name: "Device number or invitation code" });
+  await target.fill(number);
+  await help.getByRole("button", { name: "Check device readiness" }).click();
+  const ready = help.getByText("The device responded and can be asked to connect.");
+  await expect(ready).toBeVisible();
+  expect(await readCalls()).toContainEqual({ command: "registry_check_receiver", args: { number, url: "" } });
+  expect(await readCalls()).not.toContainEqual(expect.objectContaining({ command: "open_session_window" }));
+  await target.fill("123456789");
+  await expect(ready).toBeHidden();
+});
+
+test("offers the receiver a local copy action only after a file arrives", async ({ page }) => {
+  const { readCalls } = await installRegistryFixture(page);
+  await expect(page.getByRole("button", { name: "Help & requests", exact: true })).toBeVisible();
+  const copy = page.getByRole("button", { name: "Copy files to paste" });
+  await expect(copy).toBeHidden();
+  await page.evaluate(() => (window as unknown as { showReceivedFiles: (count: number) => void }).showReceivedFiles(2));
+  await expect(page.getByText("Received files (2)", { exact: true })).toBeVisible();
+  expect(await readCalls()).not.toContainEqual(expect.objectContaining({ command: "support_received_files" }));
+  await copy.click();
+  await expect.poll(readCalls).toContainEqual({ command: "support_received_files", args: { copy: true } });
+});
+
+test("pastes copied files ahead of a simultaneous text clipboard format", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 820 });
+  const { readCalls } = await installRegistryFixture(page);
+  await page.getByRole("button", { name: "Help & requests", exact: true }).click();
+  const help = page.getByRole("dialog", { name: "Help & requests center" });
+  await help.getByRole("textbox", { name: "Device number or invitation code" }).fill(number);
+  await help.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(page.getByRole("tab", { name: new RegExp(`${number}.*connected`, "i") })).toBeVisible();
+  await page.evaluate(() => {
+    const state = window as unknown as {
+      updateTransferGrants: (grants: { files: boolean; clipboard: boolean }) => void;
+      setClipboardTextForPaste: (text: string) => void;
+    };
+    state.updateTransferGrants({ files: true, clipboard: true });
+    state.setClipboardTextForPaste("text representation of the copied files");
+  });
+  await expect(page.getByRole("button", { name: "Send clipboard to remote", exact: true })).toBeEnabled();
+  await page.locator("canvas.session-canvas").focus();
+  await page.keyboard.press("Control+v");
+  await expect.poll(readCalls).toContainEqual({
+    command: "files_upload",
+    args: expect.objectContaining({ localPaths: ["/test-local/copied.txt"], remoteDir: "/test-remote" }),
+  });
 });

@@ -713,6 +713,9 @@ impl Model {
                 }
             }
         }
+        for path in received {
+            self.keep_received_file(path);
+        }
         if let Some(ticket) = invitation {
             // With a code service the invitation becomes a short code on its
             // own, so the code is simply there.
@@ -819,6 +822,7 @@ impl Model {
             // The helper gave up, or nobody answered in time.
             self.ask = None;
         }
+        let mut received = Vec::new();
         self.active.retain_mut(|active| loop {
             match active.session.events.try_recv() {
                 Ok(Event::Control(control)) => active.control = control,

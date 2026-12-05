@@ -491,6 +491,7 @@ impl App {
                             self.status = "Clipboard too large to share".into();
                         }
                     }
+                    Event::ReceivedFile(_) => {}
                     Event::Activity(line) => {
                         self.activity.push(line);
                         let excess = self.activity.len().saturating_sub(ACTIVITY_LINES);
