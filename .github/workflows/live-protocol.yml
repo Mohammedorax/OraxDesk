@@ -184,3 +184,19 @@ jobs:
           DVV_LIVE_VNC: 127.0.0.1:5901
           RUST_BACKTRACE: "1"
         run: cargo test -p vnc-core --test interop_live -- --nocapture
+
+  boundary-recovery:
+    name: Boundary control after a dropped session (ubuntu)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run the isolated recovery test with public discovery
+        env:
+          RUST_BACKTRACE: "1"
+        run: >-
+          cargo test --locked -p boundary-driver --test unattended_input
+          a_paired_computer_recovers_after_a_failed_redial_and_takes_input_again
+          -- --ignored --exact --nocapture
