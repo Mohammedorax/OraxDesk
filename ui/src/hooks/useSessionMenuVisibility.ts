@@ -1,3 +1,4 @@
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useEffect, useEffectEvent, useState } from "react";
 import { useSettings } from "../state/SettingsContext";
 import { inTauri, safeInvoke, safeListen } from "../lib/tauri";
@@ -61,11 +62,13 @@ export function useSessionMenuVisibility(inSession: boolean) {
     if (!isWindows || !inTauri()) return;
     let active = true;
     let cleanup: (() => void) | undefined;
-    void safeListen("menu://dismiss", () => {
+    void getCurrentWindow().listen("menu://dismiss", () => {
       if (active) setRevealed(false);
     }).then((stop) => {
       if (active) cleanup = stop;
       else stop();
+    }).catch((error: unknown) => {
+      console.warn("[tauri] window menu dismissal listener failed:", error);
     });
     return () => { active = false; cleanup?.(); };
   }, []);

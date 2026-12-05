@@ -434,13 +434,15 @@ for (const detached of [false, true]) {
             callbacks.set(id, callback);
             return id;
           },
-          invoke: async (command: string, args?: { visible?: boolean; event?: string; handler?: number }) => {
+          invoke: async (command: string, args?: { visible?: boolean; event?: string; handler?: number; target?: { kind: string; label: string } }) => {
             if (command === "set_session_menu_visible" && typeof args?.visible === "boolean") {
               menuStates.push(args.visible);
               return args.visible && !fullscreen;
             }
             if (command === "plugin:event|listen") {
-              if (args?.event === "menu://dismiss") dismissHandler = args.handler;
+              if (args?.event === "menu://dismiss" && args.target?.kind === "Window" && args.target.label === label) {
+                dismissHandler = args.handler;
+              }
               return ++callbackId;
             }
             return command.startsWith("list_") || command === "inbox_list" ? [] : null;
