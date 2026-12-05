@@ -20,8 +20,8 @@
 //! remembered, and the environment variable still wins for a deployment that
 //! wants to fix it for everybody.
 
-use boundary_session::unattended::{SecretKey, load_or_create_key};
-use orax_registry::{Client, DeviceKeys, RegistryKey, keys};
+use boundary_session::unattended::{load_or_create_key, SecretKey};
+use orax_registry::{keys, Client, DeviceKeys, RegistryKey};
 use tauri::State;
 
 use crate::state::AppState;
