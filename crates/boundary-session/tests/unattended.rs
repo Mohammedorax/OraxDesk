@@ -28,6 +28,11 @@ async fn desktop_receiver_asks_for_approval_with_no_access_file() -> anyhow::Res
                 None => panic!("listener stopped"),
             }
         };
+        assert!(unattended::check_receiver_at(address.clone(), local()).await?);
+        assert!(
+            listener.notices.try_recv().is_err(),
+            "A readiness check sent an approval request"
+        );
         let helper = unattended::connect_to(
             Ok(address),
             "Request test".into(),
@@ -65,6 +70,7 @@ async fn desktop_receiver_asks_for_approval_with_no_access_file() -> anyhow::Res
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn upload_resumes_with_the_same_helper_after_reconnect() -> anyhow::Result<()> {
     use boundary_session::tools::{Reply, Request};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     const ID: &str = "2a171c6c-6d65-4b63-b62f-dced1d174fab";
     const CHUNK_BYTES: usize = 256 * 1024;
     const CHUNKS: usize = 128;
@@ -96,13 +102,20 @@ async fn upload_resumes_with_the_same_helper_after_reconnect() -> anyhow::Result
                 break address;
             }
         };
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let registry_url = format!("http://{}", server.local_addr()?);
         let connect = |key| {
             unattended::connect_to_with_tools(
                 Ok(address.clone()),
                 "Helper".into(),
                 None,
                 key,
-                local(),
+                HostOptions {
+                    directory: Some(boundary_session::DirectoryOptions {
+                        url: registry_url.clone(), signing_key: None,
+                    }),
+                    ..local()
+                },
             )
         };
         async fn connected(
@@ -130,6 +143,22 @@ async fn upload_resumes_with_the_same_helper_after_reconnect() -> anyhow::Result
         let budget = Duration::from_secs(3);
         let mut first = connect(key.clone());
         let first_client = connected(&mut first).await?;
+        let registry = orax_registry::Client::new(&registry_url)?;
+        let serving = tokio::spawn(async move {
+            let (mut stream, _) = server.accept().await?;
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await?;
+            let body = br#"{"status":"ok","api":"v1","db":"ok"}"#;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(header.as_bytes()).await?;
+            stream.write_all(body).await?;
+            Ok::<_, std::io::Error>(server)
+        });
+        assert_eq!(registry.health().await?.status, "ok");
+        let mut registry_server = Some(serving.await??);
         assert!(first_client.supports_upload_resume());
         assert!(matches!(
             first_client.call(&begin("v1"), &[], budget).await?.0,
@@ -140,6 +169,12 @@ async fn upload_resumes_with_the_same_helper_after_reconnect() -> anyhow::Result
             offset,
         };
         for chunk in 0..SPLIT {
+            if chunk == 1 {
+                // Only this fixture's HTTP listener goes away. The same
+                // authenticated transport must still accept the rest.
+                drop(registry_server.take());
+                assert!(registry.health().await.is_err());
+            }
             let offset = (chunk * CHUNK_BYTES) as u64;
             let data = vec![chunk as u8; CHUNK_BYTES];
             assert!(matches!(
@@ -184,6 +219,31 @@ async fn upload_resumes_with_the_same_helper_after_reconnect() -> anyhow::Result
                 client.call(&finish, &[], budget).await?.0,
                 Reply::Path(_)
             ));
+        }
+        let mut receiving_sessions = 0;
+        let mut receiver = loop {
+            match listener.notices.recv().await {
+                Some(Notice::Connected { session, .. }) => {
+                    receiving_sessions += 1;
+                    if receiving_sessions == 3 {
+                        break session;
+                    }
+                }
+                Some(Notice::Finished(result)) => panic!("listener ended: {result:?}"),
+                Some(_) => {}
+                None => panic!("listener stopped"),
+            }
+        };
+        loop {
+            match receiver.events.recv().await {
+                Some(Event::ReceivedFile(path)) => {
+                    assert_eq!(PathBuf::from(path), target);
+                    break;
+                }
+                Some(Event::Finished(result)) => panic!("receiver ended: {result:?}"),
+                Some(_) => {}
+                None => panic!("receiver stopped"),
+            }
         }
         let received = std::fs::read(target)?;
         assert_eq!(received.len() as u64, size);

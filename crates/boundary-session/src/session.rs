@@ -48,6 +48,7 @@ pub enum Event {
     /// On the host's side: one line for each command or file request the
     /// helper ran, so the person can see what was done.
     Activity(String),
+    ReceivedFile(String),
     /// On the helper's side: the person helped chose to let this helper in
     /// any time. `machine` is the ID to save and connect to later.
     Paired {
@@ -873,6 +874,7 @@ where
         Ok::<(), anyhow::Error>(())
     };
     let activity = worker.events.clone();
+    let received = worker.events.clone();
     let serve_tools = async {
         if !tools {
             return std::future::pending::<Result<()>>().await;
@@ -886,6 +888,12 @@ where
                 let activity = activity.clone();
                 tokio::spawn(async move {
                     let _ = activity.send(Event::Activity(line)).await;
+                });
+            },
+            move |path| {
+                let received = received.clone();
+                tokio::spawn(async move {
+                    let _ = received.send(Event::ReceivedFile(path)).await;
                 });
             },
         )

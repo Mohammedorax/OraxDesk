@@ -17,8 +17,8 @@
 
 use boundary_provision::{autostart, network::Profile};
 use boundary_session::{
-    unattended::{self, Access, Listener, Notice, SecretKey, MIN_PASSWORD},
     Approval, Event, Grants, Session,
+    unattended::{self, Access, Listener, MIN_PASSWORD, Notice, SecretKey},
 };
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -144,6 +144,7 @@ struct Model {
     tools_offered: bool,
     tools: bool,
     activity: Vec<String>,
+    received_files: Vec<PathBuf>,
     clipboard_too_long: bool,
     invitation: String,
     status: String,
@@ -208,6 +209,7 @@ pub struct View {
     audio_available: bool,
     separate_grants: bool,
     activity: Vec<String>,
+    received_files: usize,
     clipboard_too_long: bool,
     route: Option<String>,
     warning: Option<String>,
@@ -310,6 +312,7 @@ impl Model {
             tools_offered: false,
             tools: false,
             activity: Vec::new(),
+            received_files: Vec::new(),
             clipboard_too_long: false,
             invitation: String::new(),
             status,
@@ -703,6 +706,7 @@ impl Model {
                     // On the helper's side only.
                     Event::Tools(_) | Event::Clipboard(_) | Event::Paired { .. } => {}
                     Event::Activity(line) => keep(&mut self.activity, line),
+                    Event::ReceivedFile(path) => self.keep_received_file(path),
                     Event::ClipboardTooLong(value) => self.clipboard_too_long = value,
                     Event::Finished(result) => finished = Some(result),
                 }
@@ -814,18 +818,25 @@ impl Model {
             // The helper gave up, or nobody answered in time.
             self.ask = None;
         }
-        self.active.retain_mut(|active| loop {
-            match active.session.events.try_recv() {
-                Ok(Event::Control(control)) => active.control = control,
-                Ok(Event::Activity(line)) => keep(&mut active.activity, line),
-                Ok(Event::ClipboardTooLong(value)) => active.clipboard_too_long = value,
-                Ok(Event::Finished(_)) | Err(mpsc::error::TryRecvError::Disconnected) => {
-                    break false;
+        let mut received = Vec::new();
+        self.active.retain_mut(|active| {
+            loop {
+                match active.session.events.try_recv() {
+                    Ok(Event::Control(control)) => active.control = control,
+                    Ok(Event::Activity(line)) => keep(&mut active.activity, line),
+                    Ok(Event::ReceivedFile(path)) => received.push(path),
+                    Ok(Event::ClipboardTooLong(value)) => active.clipboard_too_long = value,
+                    Ok(Event::Finished(_)) | Err(mpsc::error::TryRecvError::Disconnected) => {
+                        break false;
+                    }
+                    Ok(_) => {}
+                    Err(mpsc::error::TryRecvError::Empty) => break true,
                 }
-                Ok(_) => {}
-                Err(mpsc::error::TryRecvError::Empty) => break true,
             }
         });
+        for path in received {
+            self.keep_received_file(path);
+        }
         if let Some(result) = finished {
             self.halt();
             if let Err(error) = result {
@@ -839,6 +850,16 @@ impl Model {
             self.start_listener();
         }
         arrived
+    }
+
+    fn keep_received_file(&mut self, path: String) {
+        let path = PathBuf::from(path);
+        if path.is_absolute() && !self.received_files.contains(&path) {
+            if self.received_files.len() == 32 {
+                self.received_files.remove(0);
+            }
+            self.received_files.push(path);
+        }
     }
 
     fn view(&self) -> View {
@@ -902,6 +923,7 @@ impl Model {
             audio_available: cfg!(windows),
             separate_grants: self.separate_grants,
             activity: self.activity.clone(),
+            received_files: self.received_files.len(),
             clipboard_too_long: self.clipboard_too_long,
             route,
             warning: connectivity.warning,
@@ -1050,6 +1072,35 @@ type Shared<'a> = State<'a, Arc<Support>>;
 pub async fn support_state(support: Shared<'_>) -> Result<View, String> {
     Ok(support.model.lock().view())
 }
+/// Copy only files committed by the receiving session, on a local click.
+#[tauri::command]
+pub async fn support_received_files(
+    app: AppHandle,
+    support: Shared<'_>,
+    copy: bool,
+) -> Result<(), String> {
+    let files = support.model.lock().received_files.clone();
+    if copy {
+        let files = files.clone();
+        super::blocking(move || {
+            let existing: Vec<_> = files
+                .into_iter()
+                .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()))
+                .collect();
+            anyhow::ensure!(
+                !existing.is_empty(),
+                "The received files are no longer available"
+            );
+            boundary_platform::copy_files_to_clipboard(&existing)
+        })
+        .await?;
+    }
+    support.act(&app, |model| {
+        model.received_files.retain(|path| !files.contains(path));
+        Ok(())
+    })
+}
+
 #[tauri::command]
 pub async fn support_refresh_displays(app: AppHandle, support: Shared<'_>) -> Result<(), String> {
     support.act(&app, |m| {

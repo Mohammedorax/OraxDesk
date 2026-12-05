@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-support-received-files"
+description = "Enables the support_received_files command without any pre-configured scope."
+commands.allow = ["support_received_files"]
+
+[[permission]]
+identifier = "deny-support-received-files"
+description = "Denies the support_received_files command without any pre-configured scope."
+commands.deny = ["support_received_files"]

@@ -848,6 +848,33 @@ pub fn connect_with_tools(
 ) -> Session {
     open(machine_addr(&machine), name, password, key, options, true)
 }
+/// Authenticate the receiver's transport without sending a knock or opening a session.
+/// Success proves that the endpoint answered now; it does not grant control.
+pub async fn check_receiver(machine: &str, options: HostOptions) -> Result<bool> {
+    check_receiver_at(machine_addr(machine)?, options).await
+}
+
+/// Same check using a known authenticated endpoint address.
+pub async fn check_receiver_at(target: EndpointAddr, options: HostOptions) -> Result<bool> {
+    let endpoint = session::endpoint_with(&options, None, receiver_lookup(&options)).await?;
+    let _close = Closing(endpoint.clone());
+    match tokio::time::timeout(Duration::from_secs(8), endpoint.connect(target, wire::ALPN)).await {
+        Ok(Ok(connection)) => {
+            connection.close(0u8.into(), b"Receiver check complete");
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn receiver_lookup(options: &HostOptions) -> Lookup {
+    if options.directory.is_some() {
+        Lookup::ResolveDirectory
+    } else {
+        Lookup::Resolve
+    }
+}
+
 fn machine_addr(machine: &str) -> Result<EndpointAddr> {
     EndpointId::from_str(machine.trim())
         .map(EndpointAddr::from)
@@ -921,12 +948,7 @@ async fn run_connect(
     // machine that only ever published to a registry of its own is still
     // reachable. Neither source is the only one: a directory that is down
     // must not make a machine unreachable.
-    let lookup = if options.directory.is_some() {
-        Lookup::ResolveDirectory
-    } else {
-        Lookup::Resolve
-    };
-    let endpoint = session::endpoint_with(&options, Some(key), lookup).await?;
+    let endpoint = session::endpoint_with(&options, Some(key), receiver_lookup(&options)).await?;
     let _close = Closing(endpoint.clone());
     let dialed = tokio::time::timeout(
         Duration::from_secs(30),

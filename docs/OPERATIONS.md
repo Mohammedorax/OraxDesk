@@ -71,6 +71,27 @@ Cloudflare GraphQL for the production Worker and its D1 database:
 Worker duration excludes client network latency and does not establish a P95 for
 individual operations such as resolving a code.
 
+### Registry latency from external clients
+
+Globalping HTTPS GETs on 5 December 2026 used six probes per operation and
+country. Times below are client-observed total times in milliseconds
+(DNS, connection, TLS, response and download). P95 is nearest-rank and equals
+the slowest sample in each group of six.
+
+| Operation | Germany P50 / P95 | United States P50 / P95 | Singapore P50 / P95 |
+|---|---:|---:|---:|
+| Health, all HTTP 200 | 116 / 167 | 261.5 / 378 | 285 / 484 |
+| Existing QA number lookup, all HTTP 200 | 118 / 169 | 250 / 359 | 301 / 479 |
+| Unknown number lookup, all HTTP 404 | 123.5 / 220 | 242.5 / 312 | 274 / 403 |
+
+Raw measurements: [health](https://api.globalping.io/v1/measurements/2FOPzA2DUF5EIXqMc00021d5v),
+[existing QA number](https://api.globalping.io/v1/measurements/22Yy8wzVOSrWLS2sZ00021d61),
+and [unknown number](https://api.globalping.io/v1/measurements/2cUN6HIiPrYxfQAUs00021d5v).
+The QA record is revoked; the public lookup still returns the record with its
+revocation marker, without trying to connect to it. No real device number or
+invitation code was shared with the probes. These samples do not measure code
+creation or resolution.
+
 ## Local resources
 
 - **Log file**: `%APPDATA%\com.deskvncviewer.desktop\logs\oraxdesk.log`,

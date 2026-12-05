@@ -359,8 +359,10 @@ pub(crate) async fn serve(
     separate_grants: bool,
     resumable: Option<Arc<ResumableUploads>>,
     told: impl Fn(String) + Send + Sync + 'static,
+    received: impl Fn(String) + Send + Sync + 'static,
 ) -> Result<()> {
     let told = Arc::new(told);
+    let received = Arc::new(received);
     let uploads = Arc::new(Uploads::default());
     let slots = Arc::new(tokio::sync::Semaphore::new(CONCURRENT));
     let peer = connection.remote_id();
@@ -369,6 +371,7 @@ pub(crate) async fn serve(
         let permit = slots.clone().acquire_owned().await?;
         let allowed = allowed.clone();
         let told = told.clone();
+        let received = received.clone();
         let uploads = uploads.clone();
         let resumable = resumable.clone();
         tokio::spawn(async move {
@@ -390,6 +393,10 @@ pub(crate) async fn serve(
                 grants.legacy_allowed()
             };
             let is_run = matches!(&request, Request::Run { .. });
+            let publishes_file = matches!(
+                &request,
+                Request::PublishUpload { .. } | Request::FinishUploadResume { .. }
+            );
             let (reply, out) = if permitted {
                 told(request.summary());
                 if request.is_resumable_upload() {
@@ -421,6 +428,9 @@ pub(crate) async fn serve(
                     Vec::new(),
                 )
             };
+            if publishes_file && let Reply::Path(path) = &reply {
+                received(path.clone());
+            }
             if write_frame(&mut send, &reply, &out).await.is_ok() {
                 let _ = send.finish();
                 let _ = send.stopped().await;

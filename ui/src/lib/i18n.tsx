@@ -153,6 +153,14 @@ const ar = {
 
   // نوافذ الدعم عن بُعد
   "support.connectDevice": "اتصل بجهاز",
+  "support.receivedFiles": "ملفات مستلمة ({count})",
+  "support.receivedFilesCopy": "انسخ الملفات للصقها",
+  "support.receivedFilesDismiss": "إخفاء",
+  "support.receivedFilesFailed": "تعذّر نسخ الملفات. قد تكون نُقلت أو حُذفت.",
+  "support.checkReceiver": "تحقّق من جاهزية الجهاز",
+  "support.checkingReceiver": "جارٍ التحقق من الاستقبال…",
+  "support.receiverVerified": "استجاب الجهاز الآن ويمكن طلب الاتصال.",
+  "support.receiverUnconfirmed": "تعذّر تأكيد الجاهزية الآن. يمكنك محاولة الاتصال.",
   "support.targetLabel": "رقم الجهاز أو رمز الدعوة",
   "support.targetHint": "أدخل رقم الجهاز أو الصق رمز الدعوة أو رابطها.",
   "support.targetMachineHint": "سيستخدم التطبيق رقم الجهاز لبدء الاتصال.",
@@ -2094,6 +2102,14 @@ const en: Record<keyof typeof ar, string> = {
 
   // The remote support dialogs
   "support.connectDevice": "Connect to a device",
+  "support.receivedFiles": "Received files ({count})",
+  "support.receivedFilesCopy": "Copy files to paste",
+  "support.receivedFilesDismiss": "Dismiss",
+  "support.receivedFilesFailed": "Couldn't copy these files. They may have been moved or deleted.",
+  "support.checkReceiver": "Check device readiness",
+  "support.checkingReceiver": "Checking the receiver…",
+  "support.receiverVerified": "The device responded and can be asked to connect.",
+  "support.receiverUnconfirmed": "Readiness could not be confirmed. You can still try connecting.",
   "support.targetLabel": "Device number or invitation code",
   "support.targetHint": "Enter a device number or paste an invitation code or link.",
   "support.targetMachineHint": "OraxDesk will use the number to start the connection.",

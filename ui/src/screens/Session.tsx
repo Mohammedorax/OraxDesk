@@ -647,8 +647,11 @@ function SessionView({
       // both the master sync switch and its own preference: with either off,
       // nothing leaves this machine implicitly.
       onForwardedPaste: async () => {
-        if (isBoundary && !sessionRef.current.boundaryClipboard) {
-          return sessionRef.current.boundaryFiles ? !(await queueClipboardFiles.current()) : true;
+        if (isBoundary) {
+          // A copied file can have a text representation as well. Detect
+          // actual file entries before sending text or the paste shortcut.
+          if (sessionRef.current.boundaryFiles && await queueClipboardFiles.current()) return false;
+          if (!sessionRef.current.boundaryClipboard) return true;
         }
         if (
           !readBoolPref(PREF_CLIPBOARD_AUTO, true) ||
@@ -660,7 +663,6 @@ function SessionView({
         const outcome = await pushClipboardRef.current(true);
         if (outcome === "unreadable") {
           if (isBoundary && sessionRef.current.boundaryFiles) {
-            if (await queueClipboardFiles.current()) return false;
             push("info", t("session.clipboardFileHint"), {
               label: t("session.fileTransfer"),
               run: () => setFilesOpen(true),

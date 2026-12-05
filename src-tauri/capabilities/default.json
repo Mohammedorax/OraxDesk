@@ -80,6 +80,7 @@
     "allow-boundary-provider-status",
     "allow-boundary-provider-cancel",
     "allow-support-state",
+    "allow-support-received-files",
     "allow-support-refresh-displays",
     "allow-support-set-display",
     "allow-support-set-code-service",
@@ -192,6 +193,7 @@
     "allow-registry-create-code",
     "allow-registry-resolve-code",
     "allow-registry-lookup-number",
+    "allow-registry-check-receiver",
     "allow-registry-revoke-code",
     "allow-machine-identity",
 

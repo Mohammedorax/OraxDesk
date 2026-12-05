@@ -442,6 +442,7 @@ fn main() {
             // only. A session window has no business approving a helper or
             // switching on unattended access.
             "support_state",
+            "support_received_files",
             "support_refresh_displays",
             "support_set_display",
             "support_set_code_service",
@@ -598,6 +599,7 @@ fn main() {
             "registry_create_code",
             "registry_resolve_code",
             "registry_lookup_number",
+            "registry_check_receiver",
             "registry_revoke_code",
             // This computer's own endpoint id and nine-digit number. Derived
             // from the machine key on disk, no network.

@@ -570,11 +570,13 @@ pub fn run() {
             commands::registry::registry_create_code,
             commands::registry::registry_resolve_code,
             commands::registry::registry_lookup_number,
+            commands::registry::registry_check_receiver,
             commands::registry::machine_identity,
             commands::registry::registry_set_origin,
             commands::registry::registry_revoke_code,
             // get help (this computer shared over Boundary)
             commands::support::support_state,
+            commands::support::support_received_files,
             commands::support::support_refresh_displays,
             commands::support::support_set_display,
             commands::support::support_set_code_service,

@@ -20,8 +20,8 @@
 //! remembered, and the environment variable still wins for a deployment that
 //! wants to fix it for everybody.
 
-use boundary_session::unattended::{load_or_create_key, SecretKey};
-use orax_registry::{keys, Client, DeviceKeys, RegistryKey};
+use boundary_session::unattended::{SecretKey, load_or_create_key};
+use orax_registry::{Client, DeviceKeys, RegistryKey, keys};
 use tauri::State;
 
 use crate::state::AppState;
@@ -458,6 +458,27 @@ pub async fn registry_lookup_number(
         return Err(format!("device {number} has been revoked"));
     }
     Ok(record)
+}
+
+/// Verify an online receiver without creating an approval request.
+#[tauri::command]
+pub async fn registry_check_receiver(
+    state: State<'_, AppState>,
+    url: String,
+    number: String,
+) -> Result<bool, String> {
+    let url = origin(&state, &url).await?;
+    let record = registry_lookup_number(state, url.clone(), number).await?;
+    let options = boundary_session::HostOptions {
+        directory: Some(boundary_session::DirectoryOptions {
+            url,
+            signing_key: None,
+        }),
+        ..Default::default()
+    };
+    boundary_session::unattended::check_receiver(&record.id, options)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 /// Host side: withdraw a code before it is used.

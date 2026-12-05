@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { BoundaryPermissions } from "./BoundaryPermissions";
 import { useT } from "../lib/i18n";
+import { mustInvoke } from "../lib/tauri";
 import {
   rememberedCodeService,
   setCodeService,
@@ -53,6 +54,7 @@ export function SupportOverlay(): ReactNode {
           onDecide={(decision, allowTools, pair, grants) => support.answerAsk(decision, allowTools, pair, grants)}
         />
       ) : null}
+      {view.receivedFiles ? <ReceivedFiles count={view.receivedFiles} /> : null}
       {view.sharing && view.connected ? <SharingBanner view={view} /> : null}
       {view.unattended.active.map((active) => (
         <UnattendedBanner key={active.id} active={active} />
@@ -60,6 +62,38 @@ export function SupportOverlay(): ReactNode {
     </>
   );
 }
+
+function ReceivedFiles({ count }: { count: number }) {
+  const t = useT();
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  async function finish(copy: boolean) {
+    setBusy(true);
+    setFailed(false);
+    try {
+      await mustInvoke("support_received_files", { copy });
+    } catch {
+      setFailed(true);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="fixed bottom-4 end-4 z-40 max-w-[calc(100%-2rem)] rounded-lg border border-subtle bg-surface p-3 shadow-lg">
+      <p role="status" className="text-sm">{t("support.receivedFiles", { count })}</p>
+      {failed && <p role="alert" className="mt-1 text-xs text-danger">{t("support.receivedFilesFailed")}</p>}
+      <div className="mt-2 flex flex-wrap gap-2">
+        <button type="button" className="btn-primary" disabled={busy} onClick={() => void finish(true)}>
+          {t("support.receivedFilesCopy")}
+        </button>
+        <button type="button" className="btn-ghost" disabled={busy} onClick={() => void finish(false)}>
+          {t("support.receivedFilesDismiss")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 
 type Decision = "control" | "view" | "deny";
 

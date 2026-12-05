@@ -9,6 +9,23 @@ use xcap::Monitor;
 #[cfg(windows)]
 pub mod system;
 
+/// Keep the clipboard owner alive on platforms with selection ownership.
+pub fn copy_files_to_clipboard(paths: &[std::path::PathBuf]) -> anyhow::Result<()> {
+    static OWNER: std::sync::Mutex<Option<arboard::Clipboard>> = std::sync::Mutex::new(None);
+    let mut owner = OWNER
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Clipboard unavailable"))?;
+    if owner.is_none() {
+        *owner = Some(arboard::Clipboard::new()?);
+    }
+    owner
+        .as_mut()
+        .expect("clipboard owner initialized")
+        .set()
+        .file_list(paths)?;
+    Ok(())
+}
+
 pub fn clipboard_file_paths() -> Result<Vec<std::path::PathBuf>, arboard::Error> {
     match arboard::Clipboard::new()?.get().file_list() {
         Err(arboard::Error::ContentNotAvailable) => Ok(Vec::new()),

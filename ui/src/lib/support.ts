@@ -51,6 +51,7 @@ export interface PairedHelper {
 }
 
 export interface SupportView {
+  receivedFiles?: number;
   displays: { id: number; name: string }[];
   display: number | null;
   screenPermission: boolean;

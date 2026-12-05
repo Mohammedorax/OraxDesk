@@ -107,12 +107,29 @@ export function BoundaryConnect({
   const [error, setError] = useState("");
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [receiverCheck, setReceiverCheck] = useState<{
+    number: string;
+    url: string;
+    result: "checking" | "ready" | "unconfirmed";
+  } | null>(null);
+  const checkingReceiver = useRef(false);
   const input = useRef<HTMLInputElement>(null);
   const submitting = useRef(false);
   const registryEdited = useRef(false);
   const mode = classifyBoundaryTarget(target);
   const number = deviceNumberFromHelpTarget(target);
+  const effectiveUrl = registryEdited.current ? registryUrl.trim() : "";
+  const receiverStatus = receiverCheck?.number === number && receiverCheck.url === effectiveUrl
+    ? receiverCheck.result : null;
   const needsRegistry = number !== null || (mode === "invite" && !isLegacyInvitation(target));
+
+  useEffect(() => {
+    if (receiverCheck?.result !== "ready") return;
+    const timeout = window.setTimeout(() => {
+      setReceiverCheck((current) => current === receiverCheck ? null : current);
+    }, 20_000);
+    return () => window.clearTimeout(timeout);
+  }, [receiverCheck]);
 
   useEffect(() => {
     if (!open && !embedded) return;
@@ -137,6 +154,7 @@ export function BoundaryConnect({
     if (submitting.current) return;
     setOpen(false);
     setTarget("");
+    setReceiverCheck(null);
     setError("");
     setPassword("");
     setUsePassword(false);
@@ -156,6 +174,21 @@ export function BoundaryConnect({
       setError("");
     }
     input.current?.focus();
+  }
+
+  async function checkReceiver() {
+    if (!number || submitting.current || checkingReceiver.current) return;
+    checkingReceiver.current = true;
+    const check = { number, url: effectiveUrl, result: "checking" } as const;
+    setReceiverCheck(check);
+    try {
+      const ready = await mustInvoke<boolean>("registry_check_receiver", { number, url: effectiveUrl });
+      setReceiverCheck((current) => current === check ? { ...check, result: ready ? "ready" : "unconfirmed" } : current);
+    } catch {
+      setReceiverCheck((current) => current === check ? { ...check, result: "unconfirmed" } : current);
+    } finally {
+      checkingReceiver.current = false;
+    }
   }
 
   async function submit() {
@@ -240,13 +273,26 @@ export function BoundaryConnect({
                   <input id="help-target" ref={input} required dir="ltr" spellCheck={false} autoComplete="off"
                     aria-describedby="help-target-hint" aria-invalid={target.trim() !== "" && mode === null}
                     className="field min-w-0 flex-1 tabular-nums" maxLength={16384} value={target}
-                    onChange={(event) => { setTarget(event.target.value); setError(""); }} />
+                    onChange={(event) => { setTarget(event.target.value); setReceiverCheck(null); setError(""); }} />
                   <button type="button" className="btn-secondary min-h-9 shrink-0" onClick={() => void paste()}>{t("support.paste")}</button>
                 </div>
                 <p id="help-target-hint" className="text-xs text-secondary" aria-live="polite">
                   {t(target.trim() && !mode ? "support.invalidTarget" : help)}
                 </p>
               </div>
+              {number && (
+                <div className="flex min-h-9 flex-wrap items-center gap-x-3 gap-y-1">
+                  <button type="button" className="btn-secondary min-h-9"
+                    disabled={receiverStatus === "checking"} onClick={() => void checkReceiver()}>
+                    {t("support.checkReceiver")}
+                  </button>
+                  <span role="status" className="text-xs text-secondary">
+                    {receiverStatus === "checking" ? t("support.checkingReceiver") :
+                      receiverStatus === "ready" ? t("support.receiverVerified") :
+                      receiverStatus === "unconfirmed" ? t("support.receiverUnconfirmed") : ""}
+                  </span>
+                </div>
+              )}
               {mode === "machine" && (
                 <div className="space-y-3 rounded-md border border-subtle bg-inset/50 p-3">
                   <label className="flex min-h-8 items-center gap-2 text-sm">

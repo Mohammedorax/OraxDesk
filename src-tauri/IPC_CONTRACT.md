@@ -1574,6 +1574,7 @@ now.
 | `registry_health` | `invoke("registry_health", { url })` | `Health` |
 | `registry_create_code` | `invoke("registry_create_code", { url, invitation, ttlSeconds? })` | `SignalCode` |
 | `registry_resolve_code` | `invoke("registry_resolve_code", { url, code })` | `string` (invitation) |
+| `registry_check_receiver` | `invoke("registry_check_receiver", { url, number })` | `boolean` |
 | `registry_lookup_number` | `invoke("registry_lookup_number", { url, number })` | `DeviceRecord` |
 | `registry_revoke_code` | `invoke("registry_revoke_code", { url, revokeToken })` | `void` |
 | `registry_register_device` | `invoke("registry_register_device", { url })` | `DeviceRecord` |
@@ -1619,6 +1620,7 @@ invoking window's native menu visibility outside fullscreen.
 
 | Command | JS call | Returns |
 |---|---|---|
+| `support_received_files` | `invoke("support_received_files", { copy })` | `void` |
 | `support_state` | `invoke("support_state")` | `View` |
 | `support_refresh_displays` | `invoke("support_refresh_displays")` | `void` |
 | `support_set_display` | `invoke("support_set_display", { id })` | `void` |
