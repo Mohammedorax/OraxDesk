@@ -70,7 +70,7 @@ async fn desktop_receiver_asks_for_approval_with_no_access_file() -> anyhow::Res
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn upload_resumes_with_the_same_helper_after_reconnect() -> anyhow::Result<()> {
     use boundary_session::tools::{Reply, Request};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     const ID: &str = "2a171c6c-6d65-4b63-b62f-dced1d174fab";
     const CHUNK_BYTES: usize = 256 * 1024;
     const CHUNKS: usize = 128;
@@ -107,9 +107,22 @@ async fn upload_resumes_with_the_same_helper_after_reconnect() -> anyhow::Result
         let serving = tokio::spawn(async move {
             while let Ok((mut stream, _)) = server.accept().await {
                 tokio::spawn(async move {
-                    let mut prefix = [0u8; 13];
-                    stream.read_exact(&mut prefix).await?;
-                    let (status, body) = if &prefix == b"GET /healthz " {
+                    let health_request = {
+                        let mut reader = BufReader::new(&mut stream);
+                        let mut header = Vec::new();
+                        reader.read_until(b'\n', &mut header).await?;
+                        let health_request = header.starts_with(b"GET /healthz ");
+                        loop {
+                            header.clear();
+                            if reader.read_until(b'\n', &mut header).await? == 0
+                                || header == b"\r\n"
+                            {
+                                break;
+                            }
+                        }
+                        health_request
+                    };
+                    let (status, body) = if health_request {
                         ("200 OK", r#"{"status":"ok","api":"v1","db":"ok"}"#)
                     } else {
                         ("404 Not Found", "{}")
@@ -118,7 +131,8 @@ async fn upload_resumes_with_the_same_helper_after_reconnect() -> anyhow::Result
                         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
-                    stream.write_all(response.as_bytes()).await
+                    stream.write_all(response.as_bytes()).await?;
+                    stream.shutdown().await
                 });
             }
         });
@@ -162,7 +176,9 @@ async fn upload_resumes_with_the_same_helper_after_reconnect() -> anyhow::Result
         let mut first = connect(key.clone());
         let first_client = connected(&mut first).await?;
         let registry = orax_registry::Client::new(&registry_url)?;
-        assert_eq!(registry.health().await?.status, "ok");
+        let health = registry.health().await
+            .map_err(|error| anyhow::anyhow!("The isolated registry did not start: {error:#}"))?;
+        assert_eq!(health.status, "ok");
         let mut registry_server = Some(serving);
         assert!(first_client.supports_upload_resume());
         assert!(matches!(
