@@ -121,8 +121,10 @@ const WEBP = {
   keyboardDark: `${BASE}/screens/133-keyboard-dark.webp`,
   approvalLight: `${BASE}/screens/133-approval-light.webp`,
   approvalDark: `${BASE}/screens/133-approval-dark.webp`,
-  libLight: `${BASE}/screens/133-library-light.webp`,
-  libDark: `${BASE}/screens/133-library-dark.webp`,
+  libLight: `${BASE}/screens/134-library-grid-light.webp`,
+  libDark: `${BASE}/screens/134-library-grid-dark.webp`,
+  libListLight: `${BASE}/screens/134-library-list-light.webp`,
+  libListDark: `${BASE}/screens/134-library-list-dark.webp`,
   aiLight: `${BASE}/screens/133-ai-light.webp`,
   aiDark: `${BASE}/screens/133-ai-dark.webp`,
 };
@@ -187,7 +189,7 @@ const linuxAssets = assetLinks(linuxPreview?.packages ?? releases.platforms.linu
 const ar: Dict = {
   brand: "أوراكس ديسك",
   skipToContent: "انتقل إلى المحتوى",
-  previewLabel: "واجهة أوراكس ديسك 1.3.3 ببيانات عرض",
+  previewLabel: "واجهة أوراكس ديسك 1.3.4 ببيانات عرض",
   whatsNew: {
     title: "ما الجديد؟",
     version: "1.3.4",
@@ -225,7 +227,7 @@ const ar: Dict = {
     more: "خيارات التنزيل",
     img: WEBP.libLight,
     imgDark: WEBP.libDark,
-    alt: "مكتبة أوراكس ديسك مع اسم التطبيق على سطرين يمين رقم الجهاز، وشريط البحث بمحاذاة القائمة الجانبية",
+    alt: "شبكة الأجهزة المحفوظة في أوراكس ديسك، مع زر نسخ رقم محطة الدعم",
   },
   useCases: [
     { title: "ساعد مستخدمًا برقم جهازه", copy: "أرسل رابط حزمة الاستقبال، ثم اتصل برقم الجهاز وانتظر موافقة صاحبه." },
@@ -236,11 +238,11 @@ const ar: Dict = {
     link: "استكشف المزيد",
     slides: [
       {
-        img: WEBP.libLight,
-        imgDark: WEBP.libDark,
-        alt: "قائمة كل المضيفين ورقم الجهاز وزر الاتصال داخل محرك البحث",
+        img: WEBP.libListLight,
+        imgDark: WEBP.libListDark,
+        alt: "عرض الأجهزة في قائمة، مع زر نسخ رقم محطة الدعم وإشعار يؤكد النسخ",
         title: "كل المضيفين في شاشة واحدة",
-        copy: "اعثر على الأجهزة المحفوظة والمتصل بها مؤخرًا، واتصل من زر واحد داخل البحث.",
+        copy: "اعرض أجهزتك في شبكة أو قائمة، وانسخ رقم الجهاز من صفه أو بطاقته.",
       },
       {
         img: WEBP.approvalLight,
@@ -371,7 +373,7 @@ const ar: Dict = {
 const en: Dict = {
   brand: "OraxDesk",
   skipToContent: "Skip to content",
-  previewLabel: "OraxDesk 1.3.3 shown with demo data",
+  previewLabel: "OraxDesk 1.3.4 shown with demo data",
   whatsNew: {
     title: "What’s new?",
     version: "1.3.4",
@@ -420,11 +422,11 @@ const en: Dict = {
     link: "Explore more",
     slides: [
       {
-        img: WEBP.libLight,
-        imgDark: WEBP.libDark,
-        alt: "All Hosts, the device number, and the single Connect button inside search",
+        img: WEBP.libListLight,
+        imgDark: WEBP.libListDark,
+        alt: "Device list with a confirmation after copying the support device number",
         title: "Find devices in All Hosts",
-        copy: "Search saved and recently connected devices, then connect from the search bar.",
+        copy: "Switch between grid and list views, and copy the device number from its card or row.",
       },
       {
         img: WEBP.approvalLight,

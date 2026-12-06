@@ -9,13 +9,11 @@ No account, no telemetry, no paid tier.
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 **[Download OraxDesk for Windows, macOS, or Linux](https://github.com/Mohammedorax/OraxDesk/releases/latest)**
 
-![The host library](docs/images/library.png)
+![OraxDesk 1.3.4 device grid with a copy button beside the support device number](OraxDesk_WEB/public/screens/134-library-grid-light.webp)
 
-![Appearance settings](docs/images/settings-appearance.png)
+![OraxDesk 1.3.4 device list with confirmation after copying a device number](OraxDesk_WEB/public/screens/134-library-list-dark.webp)
 
-![AI agents settings](docs/images/settings-ai.png)
-
-<sub>OraxDesk 0.31.17 interface with demo devices.</sub>
+<sub>OraxDesk 1.3.4 with demo devices.</sub>
 
 [Project website](https://mohammedorax.github.io/OraxDesk/) · [Contact](mailto:orax2004@gmail.com)
 
