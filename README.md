@@ -7,7 +7,7 @@ keychain, tiles show the last screen, and an optional control plane lets an
 No account, no telemetry, no paid tier.
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
-[![Download](https://img.shields.io/badge/download-latest%20release-2ea44f.svg)](https://github.com/Mohammedorax/OraxDesk/releases/latest)
+**[Download OraxDesk for Windows, macOS, or Linux](https://github.com/Mohammedorax/OraxDesk/releases/latest)**
 
 ![The host library](docs/images/library.png)
 
