@@ -574,11 +574,9 @@ pub fn watch_native_menu_loop(window: &WebviewWindow) {
         // Preserve the normal native menu and keyboard processing.
         let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
         if message == WM_EXITMENULOOP && wparam == 0 {
-            let window = MENU_WINDOWS.with(|windows| windows.borrow().get(&hwnd).cloned());
-            if let Some(window) = window {
-                // Escape can exit the Win32 menu loop without reaching WebView2.
-                let _ = window.emit_to(window.label(), "menu://dismiss", ());
-            }
+            // Escape can leave the native menu without reaching WebView2.
+            // Defer the actual hide until the menu loop has unwound.
+            unsafe { PostMessageW(hwnd, WM_ORAX_MENU_KEY, usize::from(VK_ESCAPE), 0) };
         }
         result
     }
