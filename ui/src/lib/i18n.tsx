@@ -47,6 +47,7 @@ const ar = {
   "registry.link": "نسخ رابط المساعدة",
   "device.number": "رقم هذا الجهاز — اقرأه لمن يساعدك",
   "device.copyNumber": "نسخ الرقم",
+  "device.copyNumberAria": "نسخ الرقم {number}",
   "device.copied": "نُسخ الرقم",
   "device.numberHint": "تسعة أرقام ثابتة لهذا الجهاز. اقرأها على الهاتف لمن يساعدك، أو انسخها.",
   "device.registering": "جارٍ تسجيل رقم هذا الجهاز…",
@@ -2005,6 +2006,7 @@ const en: Record<keyof typeof ar, string> = {
   "registry.link": "Copy help link",
   "device.number": "This computer's number - read it out",
   "device.copyNumber": "Copy number",
+  "device.copyNumberAria": "Copy number {number}",
   "device.copied": "Number copied",
   "device.numberHint":
     "Nine digits that never change for this computer. Read them down the phone to whoever is helping you, or copy them.",

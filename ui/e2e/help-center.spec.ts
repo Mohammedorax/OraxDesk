@@ -359,6 +359,15 @@ test("renames, saves and clears history from the recent connection menu", async 
   await expect.poll(readCalls).toContainEqual({ command: "save_recent_connection", args: { recentId: "direct" } });
   await expect(renamed).toHaveCount(0);
   await expect(page.getByText("Support workstation", { exact: true })).toBeVisible();
+  const savedCopy = page.getByRole("button", { name: "Copy number 723943787", exact: true });
+  await expect(savedCopy).toBeVisible();
+  await page.getByRole("button", { name: "List view", exact: true }).click();
+  await savedCopy.focus();
+  await savedCopy.press("Enter");
+  await expect.poll(async () => (await readCalls()).filter(({ command }) =>
+    command === "set_local_clipboard")).toHaveLength(2);
+  expect(await readCalls()).not.toContainEqual(expect.objectContaining({ command: "open_session_window" }));
+
 
   await page.getByRole("button", { name: /^Recent/ }).click();
   const invitation = page.getByRole("button", { name: /^Actions for Previous support session/ });

@@ -1,5 +1,5 @@
 /** Host tiles for the Library grid: saved hosts and the discovered-but-unsaved band. */
-import { memo, useCallback, useEffect, useRef, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import type { DiscoveredHost, HostProfile, OsHint, ProtocolKind } from "../lib/types";
 import {
   DEFAULT_PORT,
@@ -12,13 +12,16 @@ import {
   protocolLabel,
   resolvedOsHint,
 } from "../lib/types";
+import { deviceNumberForEndpoint } from "../lib/help";
+import { writeClipboard } from "../lib/tauri";
+import { useToasts } from "../state/ToastContext";
 import { useT, type Translate } from "../lib/i18n";
 import { classNames, colorFromId, formatBps } from "../lib/util";
 import { createVisibleOnce, type VisibleOnce } from "../lib/visibleOnce";
 import { useHosts } from "../state/HostsContext";
 import { useLivePreviews, useTileActivity } from "../state/SessionsContext";
 import type { TileActivity } from "../state/sessionActivity";
-import { IconKey, IconMonitor, IconMore, IconZap, IconEdit, IconLock, IconAlert, IconPlus } from "./icons";
+import { IconClipboard, IconKey, IconMonitor, IconMore, IconZap, IconEdit, IconLock, IconAlert, IconPlus } from "./icons";
 
 /**
  * The OS badge.
@@ -52,6 +55,45 @@ export function addressLabel(host: {
 }): string {
   const dflt = DEFAULT_PORT[hostProtocol(host)];
   return host.port === dflt ? host.address : `${host.address}:${host.port}`;
+}
+
+export function HostAddress({ host }: { host: HostProfile }): ReactNode {
+  const t = useT();
+  const { push } = useToasts();
+  const [resolved, setResolved] = useState<{ address: string; number: string } | null>(null);
+  const endpoint = hostProtocol(host) === "boundary" ? host.address : null;
+  useEffect(() => {
+    if (endpoint === null) return;
+    let active = true;
+    void deviceNumberForEndpoint(endpoint).then((number) => {
+      if (active) setResolved(number === null ? null : { address: endpoint, number });
+    }).catch(() => {
+      if (active) setResolved(null);
+    });
+    return () => { active = false; };
+  }, [endpoint]);
+  const address = addressLabel(host);
+  const number = resolved?.address === endpoint ? resolved.number : null;
+  return number ? (
+    <button
+      type="button"
+      className="inline-flex max-w-full items-center gap-1 rounded-sm text-secondary hover:text-primary focus-visible:outline focus-visible:outline-accent"
+      title={t("device.copyNumber")}
+      aria-label={t("device.copyNumberAria", { number })}
+      onClick={(event) => {
+        event.stopPropagation();
+        void writeClipboard(number).then((copied) => {
+          push(copied ? "success" : "danger", t(copied ? "device.copied" : "gethelp.copyFailed"));
+        });
+      }}
+      onDoubleClick={(event) => event.stopPropagation()}
+    >
+      <bdi dir="ltr" className="mono min-w-0 truncate">{number}</bdi>
+      <IconClipboard size={13} className="shrink-0" />
+    </button>
+  ) : (
+    <span className="mono block min-w-0 truncate" title={address}>{address}</span>
+  );
 }
 
 /**
@@ -540,9 +582,7 @@ function HostTileView({
           </span>
           {showProtocol ? <ProtocolBadge protocol={host.protocol} /> : null}
           {/* Non-default ports are shown here as they are in the list view, two hosts on one machine are otherwise indistinguishable. */}
-          <span className="mono min-w-0 flex-1 truncate" title={addressLabel(host)}>
-            {addressLabel(host)}
-          </span>
+          <div className="min-w-0 flex-1"><HostAddress host={host} /></div>
         </div>
       </div>
     </div>

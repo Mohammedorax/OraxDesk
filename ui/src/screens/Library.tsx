@@ -67,7 +67,7 @@ import {
   useScrollWindow,
 } from "../hooks/useVirtualRows";
 import { gridColumns, rowsHeight, virtualWindow } from "../lib/virtualWindow";
-import { HostTile, DiscoveredTile, HostOptionsButton, LibraryThumbnail, addressLabel, osLabel, type HostMenuPosition } from "../components/HostTile";
+import { HostTile, DiscoveredTile, HostOptionsButton, HostAddress, LibraryThumbnail, osLabel, type HostMenuPosition } from "../components/HostTile";
 import { CommandPalette, type PaletteAction } from "../components/CommandPalette";
 import { HostDialog, draftFromHost, type HostDraft } from "../components/HostDialog";
 import { loadRdpDefaults } from "../lib/rdpDefaults";
@@ -2813,7 +2813,7 @@ function HostRow({
         onContextMenu(e, h);
       }}
       onKeyDown={(e) => {
-        if (e.key === "Enter") onConnect(h);
+        if (e.key === "Enter" && e.target === e.currentTarget) onConnect(h);
       }}
     >
       <td className="px-3 py-1">
@@ -2838,7 +2838,7 @@ function HostRow({
         </span>
       </td>
       <td className="mono px-3 py-2 text-secondary">
-        {addressLabel(h)}
+        <HostAddress host={h} />
         <RowBandwidth bandwidth={activity.bandwidth} />
       </td>
       <td className="px-3 py-2 text-secondary">
