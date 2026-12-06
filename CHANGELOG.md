@@ -8,6 +8,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 For releases below 1.0, minor releases could contain breaking changes
 to stored data and to the IPC contract between the Rust core and the frontend.
 
+## 1.3.4 — 2026-12-06
+
+- Hide the Windows menu bar at startup and reveal it by pressing Alt on its own.
+- Show the last session snapshot in recent and saved device views, and remember the grid or list selection across launches.
+- Keep device actions accessible from each card and row. Rename recent devices, save them to the library, or remove them from history.
+- Display and copy the nine-digit number for saved and recent OraxDesk devices, even after renaming.
+- Check device readiness before connecting by number and let recipients copy transferred files for pasting.
+
 ## 1.3.3 — 2026-12-05
 
 - Merge reusable connection history into All Hosts and include it in search.

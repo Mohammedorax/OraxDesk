@@ -190,12 +190,12 @@ const ar: Dict = {
   previewLabel: "واجهة أوراكس ديسك 1.3.3 ببيانات عرض",
   whatsNew: {
     title: "ما الجديد؟",
-    version: "1.3.3",
+    version: "1.3.4",
     items: [
-      "تظهر الأجهزة المتصل بها مؤخرًا في «كل المضيفين»، ويمكن البحث عنها.",
-      "زر اتصال واحد داخل البحث، ولوحة مفاتيح ذكية، وإمكانية إعادة النافذة المستقلة إلى التبويبات.",
-      "يبدأ استقبال الطلبات عند تشغيل التطبيق. راجع الصلاحيات المتاحة ثم اختر القبول أو الرفض.",
-      "إيقاظ الأجهزة المهيّأة قبل الاتصال، وقياسات زمن أول صورة واستعادتها ضمن تقرير الاتصال.",
+      "اضغط Alt لإظهار شريط القوائم في ويندوز أو إخفائه.",
+      "تظهر آخر لقطة محفوظة للأجهزة في عرض الشبكة والقائمة، ويحفظ التطبيق اختيار العرض عند إعادة الفتح.",
+      "انسخ رقم الجهاز من المكتبة أو «الأخيرة»، وغيّر الاسم أو احفظ الجهاز من قائمة خياراته.",
+      "تحقّق من جاهزية الجهاز قبل الاتصال، وانسخ الملفات المستلمة من التطبيق للصقها حيث تريد.",
     ],
   },
   installation: {
@@ -374,12 +374,12 @@ const en: Dict = {
   previewLabel: "OraxDesk 1.3.3 shown with demo data",
   whatsNew: {
     title: "What’s new?",
-    version: "1.3.3",
+    version: "1.3.4",
     items: [
-      "Recently connected devices appear in All Hosts and can be found with search.",
-      "One Connect button in search, a smart keyboard, and a way to return standalone windows to tabs.",
-      "Incoming requests are ready at startup. Review available permissions before accepting or declining.",
-      "Wake configured devices before connecting, and see first-picture and recovery times in connection diagnostics.",
+      "Press Alt to show or hide the menu bar on Windows.",
+      "See the last saved session snapshot in grid and list views. Your view choice is remembered across launches.",
+      "Copy device numbers from the library or Recents, and rename or save devices from their options menu.",
+      "Check whether a device is ready before connecting, and copy received files to paste where you need them.",
     ],
   },
   installation: {
