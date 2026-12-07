@@ -47,12 +47,29 @@ pub fn enabled(entry: Entry) -> bool {
 }
 #[cfg(windows)]
 pub fn migrate(entry: Entry, legacy_name: &str) -> Result<()> {
-    if !enabled_name(legacy_name) {
-        return Ok(());
-    }
-    let _ = reg(&["delete", RUN, "/v", legacy_name, "/f"]);
-    if !enabled(entry) {
+    let had_legacy_entry = enabled_name(legacy_name);
+    let current = exe()?;
+    if had_legacy_entry && !enabled(entry) {
         set(entry, true)?;
+    } else if current
+        .file_name()
+        .is_some_and(|name| name == "OraxDesk.exe")
+    {
+        let previous = current.with_file_name("deskvncviewer.exe");
+        let expected = format!("\"{}\" {BACKGROUND}", previous.display());
+        let query = reg(&["query", RUN, "/v", entry.name])?;
+        if query.status.success()
+            && String::from_utf8_lossy(&query.stdout).lines().any(|line| {
+                line.trim_end()
+                    .to_ascii_lowercase()
+                    .ends_with(&expected.to_ascii_lowercase())
+            })
+        {
+            set(entry, true)?;
+        }
+    }
+    if had_legacy_entry {
+        let _ = reg(&["delete", RUN, "/v", legacy_name, "/f"]);
     }
     Ok(())
 }
