@@ -7,10 +7,12 @@ import type { NextConfig } from "next";
  * (convert_webp.mjs: WebP + AVIF + PNG fallback at 1600/1280/1024), so the
  * runtime optimiser is switched off: with `output: "export"` it cannot run.
  */
+const basePath = process.env.CF_PAGES === "1" ? "" : "/OraxDesk";
+
 const nextConfig: NextConfig = {
   output: "export",
-  basePath: "/OraxDesk",
-  assetPrefix: "/OraxDesk/",
+  basePath,
+  assetPrefix: basePath ? `${basePath}/` : undefined,
   trailingSlash: true,
   images: {
     unoptimized: true,
@@ -20,7 +22,7 @@ const nextConfig: NextConfig = {
      with unoptimized:true does NOT add basePath to raw src strings, so the
      site prefixes them itself via NEXT_PUBLIC_BASE_PATH. */
   env: {
-    NEXT_PUBLIC_BASE_PATH: "/OraxDesk",
+    NEXT_PUBLIC_BASE_PATH: basePath,
   },
   reactStrictMode: true,
 };

@@ -15,7 +15,7 @@ No account, no telemetry, no paid tier.
 
 <sub>OraxDesk 1.3.4 with demo devices.</sub>
 
-[Project website](https://mohammedorax.github.io/OraxDesk/) · [Contact](mailto:orax2004@gmail.com)
+[Project website](https://oraxdesk.pages.dev/) · [Contact](mailto:orax2004@gmail.com)
 
 ## Get started in about a minute
 

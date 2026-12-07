@@ -8,11 +8,10 @@
    stack behind "SAHazm" in --font-sans. The unicode-range lets a Latin-only
    page skip this file entirely. Four real weights, so the UI never
    synthesises a bold — faux-bold Arabic breaks letter joins.
-   Paths carry the /OraxDesk prefix by hand: plain url() in CSS never
-   receives Next's assetPrefix, and an absolute path would 404 on Pages. */
+   Resolve font assets at build time for both root hosting and GitHub Pages. */
 @font-face {
   font-family: "SAHazm";
-  src: url("/OraxDesk/fonts/SAHazm-Regular.woff2") format("woff2");
+  src: url("../../public/fonts/SAHazm-Regular.woff2") format("woff2");
   font-weight: 400;
   font-style: normal;
   font-display: swap;
@@ -20,7 +19,7 @@
 }
 @font-face {
   font-family: "SAHazm";
-  src: url("/OraxDesk/fonts/SAHazm-Medium.woff2") format("woff2");
+  src: url("../../public/fonts/SAHazm-Medium.woff2") format("woff2");
   font-weight: 500;
   font-style: normal;
   font-display: swap;
@@ -28,7 +27,7 @@
 }
 @font-face {
   font-family: "SAHazm";
-  src: url("/OraxDesk/fonts/SAHazm-SemiBold.woff2") format("woff2");
+  src: url("../../public/fonts/SAHazm-SemiBold.woff2") format("woff2");
   font-weight: 600;
   font-style: normal;
   font-display: swap;
@@ -36,7 +35,7 @@
 }
 @font-face {
   font-family: "SAHazm";
-  src: url("/OraxDesk/fonts/SAHazm-Bold.woff2") format("woff2");
+  src: url("../../public/fonts/SAHazm-Bold.woff2") format("woff2");
   font-weight: 700;
   font-style: normal;
   font-display: swap;
@@ -48,7 +47,7 @@
    modified. The variable face covers every weight the site uses. */
 @font-face {
   font-family: "InterLatin";
-  src: url("/OraxDesk/fonts/Inter-Latin.woff2") format("woff2");
+  src: url("../../public/fonts/Inter-Latin.woff2") format("woff2");
   font-weight: 100 900;
   font-style: normal;
   font-display: swap;
