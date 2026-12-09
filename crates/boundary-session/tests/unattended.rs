@@ -365,7 +365,9 @@ impl Desktop for Fake {
             captured_ms: None,
             width: 1440,
             height: 8,
-            rgba: vec![200; 1440 * 8 * 4],
+            // A captured desktop is opaque. Keep this fixture equivalent
+            // through both lossless region PNG and legacy JPEG transport.
+            rgba: [200, 200, 200, 255].repeat(1440 * 8),
         })
     }
     fn input(&mut self, _: Input) -> anyhow::Result<()> {
@@ -516,8 +518,8 @@ async fn a_helper_paired_in_person_comes_back_unattended_and_others_are_refused(
             if paired.frames.has_changed().unwrap_or(false)
                 && let Some(frame) = paired.frames.borrow_and_update().as_ref()
             {
-                // JPEG is lossy and has no alpha, so the colour comes back
-                // near 200 and the alpha opaque.
+                // Region PNG preserves these pixels exactly; legacy JPEG
+                // can round the colour, but both must remain opaque.
                 assert!(
                     frame
                         .rgba
