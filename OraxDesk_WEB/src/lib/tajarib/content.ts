@@ -192,12 +192,12 @@ const ar: Dict = {
   previewLabel: "واجهة أوراكس ديسك 1.3.4 ببيانات عرض",
   whatsNew: {
     title: "ما الجديد؟",
-    version: "1.3.4",
+    version: "1.3.6",
     items: [
-      "اضغط Alt لإظهار شريط القوائم في ويندوز أو إخفائه.",
-      "تظهر آخر لقطة محفوظة للأجهزة في عرض الشبكة والقائمة، ويحفظ التطبيق اختيار العرض عند إعادة الفتح.",
-      "انسخ رقم الجهاز من المكتبة أو «الأخيرة»، وغيّر الاسم أو احفظ الجهاز من قائمة خياراته.",
-      "تحقّق من جاهزية الجهاز قبل الاتصال، وانسخ الملفات المستلمة من التطبيق للصقها حيث تريد.",
+      "تحسين استجابة الفأرة ولوحة المفاتيح أثناء التقاط الشاشة وضغطها.",
+      "إرسال المناطق المتغيّرة وتقليل تراكم الإطارات لتحسين سلاسة العرض ووضوح النصوص.",
+      "تحسين إيقاع الإطارات في الجودة القصوى واستمرار تحديث الصورة عند تبديل التبويبات.",
+      "توحيد اسم تطبيق ويندوز وتحسين اكتشافه وتشغيله بعد الترقية.",
     ],
   },
   installation: {
@@ -376,12 +376,12 @@ const en: Dict = {
   previewLabel: "OraxDesk 1.3.4 shown with demo data",
   whatsNew: {
     title: "What’s new?",
-    version: "1.3.4",
+    version: "1.3.6",
     items: [
-      "Press Alt to show or hide the menu bar on Windows.",
-      "See the last saved session snapshot in grid and list views. Your view choice is remembered across launches.",
-      "Copy device numbers from the library or Recents, and rename or save devices from their options menu.",
-      "Check whether a device is ready before connecting, and copy received files to paste where you need them.",
+      "Improve mouse and keyboard responsiveness while screen capture and compression run.",
+      "Send changed regions and bound pending frames for smoother display and clear text.",
+      "Improve high-quality frame pacing and keep screen updates flowing when switching session tabs.",
+      "Unify the Windows application name and improve discovery and startup after upgrading.",
     ],
   },
   installation: {
