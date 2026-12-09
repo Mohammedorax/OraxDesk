@@ -8,8 +8,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 For releases below 1.0, minor releases could contain breaking changes
 to stored data and to the IPC contract between the Rust core and the frontend.
 
-## 1.3.5 — 2026-12-10
+## 1.3.6 — 2026-12-10
 
+- Update serde_json to 1.0.157 to resolve RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
 - Keep mouse and keyboard input responsive while screen capture and compression run independently.
 - Send changed screen regions with lossless text detail and bound pending frames to prevent an accumulating display delay.
 - Improve high-quality frame pacing and retain screen updates when switching session tabs.
