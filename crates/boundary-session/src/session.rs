@@ -1,3 +1,9 @@
+#[path = "region.rs"]
+mod region;
+enum Screen {
+    Encoded(Vec<u8>),
+    Regions(region::Snapshot),
+}
 use crate::{
     Audio, ConnectionFailure, Desktop, Frame, Grants, Input, Invitation, ScreenQuality, tools,
     wire::{self, Message},
@@ -626,11 +632,20 @@ where
             let connection = incoming.await?;
             let guard = Close(connection.clone());
             let (send, mut recv) = connection.accept_bi().await?;
-            let (name, tools, jpeg, separate_grants) =
+            let (name, tools, jpeg, regions, separate_grants) =
                 wire::validate_hello(wire::read(&mut recv).await?, &invite)?;
-            Ok::<_, anyhow::Error>((guard, send, recv, name, tools, jpeg, separate_grants))
+            Ok::<_, anyhow::Error>((
+                guard,
+                send,
+                recv,
+                name,
+                tools,
+                jpeg,
+                regions,
+                separate_grants,
+            ))
         };
-        let Ok(Ok((guard, mut send, recv, name, tools, jpeg, separate_grants))) =
+        let Ok(Ok((guard, mut send, recv, name, tools, jpeg, regions, separate_grants))) =
             tokio::time::timeout(Duration::from_secs(5), handshake).await
         else {
             continue;
@@ -674,6 +689,7 @@ where
             allowed,
             tools,
             jpeg,
+            regions,
             separate_grants,
             desktop,
         )
@@ -701,6 +717,7 @@ pub(crate) async fn serve<F>(
     allowed: bool,
     tools: bool,
     jpeg: bool,
+    regions: bool,
     separate_grants: bool,
     desktop: F,
 ) -> Result<()>
@@ -721,7 +738,7 @@ where
     let permission_rx = worker.control.clone();
     let input_permission = worker.control.clone();
     let (input_tx, input_rx) = mpsc::channel(128);
-    let (screen_tx, screen_rx) = watch::channel(None::<Arc<Vec<u8>>>);
+    let (screen_tx, screen_rx) = watch::channel(None::<Arc<Screen>>);
     let (screen_started, screen_transfer) = watch::channel(None);
     let (quality_tx, quality_rx) = watch::channel(None);
     let connectivity = worker.connectivity.subscribe();
@@ -751,6 +768,7 @@ where
             media,
             ScreenSettings {
                 jpeg,
+                regions,
                 quality: quality_rx,
                 connectivity,
             },
@@ -1050,6 +1068,7 @@ mod clipboard_tests {
     impl Desktop for PasteObserver {
         fn capture(&mut self) -> Result<Frame> {
             Ok(Frame {
+                captured_ms: None,
                 width: 1,
                 height: 1,
                 rgba: vec![0, 0, 0, 255],
@@ -1202,6 +1221,7 @@ struct ScreenProfile {
 
 struct ScreenSettings {
     jpeg: bool,
+    regions: bool,
     quality: watch::Receiver<Option<ScreenQuality>>,
     connectivity: watch::Receiver<Connectivity>,
 }
@@ -1251,15 +1271,98 @@ fn static_picture_backs_off_but_resumes_on_change() {
     assert_eq!(cadence.observe(true, 125), Duration::from_millis(125));
 }
 
+#[test]
+fn input_is_dispatched_while_capture_is_blocked() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone)]
+    struct Probe {
+        count: Arc<AtomicUsize>,
+        started: std::sync::mpsc::Sender<()>,
+        stop: CancellationToken,
+    }
+    impl Desktop for Probe {
+        fn capture_factory(&self) -> Result<Option<crate::CaptureFactory>> {
+            let source = self.clone();
+            Ok(Some(Box::new(move || Ok(Box::new(source)))))
+        }
+        fn capture(&mut self) -> Result<Frame> {
+            self.started.send(())?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.count.load(Ordering::Acquire) < 2 {
+                anyhow::ensure!(Instant::now() < deadline, "input waited for capture");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.stop.cancel();
+            Ok(Frame {
+                captured_ms: None,
+                width: 1,
+                height: 1,
+                rgba: vec![0; 4],
+            })
+        }
+        fn input(&mut self, _: Input) -> Result<()> {
+            self.count.fetch_add(1, Ordering::Release);
+            Ok(())
+        }
+        fn release(&mut self) {}
+    }
+
+    let (started, capturing) = std::sync::mpsc::channel();
+    let cancel = CancellationToken::new();
+    let probe = Probe {
+        count: Arc::default(),
+        started,
+        stop: cancel.clone(),
+    };
+    let (tx, rx) = mpsc::channel(4);
+    let sender = std::thread::spawn(move || {
+        capturing.recv_timeout(Duration::from_secs(5)).unwrap();
+        for event in [Input::Move { x: 0.5, y: 0.5 }, Input::Text("a".into())] {
+            tx.blocking_send((1, DesktopCommand::Input(event))).unwrap();
+        }
+    });
+    desktop_loop(
+        || Ok(Box::new(probe)),
+        rx,
+        watch::channel(Permission {
+            allowed: true,
+            generation: 1,
+        })
+        .1,
+        watch::channel(None).0,
+        cancel,
+        DesktopMedia {
+            grants: watch::channel(Grants::default()).0,
+            clipboard_tx: watch::channel(None).0,
+            audio_tx: mpsc::channel(1).0,
+            events: mpsc::channel(1).0,
+            separate_grants: true,
+            clipboard_enabled: false,
+            audio_enabled: false,
+            clipboard: None,
+        },
+        ScreenSettings {
+            jpeg: true,
+            regions: true,
+            quality: watch::channel(None).1,
+            connectivity: watch::channel(Connectivity::default()).1,
+        },
+    )
+    .unwrap();
+    sender.join().unwrap();
+}
+
 fn desktop_loop<F>(
     factory: F,
     mut input: mpsc::Receiver<(u64, DesktopCommand)>,
     permission: watch::Receiver<Permission>,
-    screens: watch::Sender<Option<Arc<Vec<u8>>>>,
+    screens: watch::Sender<Option<Arc<Screen>>>,
     cancel: CancellationToken,
     mut media: DesktopMedia,
     ScreenSettings {
         jpeg,
+        regions,
         mut quality,
         mut connectivity,
     }: ScreenSettings,
@@ -1274,16 +1377,102 @@ where
         }
     }
     let mut desktop = Release(factory()?);
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let wake = AtomicBool::new(false);
     let mut capture_at = Instant::now();
     let mut cadence = CaptureCadence::default();
-    let mut last_input = Instant::now();
-    let mut last_frame: Option<Frame> = None;
+    let mut last_frame: Option<Arc<Frame>> = None;
     let mut high_latency = false;
     let mut slow_screen_until = None;
     let mut profile = ScreenProfile::for_quality(None, false);
+    let mut capture = |source: &mut dyn Desktop| -> Result<Duration> {
+        if wake.swap(false, Ordering::Relaxed) && cadence.unchanged >= 2 {
+            cadence = CaptureCadence::default();
+            capture_at = Instant::now();
+        }
+        let connectivity_changed = connectivity.has_changed().unwrap_or(false);
+        let slowdown_elapsed = slow_screen_until.is_some_and(|until| until <= Instant::now());
+        if quality.has_changed().unwrap_or(false) || connectivity_changed || slowdown_elapsed {
+            if slowdown_elapsed {
+                slow_screen_until = None;
+            }
+            if connectivity_changed {
+                let connection = connectivity.borrow_and_update();
+                if let Some(rtt) = connection.rtt {
+                    high_latency =
+                        rtt >= Duration::from_millis(if high_latency { 250 } else { 450 });
+                }
+                if connection.screen_slow {
+                    slow_screen_until = Some(Instant::now() + Duration::from_secs(5));
+                }
+            }
+            let slow_screen = slow_screen_until.is_some_and(|until| until > Instant::now());
+            let requested = *quality.borrow_and_update();
+            let mut next = ScreenProfile::for_quality(requested, high_latency || slow_screen);
+            if regions && !high_latency && !slow_screen && next.bounds.is_none() {
+                next.interval_ms = if requested == Some(ScreenQuality::High) {
+                    16
+                } else {
+                    33
+                };
+            }
+            if next != profile {
+                profile = next;
+                last_frame = None;
+                cadence = CaptureCadence::default();
+                capture_at = Instant::now();
+            }
+        }
+        let capture_started = Instant::now();
+        if capture_started >= capture_at {
+            let time = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|d| d.as_millis() as u64);
+            let mut frame = source.capture()?;
+            frame.captured_ms = time;
+            let frame = Arc::new(frame);
+            // Dedupe BEFORE the encoder. `send_screens` dedupes too, but
+            // only after the expensive part: a still desktop otherwise costs
+            // a full-screen JPEG or PNG encode eight times a second for the
+            // whole life of the session, on the machine being controlled.
+            // The compare is a memcmp and the move below keeps it copy-free.
+            let unchanged = last_frame.as_ref().is_some_and(|last| {
+                last.width == frame.width && last.height == frame.height && last.rgba == frame.rgba
+            });
+            if !unchanged {
+                let encoded = Arc::new(if regions {
+                    Screen::Regions(region::Snapshot {
+                        frame: frame.clone(),
+                        profile,
+                    })
+                } else {
+                    Screen::Encoded(if jpeg {
+                        frame.encode_jpeg_with(
+                            profile.jpeg_quality,
+                            profile.grayscale,
+                            profile.bounds,
+                        )?
+                    } else {
+                        frame.encode()?
+                    })
+                });
+                if !cancel.is_cancelled() {
+                    screens.send_replace(Some(encoded));
+                }
+                last_frame = Some(frame);
+            }
+            capture_at = capture_started + cadence.observe(!unchanged, profile.interval_ms);
+        }
+        Ok(capture_at
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(8)))
+    };
+    let mut last_input = Instant::now();
     let mut clipboard_at = Instant::now();
     let mut generation = permission.borrow().generation;
-    while !cancel.is_cancelled() {
+    let capture_factory = desktop.0.capture_factory()?;
+    let mut dispatch = |desktop: &mut Release| -> Result<()> {
         let current = *permission.borrow();
         if current.generation != generation || last_input.elapsed() > Duration::from_secs(2) {
             desktop.0.release();
@@ -1308,80 +1497,54 @@ where
                         desktop.0.input(input)?;
                         // Wake the capture cadence on accepted input, including
                         // a desktop backed off because it was static.
-                        if cadence.unchanged >= 2 {
-                            cadence = CaptureCadence::default();
-                            capture_at = Instant::now();
-                        }
+                        wake.store(true, Ordering::Relaxed);
                     }
                     last_input = Instant::now();
                 }
             }
         }
         if cancel.is_cancelled() {
-            break;
+            return Ok(());
         }
         if Instant::now() >= clipboard_at {
             media.poll_clipboard(&mut *desktop.0);
             clipboard_at = Instant::now() + Duration::from_millis(250);
         }
-        let connectivity_changed = connectivity.has_changed().unwrap_or(false);
-        let slowdown_elapsed = slow_screen_until.is_some_and(|until| until <= Instant::now());
-        if quality.has_changed().unwrap_or(false) || connectivity_changed || slowdown_elapsed {
-            if slowdown_elapsed {
-                slow_screen_until = None;
-            }
-            if connectivity_changed {
-                let connection = connectivity.borrow_and_update();
-                if let Some(rtt) = connection.rtt {
-                    high_latency =
-                        rtt >= Duration::from_millis(if high_latency { 250 } else { 450 });
+        Ok(())
+    };
+    let pause = Duration::from_millis(8);
+    if let Some(open_capture) = capture_factory {
+        let stop = cancel.child_token();
+        std::thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(|| -> Result<()> {
+                let _stop_on_exit = stop.clone().drop_guard();
+                let mut source = open_capture()?;
+                while !stop.is_cancelled() {
+                    std::thread::sleep(capture(&mut *source)?);
                 }
-                if connection.screen_slow {
-                    slow_screen_until = Some(Instant::now() + Duration::from_secs(5));
-                }
-            }
-            let slow_screen = slow_screen_until.is_some_and(|until| until > Instant::now());
-            let next = ScreenProfile::for_quality(
-                *quality.borrow_and_update(),
-                high_latency || slow_screen,
-            );
-            if next != profile {
-                profile = next;
-                last_frame = None;
-                cadence = CaptureCadence::default();
-                capture_at = Instant::now();
-            }
-        }
-        if Instant::now() >= capture_at {
-            let frame = desktop.0.capture()?;
-            // Dedupe BEFORE the encoder. `send_screens` dedupes too, but
-            // only after the expensive part: a still desktop otherwise costs
-            // a full-screen JPEG or PNG encode eight times a second for the
-            // whole life of the session, on the machine being controlled.
-            // The compare is a memcmp and the move below keeps it copy-free.
-            let unchanged = last_frame.as_ref().is_some_and(|last: &Frame| {
-                last.width == frame.width && last.height == frame.height && last.rgba == frame.rgba
+                Ok(())
             });
-            if !unchanged {
-                let encoded = Arc::new(if jpeg {
-                    frame.encode_jpeg_with(
-                        profile.jpeg_quality,
-                        profile.grayscale,
-                        profile.bounds,
-                    )?
-                } else {
-                    frame.encode()?
-                });
-                if !cancel.is_cancelled() {
-                    screens.send_replace(Some(encoded));
+            let input_result = (|| -> Result<()> {
+                let _stop_on_exit = stop.clone().drop_guard();
+                while !stop.is_cancelled() {
+                    dispatch(&mut desktop)?;
+                    std::thread::sleep(pause);
                 }
-                last_frame = Some(frame);
-            }
-            capture_at = Instant::now() + cadence.observe(!unchanged, profile.interval_ms);
+                Ok(())
+            })();
+            desktop.0.release();
+            worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("Screen capture thread panicked"))??;
+            input_result
+        })
+    } else {
+        while !cancel.is_cancelled() {
+            dispatch(&mut desktop)?;
+            std::thread::sleep(capture(&mut *desktop.0)?);
         }
-        std::thread::sleep(Duration::from_millis(8));
+        Ok(())
     }
-    Ok(())
 }
 /// How long one screen may take to reach the helper before it is given up.
 /// A whole screen is several hundred kilobytes, and on a slow uplink, such as
@@ -1393,11 +1556,12 @@ const SCREEN_DEADLINE: Duration = Duration::from_secs(15);
 
 async fn send_screens(
     connection: &Connection,
-    mut screens: watch::Receiver<Option<Arc<Vec<u8>>>>,
+    mut screens: watch::Receiver<Option<Arc<Screen>>>,
     screen_started: watch::Sender<Option<Instant>>,
 ) -> Result<()> {
-    let mut last: Option<Arc<Vec<u8>>> = None;
+    let mut last: Option<Arc<Screen>> = None;
     let mut retry = false;
+    let mut serial = 0u64;
     loop {
         if retry {
             // After a timeout, a static desktop may have no new capture.
@@ -1413,18 +1577,51 @@ async fn send_screens(
             .context("Missing screen")?;
         // A still screen is captured eight times a second; sending the same
         // picture again only costs the link.
-        if last.as_ref().is_some_and(|last| **last == *bytes) {
+        if !retry && last.as_ref().is_some_and(|last| Arc::ptr_eq(last, &bytes)) {
             retry = false;
             continue;
         }
+        serial += 1;
+        let payload;
+        let wire_bytes = match &*bytes {
+            Screen::Encoded(data) => data.as_slice(),
+            Screen::Regions(_) => {
+                let current = bytes.clone();
+                let base = if retry { None } else { last.clone() };
+                payload = tokio::task::spawn_blocking(move || {
+                    let Screen::Regions(current) = &*current else {
+                        unreachable!()
+                    };
+                    current.encode(
+                        base.as_deref().and_then(|item| match item {
+                            Screen::Regions(old) => Some(old),
+                            _ => None,
+                        }),
+                        serial,
+                    )
+                })
+                .await??;
+                &payload
+            }
+        };
         let mut stream = connection.open_uni().await?;
         screen_started.send_replace(Some(Instant::now()));
         let result = tokio::time::timeout(SCREEN_DEADLINE, async {
-            match stream.write_all(&bytes).await {
+            match stream.write_all(wire_bytes).await {
                 Err(iroh::endpoint::WriteError::Stopped(_)) => return Ok(false),
                 other => other?,
             }
             stream.finish()?;
+            if matches!(&*bytes, Screen::Regions(_)) {
+                // Advance the delta base only after the receiver reconstructed this exact frame.
+                loop {
+                    let mut ack = connection.accept_uni().await?;
+                    let data = ack.read_to_end(8).await?;
+                    if data.as_slice() == serial.to_le_bytes() {
+                        return Ok(true);
+                    }
+                }
+            }
             Ok::<_, anyhow::Error>(stream.stopped().await?.is_none())
         })
         .await;
@@ -1496,6 +1693,7 @@ async fn run_viewer(
             name,
             tools,
             jpeg: true,
+            regions: true,
             separate_grants: tools,
         },
     )
@@ -1655,8 +1853,11 @@ pub(crate) async fn watch_session(
         loop {
             let mut stream = connection.accept_uni().await?;
             screen_started.send_replace(Some(Instant::now()));
-            let received =
-                tokio::time::timeout(SCREEN_DEADLINE, stream.read_to_end(wire::MAX_FRAME)).await;
+            let received = tokio::time::timeout(
+                SCREEN_DEADLINE,
+                stream.read_to_end(wire::MAX_FRAME + region::HEADER),
+            )
+            .await;
             screen_started.send_replace(None);
             let bytes = match received {
                 Ok(Ok(bytes)) => bytes,
@@ -1669,8 +1870,15 @@ pub(crate) async fn watch_session(
                     continue;
                 }
             };
-            let frame = tokio::task::spawn_blocking(move || Frame::decode(&bytes)).await??;
+            let serial = region::serial(&bytes);
+            let base = worker.frames.borrow().clone();
+            let frame = tokio::task::spawn_blocking(move || region::decode(&bytes, base)).await??;
             worker.frames.send_replace(Some(Arc::new(frame)));
+            if let Some(serial) = serial {
+                let mut ack = connection.open_uni().await?;
+                ack.write_all(&serial.to_le_bytes()).await?;
+                ack.finish()?;
+            }
         }
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())
@@ -1735,7 +1943,7 @@ mod relay_tests {
             let (publish, screens) = watch::channel(None);
             let (started, _) = watch::channel(None);
             let frame = Arc::new(vec![42; 4 * 1024 * 1024]);
-            publish.send_replace(Some(frame.clone()));
+            publish.send_replace(Some(Arc::new(Screen::Encoded((*frame).clone()))));
             tokio::select! {
                 result = send_screens(&sender, screens, started) => {
                     bail!("Screen sender ended before retry: {result:?}");
@@ -1846,6 +2054,7 @@ mod relay_tests {
             let _sender_guard = Close(sender.clone());
             let _receiver_guard = Close(receiver.clone());
             let expected = Frame {
+                captured_ms: None,
                 width: 2,
                 height: 1,
                 rgba: vec![12, 34, 56, 255, 7, 8, 9, 255],

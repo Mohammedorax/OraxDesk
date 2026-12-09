@@ -132,6 +132,11 @@ impl NativeDesktop {
     }
 }
 impl Desktop for NativeDesktop {
+    fn capture_factory(&self) -> Result<Option<boundary_session::CaptureFactory>> {
+        let display_id = self.monitor.id()?;
+        Ok(Some(Box::new(move || open(display_id))))
+    }
+
     fn clipboard(&mut self) -> Option<String> {
         self.clipboard_device()?.get_text().ok()
     }
@@ -182,6 +187,7 @@ impl Desktop for NativeDesktop {
         };
         let image = image.into_rgba8();
         Ok(Frame {
+            captured_ms: None,
             width: image.width(),
             height: image.height(),
             rgba: image.into_raw(),

@@ -638,7 +638,7 @@ jobs:
           foreach ($setup in Get-ChildItem dist/*-setup.exe) {
             7z x -y -bso0 "-o$(Join-Path $inside $setup.BaseName)" $setup.FullName | Out-Null
           }
-          $apps = @(Get-ChildItem -Recurse $inside -Filter deskvncviewer.exe)
+          $apps = @(Get-ChildItem -Recurse $inside -Filter OraxDesk.exe)
           if ($apps.Count -lt 2) { Write-Host "::error::the app exe was not found inside both installers"; exit 1 }
           $files = @(Get-ChildItem dist/*.exe, dist/*.msi) + $apps +
                    @(Get-Item src-tauri/binaries/dvv-x86_64-pc-windows-msvc.exe,

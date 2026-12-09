@@ -34,6 +34,7 @@ export const enum RectFormat {
   Jpeg = 1,
   CopyRect = 2,
   H264 = 3,
+  Png = 4,
 }
 
 /** H.264 `flags`: drop this rect's decoder context. */
@@ -42,6 +43,8 @@ export const H264_RESET_CONTEXT = 1;
 export const H264_RESET_ALL_CONTEXTS = 2;
 
 export interface WireRect {
+  capturedMs?: number;
+  presentationToken?: number;
   x: number;
   y: number;
   w: number;
@@ -91,10 +94,13 @@ const CURSOR_HEADER_LEN = 10;
 
 /** Large RGBA frames use an ordered descriptor and a separate pixel buffer. */
 export function bindDetachedRgba(header: ArrayBuffer, pixels: ArrayBuffer): FrameMessage | null {
-  if (header.byteLength !== HEADER_LEN + RECT_HEADER_LEN) return null;
+  if (header.byteLength < HEADER_LEN + RECT_HEADER_LEN) return null;
   const view = new DataView(header);
   if (view.getUint8(0) !== MSG_RGBA_HEADER || view.getUint16(2, true) !== 1 ||
       view.getUint8(20) !== RectFormat.Rgba) return null;
+  const flags=view.getUint8(1);
+  const suffix=(flags & 1 ? 8 : 0)+(flags & 2 ? 4 : 0);
+  if(header.byteLength !== HEADER_LEN+RECT_HEADER_LEN+suffix) return null;
   const w = view.getUint16(16, true);
   const h = view.getUint16(18, true);
   const expected = view.getUint32(22, true);
@@ -105,6 +111,8 @@ export function bindDetachedRgba(header: ArrayBuffer, pixels: ArrayBuffer): Fram
     damageW: view.getUint16(8, true),
     damageH: view.getUint16(10, true),
     rects: [{
+      capturedMs: (flags & 1) !== 0 ? Number(view.getBigUint64(26, true)) : undefined,
+      presentationToken: flags & 2 ? view.getUint32(26+(flags & 1 ? 8 : 0),true) : undefined,
       x: view.getUint16(12, true), y: view.getUint16(14, true),
       w, h, format: RectFormat.Rgba, payload: new Uint8Array(pixels), srcX: 0, srcY: 0,
     }],
@@ -219,6 +227,11 @@ export function parseFrameMessage(buffer: ArrayBuffer): FrameMessage | null {
       h264Key,
     });
     off += payloadLen;
+  }
+  const flags=dv.getUint8(1);
+  if (msg.rects.length) {
+    if (flags & 1 && off+8 <= buffer.byteLength) {msg.rects[0].capturedMs=Number(dv.getBigUint64(off,true));off+=8;}
+    if (flags & 2 && off+4 === buffer.byteLength) msg.rects[0].presentationToken=dv.getUint32(off,true);
   }
   return msg;
 }

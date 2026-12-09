@@ -1593,6 +1593,7 @@ lookup key, not a secret, and is rate limited server side.
 | Command | JS call | Returns |
 |---|---|---|
 | `trace_enabled` | `invoke("trace_enabled")` | `boolean` |
+| `boundary_frame_presented` | `invoke("boundary_frame_presented", { sessionId, token })` | `void` |
 | `trace_marks` | `invoke("trace_marks", { marks })` | `void` |
 | `set_always_refresh` | `invoke("set_always_refresh", { sessionId, enabled })` | `void` |
 | `set_prefer_scancodes` | `invoke("set_prefer_scancodes", { sessionId, prefer })` | `void` |

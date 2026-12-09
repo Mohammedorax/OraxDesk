@@ -434,7 +434,7 @@ export function coalesceByDamage<T extends PruneRect>(
     for (let i = 0; i < rects.length; i++) {
       const r = rects[i];
       const droppable =
-        (r.format === RectFormat.Rgba || r.format === RectFormat.Jpeg) && r.w > 0 && r.h > 0;
+        (r.format === RectFormat.Rgba || r.format === RectFormat.Jpeg || r.format === RectFormat.Png) && r.w > 0 && r.h > 0;
       if (!droppable) continue;
       // Wholly inside a region a newer update painted: stale, and safe to go.
       // Inside a newer update's BOUNDING BOX: stale only if the newer update
@@ -514,7 +514,7 @@ export function pruneUpdates<T extends PruneRect>(
       // Anything else unknown to the apply switch paints nothing, so it
       // neither covers a rect below it nor is worth dropping.
       const paints =
-        (r.format === RectFormat.Rgba || r.format === RectFormat.Jpeg) && r.w > 0 && r.h > 0;
+        (r.format === RectFormat.Rgba || r.format === RectFormat.Jpeg || r.format === RectFormat.Png) && r.w > 0 && r.h > 0;
       if (!paints) continue;
       if ((collapse && u !== newest) || isCovered(r, covers)) {
         keep[u][i] = false;
@@ -644,6 +644,8 @@ export class WebGLRenderer {
   private h264Failed = false;
 
   onFirstFrame: (() => void) | null = null;
+  onPresented: ((token: number) => void) | null = null;
+  private tokenForDraw?: number;
 
 
   /**
@@ -664,6 +666,7 @@ export class WebGLRenderer {
   onNotice: ((message: string) => void) | null = null;
   private notices = new Set<string>();
   private sawFrame = false;
+  private captureForDraw?: number;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -751,6 +754,7 @@ export class WebGLRenderer {
     this.fbHeight = height;
     this.generation++;
     this.sawFrame = false;
+    this.tokenForDraw = undefined;
     // A monitor rect cut from the old geometry means nothing in the new one.
     this.clearViewRect();
     // Every decoder's target geometry just became meaningless.
@@ -902,8 +906,8 @@ export class WebGLRenderer {
         // ordered apply below awaits them in place so uploads still land in
         // protocol order.
         const decodes: (Promise<ImageBitmap> | null)[] = batch.map((r) => {
-          if (r.format !== RectFormat.Jpeg) return null;
-          const d = this.decodeJpeg(r.payload);
+          if (r.format !== RectFormat.Jpeg && r.format !== RectFormat.Png) return null;
+          const d = this.decodeBitmap(r.payload, r.format);
           // Caught here so a later rect's decode failure is not an unhandled
           // rejection while an earlier one is still being awaited; the await in
           // the apply loop still throws and is handled there.
@@ -959,7 +963,8 @@ export class WebGLRenderer {
             gl.texSubImage2D(gl.TEXTURE_2D, 0, r.x, r.y, r.w, r.h, gl.RGBA, gl.UNSIGNED_BYTE, r.payload);
           }
           break;
-        case RectFormat.Jpeg: {
+        case RectFormat.Jpeg:
+        case RectFormat.Png: {
           const p = pending[i];
           if (!p) break;
           let bmp: ImageBitmap | null = null;
@@ -997,16 +1002,19 @@ export class WebGLRenderer {
           break; // unknown format: skip gracefully
       }
     }
+    this.captureForDraw = rects[0]?.capturedMs;
+    this.tokenForDraw = rects[0]?.presentationToken;
     if (!this.sawFrame) {
       this.sawFrame = true;
       this.onFirstFrame?.();
     }
     traceMark("frame_applied", rects.length);
     this.markDirty();
+    if (!this.running) this.acknowledgePresentation();
   }
 
   /**
-   * Start a JPEG decode. `bytes` is a view into the IPC buffer (recycled as
+   * Start a PNG or JPEG decode. `bytes` is a view into the IPC buffer (recycled as
    * soon as this call returns), but that's safe without an explicit copy:
    * the Blob constructor copies the bytes it's given synchronously, and it
    * respects the view's offset/length rather than the whole backing buffer.
@@ -1015,10 +1023,10 @@ export class WebGLRenderer {
    * default colour management pass, which is both slower and can shift JPEG
    * rect colours slightly versus the untouched RGBA rects next to them.
    */
-  private decodeJpeg(bytes: Uint8Array): Promise<ImageBitmap> {
+  private decodeBitmap(bytes: Uint8Array, format: RectFormat): Promise<ImageBitmap> {
     // The view is always backed by a plain ArrayBuffer (the IPC message
     // buffer); only the TS lib's generic ArrayBufferLike typing needs telling.
-    const blob = new Blob([bytes as Uint8Array<ArrayBuffer>], { type: "image/jpeg" });
+    const blob = new Blob([bytes as Uint8Array<ArrayBuffer>], { type: format === RectFormat.Png ? "image/png" : "image/jpeg" });
     return createImageBitmap(blob, { colorSpaceConversion: "none", premultiplyAlpha: "none" });
   }
 
@@ -1549,10 +1557,17 @@ export class WebGLRenderer {
   stop(): void {
     this.running = false;
     cancelAnimationFrame(this.rafId);
+    this.acknowledgePresentation();
   }
 
   markDirty(): void {
     this.dirty = true;
+  }
+
+  private acknowledgePresentation(): void {
+    const token = this.tokenForDraw;
+    this.tokenForDraw = undefined;
+    if (token !== undefined) this.onPresented?.(token);
   }
 
   private draw(): void {
@@ -1585,6 +1600,15 @@ export class WebGLRenderer {
       (v.h * t.scaleY) / H,
     );
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    if (this.captureForDraw !== undefined) {
+      // Epoch clocks must be synchronized for this one-way estimate.
+      const age = performance.timeOrigin + performance.now() - this.captureForDraw;
+      if (age >= 0 && age < 60_000) traceMark("capture_to_draw_ms", Math.round(age));
+      this.captureForDraw = undefined;
+    }
+
+    this.acknowledgePresentation();
 
     // cursor sprite, scaled with content
     if (this.cursorEnabled && this.cursorHasShape && this.cursorW > 0) {

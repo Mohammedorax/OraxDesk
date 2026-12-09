@@ -29,7 +29,7 @@ rect, then presents **once** per message (never per rect).
 ```
 header (12 bytes):
   [u8  msg_type = 1]
-  [u8  reserved  = 0]
+  [u8  flags, bit 0 = capture timestamp appended]
   [u16 rect_count]
   [u16 damage_x]  [u16 damage_y]  [u16 damage_w]  [u16 damage_h]
 
@@ -43,6 +43,39 @@ then rect_count rects, each:
 
 `damage_*` is the union bounding box of all rects in this update (may be
 0,0,0,0 when rect_count is 0).
+
+With protocol tracing enabled, a Boundary frame may carry a trailing u64
+capture time in Unix milliseconds. Bit 0 of header byte 1 indicates the
+timestamp. For detached RGBA (type 5), it follows the descriptor, before
+the separate pixel message. The pixel length always counts pixel data only.
+
+Starting the viewer with `DVV_TRACE_PROTOCOL=1` records
+`capture_to_draw_ms` after WebGL submits the main framebuffer draw.
+Only a newly drawn frame produces a sample. This measures to draw
+submission, before compositor and panel latency. Cross-device measurements
+include the difference between the two system clocks. Use a same-host
+loopback session or independently synchronized clocks when comparing runs.
+
+Boundary presentation also uses bit 1 of header byte 1 for a trailing
+u32 presentation token. When both flags are set, the u64 capture time
+precedes the token. Detached descriptors can therefore be 26, 30, 34,
+or 38 bytes long. RGBA payload length always counts pixels only.
+
+The Boundary presenter permits one framebuffer update in the IPC channel
+and retains the latest complete screen while waiting. After drawing
+the framebuffer or updating a hidden view's texture, the owning viewer invokes `boundary_frame_presented`
+with its token. The presenter compares the retained screen against the last acknowledged
+screen and submits a small changed region where possible. This reference
+advances only when the viewer confirms drawing the matching token. A new
+viewer, resize or reconnection starts with a complete screen. A final
+static update is delivered by that acknowledgment. Resize, reconnect and
+viewer adoption invalidate the old credit. Other protocols retain their
+existing presentation behavior.
+
+Flat Boundary screens may use format 4, a lossless PNG payload with the
+same rectangle geometry and payload length fields as other image formats.
+The webview decodes the PNG with color-space conversion and alpha
+premultiplication disabled before uploading it to the framebuffer texture.
 
 ### Rect formats
 

@@ -98,6 +98,7 @@ pub const MSG_RGBA_HEADER: u8 = 5;
 
 pub const FMT_RGBA: u8 = 0;
 pub const FMT_JPEG: u8 = 1;
+pub const FMT_PNG: u8 = 4;
 pub const FMT_COPY_RECT: u8 = 2;
 pub const FMT_H264: u8 = 3;
 
@@ -231,6 +232,24 @@ fn write_rect_bounds(out: &mut Vec<u8>, bounds: &Rect) {
     out.extend_from_slice(&bounds.y.to_le_bytes());
     out.extend_from_slice(&bounds.width.to_le_bytes());
     out.extend_from_slice(&bounds.height.to_le_bytes());
+}
+
+/// Send one losslessly encoded screen using the framebuffer channel.
+pub fn send_png_frame<E>(
+    rect: &Rect,
+    damage: &Rect,
+    png: &[u8],
+    mut send: impl FnMut(Vec<u8>) -> Result<(), E>,
+) -> Result<usize, E> {
+    let mut bytes = Vec::with_capacity(FRAME_HEADER_LEN + RECT_HEADER_LEN + png.len());
+    write_frame_header(&mut bytes, MSG_FRAME, 1, damage);
+    write_rect_bounds(&mut bytes, rect);
+    bytes.extend_from_slice(&[FMT_PNG, 0]);
+    bytes.extend_from_slice(&(png.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(png);
+    let len = bytes.len();
+    send(bytes)?;
+    Ok(len)
 }
 
 /// Send a single large, exclusively owned RGBA rect as a descriptor followed

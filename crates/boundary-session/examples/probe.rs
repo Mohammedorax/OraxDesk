@@ -17,6 +17,7 @@ struct Fake;
 impl Desktop for Fake {
     fn capture(&mut self) -> anyhow::Result<Frame> {
         Ok(Frame {
+            captured_ms: None,
             width: 64,
             height: 48,
             rgba: vec![128; 64 * 48 * 4],

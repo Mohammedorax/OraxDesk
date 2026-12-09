@@ -794,7 +794,7 @@ async fn a_bitmap_update_is_decoded_and_emitted_as_a_dirty_rect() {
     let frame = events
         .iter()
         .find_map(|e| match e {
-            SessionEvent::FramebufferUpdate { rects, damage } => Some((rects, damage)),
+            SessionEvent::FramebufferUpdate { rects, damage, .. } => Some((rects, damage)),
             _ => None,
         })
         .unwrap_or_else(|| panic!("a framebuffer update: {events:?}"));
@@ -1251,7 +1251,7 @@ async fn an_egfx_frame_is_decoded_and_emitted_at_its_mapped_origin() {
     let (rects, damage) = events
         .iter()
         .find_map(|e| match e {
-            SessionEvent::FramebufferUpdate { rects, damage } => Some((rects, damage)),
+            SessionEvent::FramebufferUpdate { rects, damage, .. } => Some((rects, damage)),
             _ => None,
         })
         .unwrap_or_else(|| panic!("a framebuffer update: {events:?}"));

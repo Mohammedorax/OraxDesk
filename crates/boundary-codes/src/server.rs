@@ -271,6 +271,7 @@ mod tests {
         fn capture(&mut self) -> anyhow::Result<Frame> {
             self.store.fetch_add(1, Ordering::SeqCst);
             Ok(Frame {
+                captured_ms: None,
                 width: 1,
                 height: 1,
                 rgba: vec![1, 2, 3, 255],

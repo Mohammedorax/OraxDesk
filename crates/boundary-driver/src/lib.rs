@@ -759,6 +759,7 @@ async fn present_frame(
     emit(
         events,
         SessionEvent::FramebufferUpdate {
+            captured_ms: frame.captured_ms,
             rects: vec![DecodedRect {
                 rect,
                 payload: RectPayload::Rgba(frame.rgba.clone().into()),

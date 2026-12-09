@@ -1327,7 +1327,11 @@ impl RunLoop {
             let rect_count = rects.len();
             self.emit_serving_input(
                 events,
-                SessionEvent::FramebufferUpdate { rects, damage },
+                SessionEvent::FramebufferUpdate {
+                    rects,
+                    damage,
+                    captured_ms: None,
+                },
                 commands,
                 settings,
             )

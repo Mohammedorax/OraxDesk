@@ -87,7 +87,7 @@ async fn main() {
                 fb_h = height as u32;
                 println!("desktop {width}x{height}");
             }
-            SessionEvent::FramebufferUpdate { rects, damage } => {
+            SessionEvent::FramebufferUpdate { rects, damage, .. } => {
                 updates += 1;
                 let px: u64 = rects.iter().map(|r| r.rect.area() as u64).sum();
                 total_px += px;

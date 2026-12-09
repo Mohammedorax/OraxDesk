@@ -561,7 +561,11 @@ fn apply_and_mask(pixels: &mut [u8], and: &[u8], w: u16, h: u16) {
 #[must_use]
 pub fn framebuffer_update(rects: Vec<DecodedRect>) -> SessionEvent {
     let damage = union(&rects);
-    SessionEvent::FramebufferUpdate { rects, damage }
+    SessionEvent::FramebufferUpdate {
+        rects,
+        damage,
+        captured_ms: None,
+    }
 }
 
 /// The pixels of a decoded rectangle, for a caller that wants to assert on

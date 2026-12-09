@@ -1139,6 +1139,7 @@ mod tests {
         impl Desktop for Screen {
             fn capture(&mut self) -> Result<Frame> {
                 Ok(Frame {
+                    captured_ms: None,
                     width: 1,
                     height: 1,
                     rgba: vec![0; 4],

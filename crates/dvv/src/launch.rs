@@ -22,13 +22,11 @@ use std::process::{Command, Stdio};
 #[cfg(target_os = "macos")]
 const BUNDLE_ID: &str = "com.deskvncviewer.desktop";
 
-/// The application's executable name on Windows and Linux.
-#[cfg(not(target_os = "macos"))]
-const APP_FILE: &str = if cfg!(windows) {
-    "deskvncviewer.exe"
-} else {
-    "deskvncviewer"
-};
+/// Packaged Windows name, followed by the previous release and local Cargo builds.
+#[cfg(windows)]
+const APP_FILES: &[&str] = &["OraxDesk.exe", "deskvncviewer.exe"];
+#[cfg(all(not(windows), not(target_os = "macos")))]
+const APP_FILES: &[&str] = &["deskvncviewer"];
 
 /// Start OraxDesk. `true` when something was started; whether its plane
 /// comes up is the caller's to wait for.
@@ -92,25 +90,26 @@ fn candidates() -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = recorded().into_iter().collect();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            out.push(dir.join(APP_FILE));
+            out.extend(APP_FILES.iter().map(|name| dir.join(name)));
         }
         // A symlink to the installed `dvv`, as on Linux and macOS.
         if let Some(dir) = exe.canonicalize().ok().as_deref().and_then(Path::parent) {
-            out.push(dir.join(APP_FILE));
+            out.extend(APP_FILES.iter().map(|name| dir.join(name)));
         }
     }
     #[cfg(windows)]
     for var in ["LOCALAPPDATA", "ProgramFiles", "ProgramW6432"] {
         if let Some(base) = std::env::var_os(var) {
-            out.push(PathBuf::from(base).join("OraxDesk").join(APP_FILE));
+            let dir = PathBuf::from(base).join("OraxDesk");
+            out.extend(APP_FILES.iter().map(|name| dir.join(name)));
         }
     }
     #[cfg(not(windows))]
     {
         if let Some(paths) = std::env::var_os("PATH") {
-            out.extend(std::env::split_paths(&paths).map(|dir| dir.join(APP_FILE)));
+            out.extend(std::env::split_paths(&paths).map(|dir| dir.join(APP_FILES[0])));
         }
-        out.push(PathBuf::from("/usr/bin").join(APP_FILE));
+        out.push(PathBuf::from("/usr/bin").join(APP_FILES[0]));
     }
     out
 }

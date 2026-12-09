@@ -171,7 +171,7 @@ async fn main() {
                     s.jpeg_quality
                 );
             }
-            SessionEvent::FramebufferUpdate { rects, damage } => {
+            SessionEvent::FramebufferUpdate { rects, damage, .. } => {
                 if slow_ms > 0 {
                     // Block the consumer, exactly as a busy main thread would.
                     std::thread::sleep(Duration::from_millis(slow_ms));

@@ -19,6 +19,7 @@ struct Fake(PathBuf);
 impl Desktop for Fake {
     fn capture(&mut self) -> anyhow::Result<Frame> {
         Ok(Frame {
+            captured_ms: None,
             width: 4,
             height: 4,
             rgba: vec![9; 64],

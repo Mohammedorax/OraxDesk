@@ -99,6 +99,7 @@ pub enum SessionEvent {
     StateChanged(SessionState),
     /// A coalesced framebuffer update. The renderer presents once per event.
     FramebufferUpdate {
+        captured_ms: Option<u64>,
         rects: Vec<DecodedRect>,
         damage: Rect,
     },

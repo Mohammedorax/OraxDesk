@@ -16,6 +16,7 @@ struct Fake(Arc<AtomicUsize>);
 impl Desktop for Fake {
     fn capture(&mut self) -> anyhow::Result<Frame> {
         Ok(Frame {
+            captured_ms: None,
             width: 2,
             height: 2,
             rgba: [220, 128, 40, 255].repeat(4),

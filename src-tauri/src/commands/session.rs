@@ -714,7 +714,12 @@ fn prepare_session_event(
     event: SessionEvent,
     last_presented: &mut Option<Instant>,
 ) -> Option<SessionEvent> {
-    let SessionEvent::FramebufferUpdate { rects, damage } = event else {
+    let SessionEvent::FramebufferUpdate {
+        rects,
+        damage,
+        captured_ms,
+    } = event
+    else {
         return Some(event);
     };
     let state = app.try_state::<AppState>();
@@ -739,7 +744,11 @@ fn prepare_session_event(
     }
     if present {
         *last_presented = Some(now);
-        Some(SessionEvent::FramebufferUpdate { rects, damage })
+        Some(SessionEvent::FramebufferUpdate {
+            rects,
+            damage,
+            captured_ms,
+        })
     } else {
         None
     }
@@ -835,6 +844,7 @@ mod event_budget_tests {
 
     fn frame() -> SessionEvent {
         SessionEvent::FramebufferUpdate {
+            captured_ms: None,
             rects: vec![DecodedRect {
                 rect: Rect::new(0, 0, 1, 1),
                 payload: RectPayload::Rgba(bytes::Bytes::from_static(&[0; 4])),
@@ -1145,42 +1155,26 @@ fn forward_events(
                 SessionEvent::StateChanged(SessionState::Disconnected { .. })
             );
             match event {
-                SessionEvent::FramebufferUpdate { rects, damage } => {
-                    // `bound_session_events` already decoded JPEG and fed every
-                    // update to the agent before applying the webview byte budget.
-                    // What arrives here is only the person's presentation stream.
-                    // Sent straight through, deliberately.
-                    //
-                    // This used to go through a credit scheme: hold at most a
-                    // couple of frames until the webview acknowledged one, and
-                    // accumulate whatever arrived while waiting. Measured
-                    // against a real server pushing 13 MB/s it was much worse
-                    // than the queue it replaced. The webview only has to be
-                    // slightly slower than the server for the accumulator to
-                    // fill, and on overflow it asked the server for a full
-                    // screen repaint, which is a BIGGER frame, which starved
-                    // the credit again. That loop ran every few seconds and
-                    // pinned the session at 13 MB/s and 68 percent duty cycle
-                    // while the picture sat still.
-                    //
-                    // The lesson is that the place to shed work is the place
-                    // that does the work. The renderer bounds its own queue and
-                    // prunes rects a later rect repaints, which cannot feed
-                    // back into the protocol and so cannot storm. Flow control
-                    // here, at a hop that can ask the server for more data, was
-                    // the mistake.
-                    // A failed send here is not back-pressure: it means the
-                    // webview that opened this channel is gone (Tauri evaluates
-                    // into the invoking webview, and an eval that cannot land
-                    // has no reader left). Saturation still sheds frames via
-                    // the renderer's own queue and must NOT set this flag.
-                    // Once the webview is gone every later send fails too, so
-                    // stop encoding for it — while the decode and the agent
-                    // feed above keep running, because the agent plane is not
-                    // the webview and must not stop perceiving.
+                SessionEvent::FramebufferUpdate {
+                    rects,
+                    damage,
+                    captured_ms,
+                } => {
                     let mut view = view.lock();
+                    if endpoint.protocol == ProtocolKind::Boundary {
+                        let time = captured_ms.filter(|_| protocol_trace_enabled());
+                        if let Err(error) = view.submit_boundary(rects, damage, time) {
+                            tracing::warn!(%error, "Boundary presentation channel closed");
+                        }
+                        continue;
+                    }
                     if !view.frame_channel_dead {
-                        match framing::send_frame(rects, &damage, |bytes| {
+                        let mut stamp = captured_ms.filter(|_| protocol_trace_enabled());
+                        match framing::send_frame(rects, &damage, |mut bytes| {
+                            if let Some(time) = stamp.take() {
+                                bytes[1] = 1;
+                                bytes.extend_from_slice(&time.to_le_bytes());
+                            }
                             view.channel.send(InvokeResponseBody::Raw(bytes))
                         }) {
                             Err(e) => {
@@ -2706,8 +2700,9 @@ pub fn trace_marks(marks: Vec<TraceMark>) {
         return;
     }
     for m in marks {
-        let secs = (m.at / 1000.0).floor() as i64;
-        let millis = (m.at - secs as f64 * 1000.0).round() as u32;
+        let total_ms = m.at.round() as i64;
+        let secs = total_ms.div_euclid(1000);
+        let millis = total_ms.rem_euclid(1000) as u32;
         let day = secs.rem_euclid(86_400);
         let t = format!(
             "{:02}:{:02}:{:02}.{:03}",
@@ -4408,4 +4403,24 @@ mod credential_keeping_tests {
         prefill_typed_username(ProtocolKind::Vnc, &mut blank, Some("  ".into()));
         assert_eq!(blank.username, None);
     }
+}
+
+#[tauri::command]
+pub fn boundary_frame_presented(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    session_id: String,
+    token: u32,
+) -> Result<(), String> {
+    let sessions = state.sessions.lock();
+    let entry = sessions
+        .get(&session_id)
+        .filter(|entry| entry.window_label == window.label())
+        .ok_or("session is no longer available")?;
+    let view = entry.view.as_ref().ok_or("session has no viewer")?;
+    let result = view
+        .lock()
+        .boundary_presented(token)
+        .map_err(|error| error.to_string());
+    result
 }

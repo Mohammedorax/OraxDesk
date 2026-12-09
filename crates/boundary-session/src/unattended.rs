@@ -480,6 +480,7 @@ where
             password,
             tools,
             jpeg,
+            regions,
             separate_grants,
         } = message
         else {
@@ -613,7 +614,7 @@ where
             let result = tokio::select! {
                 _ = stop.cancelled() => Ok(()),
                 _ = ended.cancelled() => Ok(()),
-                result = session::serve(&mut worker, &connection, send, recv, peer, control, tools, jpeg, separate_grants, move || desktop()) => result,
+                result = session::serve(&mut worker, &connection, send, recv, peer, control, tools, jpeg, regions, separate_grants, move || desktop()) => result,
             };
             connection.close(0u8.into(), b"Session ended");
             drop(seat);
@@ -991,6 +992,7 @@ async fn run_connect(
             password,
             tools,
             jpeg: true,
+            regions: true,
             separate_grants: tools,
         },
     )

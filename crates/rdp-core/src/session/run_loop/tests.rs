@@ -291,7 +291,7 @@ fn a_fast_path_bitmap_update_becomes_a_framebuffer_update() {
     assert!(reply.is_none());
     assert_eq!(events.len(), 1);
     match &events[0] {
-        SessionEvent::FramebufferUpdate { rects, damage } => {
+        SessionEvent::FramebufferUpdate { rects, damage, .. } => {
             assert_eq!(rects.len(), 1);
             assert_eq!(rects[0].rect, remote_core::Rect::new(2, 4, 2, 2));
             assert_eq!(*damage, remote_core::Rect::new(2, 4, 2, 2));

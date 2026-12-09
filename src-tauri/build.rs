@@ -474,6 +474,7 @@ fn main() {
             "send_input",
             "trace_enabled",
             "trace_marks",
+            "boundary_frame_presented",
             "set_quality",
             "request_resize",
             "refresh_session",

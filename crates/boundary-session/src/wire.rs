@@ -176,6 +176,8 @@ pub enum Message {
         #[serde(default)]
         jpeg: bool,
         #[serde(default)]
+        regions: bool,
+        #[serde(default)]
         separate_grants: bool,
     },
     Granted {
@@ -221,6 +223,8 @@ pub enum Message {
         #[serde(default)]
         jpeg: bool,
         #[serde(default)]
+        regions: bool,
+        #[serde(default)]
         separate_grants: bool,
     },
     /// Sent during an attended session when the person being helped chooses
@@ -265,7 +269,10 @@ pub async fn read<T: DeserializeOwned>(stream: &mut RecvStream) -> Result<T> {
 }
 /// The helper's name, whether it can send commands and file requests, and
 /// whether it takes JPEG screens.
-pub fn validate_hello(message: Message, invite: &Invitation) -> Result<(String, bool, bool, bool)> {
+pub fn validate_hello(
+    message: Message,
+    invite: &Invitation,
+) -> Result<(String, bool, bool, bool, bool)> {
     use subtle::ConstantTimeEq;
     if let Message::Hello {
         version,
@@ -273,6 +280,7 @@ pub fn validate_hello(message: Message, invite: &Invitation) -> Result<(String, 
         name,
         tools,
         jpeg,
+        regions,
         separate_grants,
     } = message
     {
@@ -287,7 +295,7 @@ pub fn validate_hello(message: Message, invite: &Invitation) -> Result<(String, 
             !name.trim().is_empty() && name.len() <= 80 && !name.chars().any(char::is_control),
             "Invalid helper name"
         );
-        Ok((name, tools, jpeg, separate_grants))
+        Ok((name, tools, jpeg, regions, separate_grants))
     } else {
         bail!("Expected session handshake")
     }

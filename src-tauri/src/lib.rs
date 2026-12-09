@@ -612,6 +612,7 @@ pub fn run() {
             commands::session::send_input,
             commands::session::trace_enabled,
             commands::session::trace_marks,
+            commands::session::boundary_frame_presented,
             commands::session::set_quality,
             commands::session::request_resize,
             commands::session::refresh_session,

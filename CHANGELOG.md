@@ -8,6 +8,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 For releases below 1.0, minor releases could contain breaking changes
 to stored data and to the IPC contract between the Rust core and the frontend.
 
+## 1.3.5 — 2026-12-10
+
+- Keep mouse and keyboard input responsive while screen capture and compression run independently.
+- Send changed screen regions with lossless text detail and bound pending frames to prevent an accumulating display delay.
+- Improve high-quality frame pacing and retain screen updates when switching session tabs.
+- Measure capture-to-draw latency and repair Windows executable discovery and startup migration for the OraxDesk name.
+- Verified with local synthetic Arabic motion scenes and focused tests. Two-device Internet acceptance remains pending.
+
 ## 1.3.4 — 2026-12-06
 
 - Hide the Windows menu bar at startup and reveal it by pressing Alt on its own.

@@ -132,7 +132,7 @@ impl Events {
         within: Duration,
     ) -> (Vec<vnc_core::types::DecodedRect>, vnc_core::types::Rect) {
         self.wait(within, "SessionEvent::FramebufferUpdate", |ev| match ev {
-            SessionEvent::FramebufferUpdate { rects, damage } => Some((rects.clone(), *damage)),
+            SessionEvent::FramebufferUpdate { rects, damage, .. } => Some((rects.clone(), *damage)),
             _ => None,
         })
         .await
@@ -181,7 +181,7 @@ impl Events {
             .iter()
             .map(|e| match e {
                 SessionEvent::StateChanged(s) => format!("State({s:?})"),
-                SessionEvent::FramebufferUpdate { rects, damage } => {
+                SessionEvent::FramebufferUpdate { rects, damage, .. } => {
                     format!("Fb({} rects, damage {damage:?})", rects.len())
                 }
                 SessionEvent::DesktopResize { width, height } => {

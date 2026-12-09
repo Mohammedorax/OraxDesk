@@ -614,6 +614,7 @@ function SessionView({
     let renderer: WebGLRenderer;
     try {
       renderer = new WebGLRenderer(canvas);
+      renderer.onPresented = session.acknowledgeFrame;
     } catch (err) {
       console.error(err);
       return;
@@ -622,15 +623,8 @@ function SessionView({
     // The pointer preference was read before this renderer existed; see the
     // effect that owns `showRemoteCursorRef`.
     renderer.setCursorVisible(showRemoteCursorRef.current);
-    // Deliberately NOT acking frames back to the shell any more.
-    //
-    // There was a credit scheme here: the shell held frames until the webview
-    // said it had applied one. Measured against a real server it was worse
-    // than no flow control at all, and the ack itself was a full IPC round
-    // trip per frame, competing with the user's own pointer and key events for
-    // the same transport. Staleness is bounded inside the renderer instead,
-    // where the work actually happens and where shedding cannot ask the server
-    // for more data.
+    // Boundary updates are acknowledged after drawing. Hidden views acknowledge
+    // texture uploads, keeping their cached picture and previews current.
     renderer.start();
 
     const input = new SessionInput(canvas, {

@@ -17,6 +17,7 @@ struct Still;
 impl Desktop for Still {
     fn capture(&mut self) -> anyhow::Result<Frame> {
         Ok(Frame {
+            captured_ms: None,
             width: 2,
             height: 2,
             rgba: vec![9; 16],

@@ -188,6 +188,7 @@ export interface SessionApi {
   /** Re-fetch the whole screen every second (manual staleness override). */
   setAlwaysRefresh: (enabled: boolean) => void;
   refreshScreen: () => void;
+  acknowledgeFrame: (token: number) => void;
   requestResize: (width: number, height: number) => void;
   sendClipboard: (text: string) => Promise<void>;
   releaseAllKeys: () => void;
@@ -414,6 +415,7 @@ export function useSession(
 
   useEffect(() => {
     let cancelled = false;
+    let permissionRevision = 0;
     let unlisten: (() => void) | undefined;
     /**
      * True from the moment `connect_session` is invoked until it answers.
@@ -488,7 +490,7 @@ export function useSession(
       }
       switch (messageType(data)) {
         case MSG_RGBA_HEADER:
-          if (data.byteLength === 26) pendingRgba = data;
+          if ([26,30,34,38].includes(data.byteLength)) pendingRgba = data;
           break;
         case MSG_FRAMEBUFFER: {
           traceMark("frame_rx", data.byteLength);
@@ -553,6 +555,8 @@ export function useSession(
           if (next.state === "connecting" || next.state === "reconnecting" || next.state === "disconnected") {
             setConnectionQuality(null);
             setStats(null);
+            permissionRevision++;
+            if (params.protocol === "boundary") setBoundaryControl(false);
             setBoundaryFiles(false);
             setBoundaryClipboard(false);
             setBoundaryAudio(false);
@@ -571,6 +575,7 @@ export function useSession(
           bridgeRef.current.onDesktopResize(ev.width, ev.height);
           break;
         case "boundary-control":
+          permissionRevision++;
           setBoundaryControl(ev.control);
           setBoundaryFiles(ev.files);
           setBoundaryClipboard(ev.clipboard);
@@ -802,12 +807,13 @@ export function useSession(
         // The same safety net for Boundary's permission: it is announced once,
         // and a window that missed it would stay view only for good.
         if (params.protocol === "boundary") {
+          const snapshotRevision = permissionRevision;
           const permission = await safeInvoke<{ control: boolean; files: boolean; clipboard: boolean; audio: boolean } | null>(
             "boundary_permission",
             { sessionId: sessionIdRef.current },
             null,
           );
-          if (!cancelled && permission) {
+          if (!cancelled && permission && snapshotRevision === permissionRevision) {
             setBoundaryControl(permission.control);
             setBoundaryFiles(permission.files);
             setBoundaryClipboard(permission.clipboard);
@@ -1040,6 +1046,10 @@ export function useSession(
     await safeInvoke("set_session_presentation", { sessionId: sid(), visible }, null);
   }, []);
 
+  const acknowledgeFrame = useCallback((token: number): void => {
+    void safeInvoke("boundary_frame_presented", {sessionId: sid(), token}, null);
+  }, []);
+
   const refreshScreen = useCallback((): void => {
     void safeInvoke("refresh_session", { sessionId: sid() }, null);
   }, []);
@@ -1203,7 +1213,7 @@ export function useSession(
   return {
     state, established, desktopName, boundaryControl, boundaryFiles, boundaryClipboard, boundaryAudio, audioReady, screens, stats, certPrompt, sshHostKeyPrompt, credentialRequest, lastCredentialAnswer, remoteClipboard, bellTick,
     sshAttached, sshNotice, connectionQuality, firstFrameMs, recoveryFrameMs, boundaryScreenQuality,
-    sendInput, sendTerminalInput, sendTerminalResize, disconnect, reconnectNow, setQuality, setViewOnly, setPresentationVisible, refreshScreen,
+    sendInput, sendTerminalInput, sendTerminalResize, disconnect, reconnectNow, setQuality, setViewOnly, setPresentationVisible, refreshScreen, acknowledgeFrame,
     requestResize, sendClipboard, releaseAllKeys, captureThumbnail, trustCertificate, setAlwaysRefresh,
     dismissCertPrompt, acceptSshHostKey, dismissSshHostKeyPrompt,
     submitCredentials, dismissCredentialPrompt, retryConnect,

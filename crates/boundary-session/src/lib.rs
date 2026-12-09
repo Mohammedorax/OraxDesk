@@ -92,8 +92,15 @@ use std::io::Cursor;
 const JPEG_QUALITY: u8 = 70;
 pub use wire::{Button, Grants, Input, Invitation, Key, ScreenQuality};
 
+/// Opens a separate capture source on the calling thread.
+pub type CaptureFactory = Box<dyn FnOnce() -> Result<Box<dyn Desktop>> + Send>;
+
 /// Implemented by a local platform backend, created only after consent.
 pub trait Desktop {
+    /// Open a screen source on its own thread when the backend supports it.
+    fn capture_factory(&self) -> Result<Option<CaptureFactory>> {
+        Ok(None)
+    }
     fn capture(&mut self) -> Result<Frame>;
     fn input(&mut self, input: Input) -> Result<()>;
     fn release(&mut self);
@@ -111,6 +118,7 @@ pub trait Desktop {
 }
 #[derive(Clone, Debug)]
 pub struct Frame {
+    pub captured_ms: Option<u64>,
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
@@ -130,7 +138,7 @@ impl Frame {
         image::codecs::png::PngEncoder::new_with_quality(
             &mut bytes,
             image::codecs::png::CompressionType::Fast,
-            image::codecs::png::FilterType::Adaptive,
+            image::codecs::png::FilterType::Sub,
         )
         .write_image(
             &self.rgba,
@@ -217,12 +225,69 @@ impl Frame {
         let (width, height) = (image.width(), image.height());
         let rgba = image.into_rgba8().into_raw();
         Ok(Self {
+            captured_ms: None,
             width,
             height,
             rgba,
         })
     }
 }
+/// Return a small changed rectangle suitable for lossless screen updates.
+/// Larger changes and incompatible buffers require a complete screen.
+pub fn changed_region(
+    width: u32,
+    height: u32,
+    previous: &[u8],
+    current: &[u8],
+) -> Option<(u32, u32, Frame)> {
+    dimensions(width, height).ok()?;
+    let expected = width as usize * height as usize * 4;
+    if previous.len() != expected || current.len() != expected {
+        return None;
+    }
+    let stride = width as usize * 4;
+    let (mut left, mut top, mut right, mut bottom) = (width, height, 0, 0);
+    for (y, (a, b)) in previous
+        .chunks_exact(stride)
+        .zip(current.chunks_exact(stride))
+        .enumerate()
+    {
+        if a == b {
+            continue;
+        }
+        let mut row = a.chunks_exact(4).zip(b.chunks_exact(4));
+        let x = row.position(|(a, b)| a != b)? as u32;
+        let end = row
+            .rposition(|(a, b)| a != b)
+            .map_or(x + 1, |i| x + 2 + i as u32);
+        left = left.min(x);
+        right = right.max(end);
+        top = top.min(y as u32);
+        bottom = y as u32 + 1;
+    }
+    if bottom == 0
+        || u64::from(right - left) * u64::from(bottom - top) * 2
+            >= u64::from(width) * u64::from(height)
+    {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(((right - left) * (bottom - top) * 4) as usize);
+    for y in top..bottom {
+        let start = y as usize * stride + left as usize * 4;
+        rgba.extend_from_slice(&current[start..start + (right - left) as usize * 4]);
+    }
+    Some((
+        left,
+        top,
+        Frame {
+            width: right - left,
+            height: bottom - top,
+            rgba,
+            captured_ms: None,
+        },
+    ))
+}
+
 fn dimensions(width: u32, height: u32) -> Result<()> {
     ensure!(
         width > 0
@@ -276,6 +341,7 @@ mod tests {
     #[test]
     fn frames_are_lossless_and_bounded() {
         let frame = Frame {
+            captured_ms: None,
             width: 2,
             height: 1,
             rgba: vec![12, 34, 56, 255, 7, 8, 9, 255],
@@ -286,6 +352,7 @@ mod tests {
         );
         assert!(
             Frame {
+                captured_ms: None,
                 width: u32::MAX,
                 height: 1,
                 rgba: vec![]
@@ -312,6 +379,7 @@ mod screen_tests {
             })
             .collect();
         let frame = Frame {
+            captured_ms: None,
             width,
             height,
             rgba,
