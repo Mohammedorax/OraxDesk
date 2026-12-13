@@ -97,27 +97,15 @@ try {
     nsis: pick(desktopAssets, /-setup\.exe$/i),
     msi: pick(desktopAssets, /\.msi$/i),
   };
-  // This release shipped Windows first. Keep the other installers tied to their real tag.
-  let otherAssets = desktopAssets;
-  let otherTag = rel.tag_name;
-  if (rel.tag_name === "1.4.0" && !desktopAssets.some(a => /\.(dmg|rpm|deb|AppImage)$/i.test(a.name))) {
-    const previous = await fetch(`https://api.github.com/repos/${REPO}/releases/tags/1.3.6`,
-      { headers, signal: AbortSignal.timeout(10000) });
-    if (!previous.ok) throw new Error("Cannot verify other platform downloads");
-    const stable = await previous.json();
-    if (stable.draft || stable.prerelease || stable.tag_name !== "1.3.6") throw new Error("Invalid platform release");
-    otherTag = stable.tag_name;
-    otherAssets = desktopAssetsOf(stable);
-  }
-  const macos = { dmg: pick(otherAssets, /\.dmg$/i) };
-  const linux = linuxPackages(otherAssets);
+  const macos = { dmg: pick(desktopAssets, /\.dmg$/i) };
+  const linux = linuxPackages(desktopAssets);
   const required = [windows.nsis, windows.msi, macos.dmg, ...Object.values(linux)];
   if (required.some((asset) => !asset)) {
     throw new Error(`Release ${rel.tag_name} has an incomplete set of installers`);
   }
   if (process.env.GITHUB_ACTIONS === "true") {
-    await Promise.all(required.map(async ({ name }, index) => {
-      const url = `https://github.com/${REPO}/releases/download/${encodeURIComponent(index < 2 ? rel.tag_name : otherTag)}/${encodeURIComponent(name)}`;
+    await Promise.all(required.map(async ({ name }) => {
+      const url = `https://github.com/${REPO}/releases/download/${encodeURIComponent(rel.tag_name)}/${encodeURIComponent(name)}`;
       const response = await fetch(url, { method: "HEAD", signal: AbortSignal.timeout(15_000) });
       if (!response.ok) throw new Error(`Download ${name} returned HTTP ${response.status}`);
     }));
@@ -133,7 +121,6 @@ try {
     source: `https://github.com/${REPO}/archive/refs/heads/main.zip`,
     ...previews,
     checksums: pick(assets, /^SHA256SUMS\.txt$/i),
-    otherTag,
     platforms: { windows, macos, linux },
   };
 

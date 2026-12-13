@@ -80,7 +80,6 @@ export interface Dict {
     kicker: string;
     title: string;
     sub: string;
-    otherLabel: string;
     missingNote: string;
     previewLabel: string;
     pageLabel: string;
@@ -107,7 +106,6 @@ export interface Dict {
 /* ------------------------------------------------------------------ */
 
 const RELEASE_VERSION = releases.version;
-const otherTag = releases.otherTag ?? releases.tag;
 
 /* Public assets are served under the Pages project path. next/image with
    unoptimized:true does not add basePath to raw src strings, so the site
@@ -171,7 +169,7 @@ const windowsAssets = assetLinks(releases.platforms.windows, [
 ]);
 const macosAssets = assetLinks(releases.platforms.macos, [
   { key: "dmg", label: "macOS · dmg (universal)" },
-], otherTag);
+], releases.tag);
 function previewLink(preview: { version: string; tag: string } | null | undefined) {
   if (!preview) return undefined;
   return {
@@ -185,7 +183,7 @@ const linuxAssets = assetLinks(linuxPreview?.packages ?? releases.platforms.linu
   { key: "deb", label: "Linux · deb" },
   { key: "rpm", label: "Linux · rpm" },
   { key: "appImage", label: "Linux · AppImage" },
-], linuxPreview?.tag ?? otherTag);
+], linuxPreview?.tag ?? releases.tag);
 
 const ar: Dict = {
   brand: "أوراكس ديسك",
@@ -194,7 +192,7 @@ const ar: Dict = {
   whatsNew: {
     title: "ما الجديد؟",
     version: RELEASE_VERSION,
-    items: ["انسخ رقم الجهاز بنقرة واتصل بأجهزتك المفضلة من لوحة التحكم.","تصفّح الجلسات والإعدادات ومركز المساعدة بتصميم موحّد.","ينزّل ويندوز التحديثات اللاحقة تلقائيًا داخل التطبيق ويطلب موافقتك قبل التثبيت."],
+    items: ["انسخ رقم الجهاز بنقرة واتصل بأجهزتك المفضلة من لوحة التحكم.","تصفّح الجلسات والإعدادات ومركز المساعدة بتصميم موحّد.","ينزّل التطبيق التحديثات المتوافقة تلقائيًا ويتحقق من توقيعها قبل طلب موافقتك على التثبيت."],
   },
   installation: {
     title: "دليل التثبيت المختصر",
@@ -309,8 +307,7 @@ const ar: Dict = {
   download: {
     kicker: "التنزيل",
     title: "احصل على أوراكس ديسك.",
-    sub: `إصدار ويندوز المستقر ${RELEASE_VERSION}. اختر «أنظمة أخرى» لتنزيل حزمة نظامك.`,
-    otherLabel: "أنظمة أخرى",
+    sub: `الإصدار المستقر ${RELEASE_VERSION}. اختر الحزمة المناسبة لنظامك.`,
     previewLabel: "معاينة تجريبية",
     missingNote: "لا توجد حزمة عامة لهذا النظام في هذا الإصدار.",
     pageLabel: "صفحة الإصدارات",
@@ -322,7 +319,7 @@ const ar: Dict = {
     platforms: [
       {
         key: "windows",
-        label: "Windows",
+        label: `Windows · ${releases.tag}`,
         note: "Windows 10 أو 11 · ‏x64",
         installNote: "قد يعرض ويندوز تنبيهًا عن الناشر. راجع ملاحظات الإصدار للتأكد من حالة التوقيع.",
         preview: previewLink(releases.windowsPreview),
@@ -330,14 +327,14 @@ const ar: Dict = {
       },
       {
         key: "macos",
-        label: `macOS · ${otherTag}`,
+        label: `macOS · ${releases.tag}`,
         note: "Intel · Apple Silicon",
-        installNote: "راجع إرشادات فتح التطبيق إذا ظهر تنبيه macOS.",
+        installNote: "لم توثّق Apple هذه الحزمة، وقد يمنع macOS فتحها.",
         assets: macosAssets,
       },
       {
         key: "linux",
-        label: `Linux · ${linuxPreview?.version ?? otherTag}`,
+        label: `Linux · ${linuxPreview?.version ?? releases.tag}`,
         note: linuxPreview ? "Ubuntu 24.04 ‏x64 أو توزيعة متوافقة" : "‏deb · rpm · AppImage",
         installNote: "حزم x64 لأوبونتو 24.04 أو توزيعة بمكتبات نظام متوافقة.",
         preview: previewLink(linuxPreview),
@@ -373,7 +370,7 @@ const en: Dict = {
   whatsNew: {
     title: "What’s new?",
     version: RELEASE_VERSION,
-    items: ["Copy your device number and connect to favorites from the dashboard.","Browse recent sessions, preferences and help in a consistent layout.","OraxDesk on Windows downloads future updates automatically and asks before installing."],
+    items: ["Copy your device number and connect to favorites from the dashboard.","Browse recent sessions, preferences and help in a consistent layout.","OraxDesk automatically downloads compatible updates and verifies their signatures before asking to install."],
   },
   installation: {
     title: "Quick installation guide",
@@ -488,8 +485,7 @@ const en: Dict = {
   download: {
     kicker: "Download",
     title: "Get OraxDesk.",
-    sub: `Stable Windows release ${RELEASE_VERSION}. Find other packages under Other operating systems.`,
-    otherLabel: "Other operating systems",
+    sub: `Stable release ${RELEASE_VERSION}. Choose the installer for your operating system.`,
     previewLabel: "Preview release",
     missingNote: "There is no public package for this platform in this release.",
     pageLabel: "Releases page",
@@ -501,7 +497,7 @@ const en: Dict = {
     platforms: [
       {
         key: "windows",
-        label: "Windows",
+        label: `Windows · ${releases.tag}`,
         note: "Windows 10 or 11 · x64",
         installNote: "Windows may show a publisher warning. See the release notes for signing details.",
         preview: previewLink(releases.windowsPreview),
@@ -509,14 +505,14 @@ const en: Dict = {
       },
       {
         key: "macos",
-        label: `macOS · ${otherTag}`,
+        label: `macOS · ${releases.tag}`,
         note: "Intel · Apple Silicon",
-        installNote: "See the installation guide if macOS shows a warning.",
+        installNote: "This build is not notarized by Apple. macOS may block it.",
         assets: macosAssets,
       },
       {
         key: "linux",
-        label: `Linux · ${linuxPreview?.version ?? otherTag}`,
+        label: `Linux · ${linuxPreview?.version ?? releases.tag}`,
         note: linuxPreview ? "Ubuntu 24.04 x64 or compatible" : "deb · rpm · AppImage",
         installNote: "x64 packages for Ubuntu 24.04 or a distribution with compatible system libraries.",
         preview: previewLink(linuxPreview),

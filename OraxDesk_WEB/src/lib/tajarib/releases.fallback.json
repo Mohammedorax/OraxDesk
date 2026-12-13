@@ -8,7 +8,6 @@
   "checksums": {
     "name": "SHA256SUMS.txt"
   },
-  "otherTag": "1.3.6",
   "platforms": {
     "windows": {
       "portable": null,
@@ -21,18 +20,18 @@
     },
     "macos": {
       "dmg": {
-        "name": "OraxDesk_1.3.6_universal.dmg"
+        "name": "OraxDesk_1.4.0_universal.dmg"
       }
     },
     "linux": {
       "deb": {
-        "name": "OraxDesk_1.3.6_amd64.deb"
+        "name": "OraxDesk_1.4.0_amd64.deb"
       },
       "rpm": {
-        "name": "OraxDesk-1.3.6-1.x86_64.rpm"
+        "name": "OraxDesk-1.4.0-1.x86_64.rpm"
       },
       "appImage": {
-        "name": "OraxDesk_1.3.6_amd64.AppImage"
+        "name": "OraxDesk_1.4.0_amd64.AppImage"
       }
     }
   }

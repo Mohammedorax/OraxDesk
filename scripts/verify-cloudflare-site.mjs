@@ -14,9 +14,7 @@ export function releaseDownloads(data, expectedTag) {
     p?.linux?.deb, p?.linux?.rpm, p?.linux?.appImage];
   assert.ok(assets.every(a => typeof a?.name === "string" && a.name.length > 0),
     "The release must contain all six desktop installers");
-  const other = data.otherTag ?? expectedTag;
-  assert.ok(other === expectedTag || (expectedTag === "1.4.0" && other === "1.3.6"), "Unexpected platform release");
-  return assets.map((a, index) => `${releaseRoot}${encodeURIComponent(index < 2 ? expectedTag : other)}/${encodeURIComponent(a.name)}`);
+  return assets.map(a => `${releaseRoot}${encodeURIComponent(expectedTag)}/${encodeURIComponent(a.name)}`);
 }
 
 export function verifyReleasePage(html, data, expectedTag) {
@@ -32,7 +30,6 @@ export function verifyReleasePage(html, data, expectedTag) {
   for (const a of anchors.filter(a => a.href.startsWith(releaseRoot))) {
     const tag = decodeURIComponent(a.href.slice(releaseRoot.length).split("/")[0]);
     if (/^v?\d+\.\d+\.\d+$/.test(tag)) {
-      if (expected.slice(2).includes(a.href)) continue;
       assert.equal(tag, expectedTag, "A stable download still points to an older release");
     }
   }

@@ -1,6 +1,6 @@
 "use client";
 
-import { ChevronDown, Download, Monitor } from "lucide-react";
+import { Download, Monitor } from "lucide-react";
 import { checksumHref, releaseNotesHref, type Dict, type PlatformItem } from "@/lib/tajarib/content";
 import { releases } from "@/lib/tajarib/releases";
 import { useLang } from "./lang";
@@ -19,7 +19,7 @@ function DownloadCard({ platform, copy }: { platform: PlatformItem; copy: Dict["
     </a>
   );
   return (
-    <article className={`rounded-2xl border border-hairline-silver p-5 sm:p-7 ${primary ? "site-glass-download" : "bg-gallery-white"}`}>
+    <article className={`h-full rounded-2xl border border-hairline-silver p-5 sm:p-7 ${primary ? "site-glass-download" : "bg-gallery-white"}`}>
       <div className="flex items-center gap-3">
         {primary && (
           <span className="grid size-11 shrink-0 place-items-center rounded-xl border border-hairline-silver bg-gallery-white/60 text-apple-blue">
@@ -58,7 +58,7 @@ function DownloadCard({ platform, copy }: { platform: PlatformItem; copy: Dict["
 
 export function DownloadSection() {
   const { t } = useLang();
-  const [windows, ...other] = t.download.platforms;
+  const platforms = t.download.platforms;
 
   return (
     <Section id="download" tone="mist">
@@ -66,18 +66,13 @@ export function DownloadSection() {
         <h2 className="t-feature-heading text-center text-ink">{t.download.title}</h2>
         <p className="t-feature-copy mx-auto mt-3 max-w-xl text-center text-slate">{t.download.sub}</p>
 
-        <div className="mt-8">
-          <DownloadCard platform={windows} copy={t.download} />
+        <div className="mt-8 grid gap-3 sm:grid-cols-2">
+          {platforms.map(platform => (
+            <div key={platform.key} className={platform.key === "windows" ? "sm:col-span-2" : ""}>
+              <DownloadCard platform={platform} copy={t.download} />
+            </div>
+          ))}
         </div>
-        <details className="group mt-3 rounded-2xl border border-hairline-silver bg-gallery-white">
-          <summary className="flex min-h-12 cursor-pointer list-none items-center justify-between gap-4 rounded-2xl px-5 text-sm font-medium text-ink hover:bg-ink/5 [&::-webkit-details-marker]:hidden">
-            {t.download.otherLabel}
-            <ChevronDown className="size-4 shrink-0 transition-transform group-open:rotate-180 motion-reduce:transition-none" aria-hidden="true" />
-          </summary>
-          <div className="grid gap-3 px-3 pb-3 sm:grid-cols-2">
-            {other.map((platform) => <DownloadCard key={platform.key} platform={platform} copy={t.download} />)}
-          </div>
-        </details>
 
         <div className="mt-5 flex flex-wrap gap-x-5 gap-y-2 text-sm">
           <a href={releases.page} className="text-apple-blue underline">{t.download.pageLabel}</a>
