@@ -106,7 +106,8 @@ export interface Dict {
 /* Shared honest strings, built from the baked release data.           */
 /* ------------------------------------------------------------------ */
 
-const RELEASE_VERSION = releases.version.replace(/^(\d+\.\d+)\.0$/, "$1");
+const RELEASE_VERSION = releases.version;
+const otherTag = releases.otherTag ?? releases.tag;
 
 /* Public assets are served under the Pages project path. next/image with
    unoptimized:true does not add basePath to raw src strings, so the site
@@ -170,7 +171,7 @@ const windowsAssets = assetLinks(releases.platforms.windows, [
 ]);
 const macosAssets = assetLinks(releases.platforms.macos, [
   { key: "dmg", label: "macOS · dmg (universal)" },
-]);
+], otherTag);
 function previewLink(preview: { version: string; tag: string } | null | undefined) {
   if (!preview) return undefined;
   return {
@@ -184,7 +185,7 @@ const linuxAssets = assetLinks(linuxPreview?.packages ?? releases.platforms.linu
   { key: "deb", label: "Linux · deb" },
   { key: "rpm", label: "Linux · rpm" },
   { key: "appImage", label: "Linux · AppImage" },
-], linuxPreview?.tag);
+], linuxPreview?.tag ?? otherTag);
 
 const ar: Dict = {
   brand: "أوراكس ديسك",
@@ -192,13 +193,8 @@ const ar: Dict = {
   previewLabel: "واجهة أوراكس ديسك 1.3.4 ببيانات عرض",
   whatsNew: {
     title: "ما الجديد؟",
-    version: "1.3.6",
-    items: [
-      "تحسين استجابة الفأرة ولوحة المفاتيح أثناء التقاط الشاشة وضغطها.",
-      "إرسال المناطق المتغيّرة وتقليل تراكم الإطارات لتحسين سلاسة العرض ووضوح النصوص.",
-      "تحسين إيقاع الإطارات في الجودة القصوى واستمرار تحديث الصورة عند تبديل التبويبات.",
-      "توحيد اسم تطبيق ويندوز وتحسين اكتشافه وتشغيله بعد الترقية.",
-    ],
+    version: RELEASE_VERSION,
+    items: ["انسخ رقم الجهاز بنقرة واتصل بأجهزتك المفضلة من لوحة التحكم.","تصفّح الجلسات والإعدادات ومركز المساعدة بتصميم موحّد.","ينزّل ويندوز التحديثات اللاحقة تلقائيًا داخل التطبيق ويطلب موافقتك قبل التثبيت."],
   },
   installation: {
     title: "دليل التثبيت المختصر",
@@ -334,14 +330,14 @@ const ar: Dict = {
       },
       {
         key: "macos",
-        label: "macOS",
+        label: `macOS · ${otherTag}`,
         note: "Intel · Apple Silicon",
         installNote: "راجع إرشادات فتح التطبيق إذا ظهر تنبيه macOS.",
         assets: macosAssets,
       },
       {
         key: "linux",
-        label: "Linux",
+        label: `Linux · ${linuxPreview?.version ?? otherTag}`,
         note: linuxPreview ? "Ubuntu 24.04 ‏x64 أو توزيعة متوافقة" : "‏deb · rpm · AppImage",
         installNote: "حزم x64 لأوبونتو 24.04 أو توزيعة بمكتبات نظام متوافقة.",
         preview: previewLink(linuxPreview),
@@ -376,13 +372,8 @@ const en: Dict = {
   previewLabel: "OraxDesk 1.3.4 shown with demo data",
   whatsNew: {
     title: "What’s new?",
-    version: "1.3.6",
-    items: [
-      "Improve mouse and keyboard responsiveness while screen capture and compression run.",
-      "Send changed regions and bound pending frames for smoother display and clear text.",
-      "Improve high-quality frame pacing and keep screen updates flowing when switching session tabs.",
-      "Unify the Windows application name and improve discovery and startup after upgrading.",
-    ],
+    version: RELEASE_VERSION,
+    items: ["Copy your device number and connect to favorites from the dashboard.","Browse recent sessions, preferences and help in a consistent layout.","OraxDesk on Windows downloads future updates automatically and asks before installing."],
   },
   installation: {
     title: "Quick installation guide",
@@ -518,14 +509,14 @@ const en: Dict = {
       },
       {
         key: "macos",
-        label: "macOS",
+        label: `macOS · ${otherTag}`,
         note: "Intel · Apple Silicon",
         installNote: "See the installation guide if macOS shows a warning.",
         assets: macosAssets,
       },
       {
         key: "linux",
-        label: "Linux",
+        label: `Linux · ${linuxPreview?.version ?? otherTag}`,
         note: linuxPreview ? "Ubuntu 24.04 x64 or compatible" : "deb · rpm · AppImage",
         installNote: "x64 packages for Ubuntu 24.04 or a distribution with compatible system libraries.",
         preview: previewLink(linuxPreview),

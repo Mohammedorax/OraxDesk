@@ -30,3 +30,16 @@ test("metadata cannot silently move to another release or omit an installer", ()
   const missing = structuredClone(data); missing.platforms.windows.msi = null;
   assert.throws(() => releaseDownloads(missing, "1.3.6"), /six desktop installers/);
 });
+
+test("1.4.0 keeps verified 1.3.6 packages only for macOS and Linux", () => {
+  const mixed = structuredClone(data);
+  mixed.otherTag = mixed.tag;
+  mixed.tag = "1.4.0";
+  for (const file of Object.values(mixed.platforms.windows)) file.name = file.name.replace("1.3.6", "1.4.0");
+  const links = releaseDownloads(mixed, mixed.tag);
+  assert.deepEqual(links.slice(2), urls.slice(2));
+  assert.ok(links.slice(0, 2).every(link => link.includes("/1.4.0/")));
+  const html = links.map((link, i) => '<a href="' + link + '">' + (i ? 'package' : 'Download now') + '</a>').join("");
+  assert.equal(verifyReleasePage(html, mixed, mixed.tag), 6);
+  assert.throws(() => verifyReleasePage(html + '<a href="' + urls[0] + '">old</a>', mixed, mixed.tag));
+});

@@ -6,6 +6,7 @@ type Preview = { tag: string; version: string };
 type LinuxPackages = PackageSet<"deb" | "rpm" | "appImage">;
 
 interface ReleaseData {
+  otherTag?: string;
   tag: string;
   version: string;
   page: string;
