@@ -113,20 +113,22 @@ const RELEASE_VERSION = releases.version;
    from next.config.ts. */
 const BASE = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
 
-const WEBP = {
-  networkLight: `${BASE}/screens/133-network-light.webp`,
-  networkDark: `${BASE}/screens/133-network-dark.webp`,
+const pictures = (lang: Lang) => ({
+  networkLight: `${BASE}/screens/ui140/${lang}-network-light.webp`,
+  networkDark: `${BASE}/screens/ui140/${lang}-network-dark.webp`,
   keyboardLight: `${BASE}/screens/133-keyboard-light.webp`,
   keyboardDark: `${BASE}/screens/133-keyboard-dark.webp`,
   approvalLight: `${BASE}/screens/133-approval-light.webp`,
   approvalDark: `${BASE}/screens/133-approval-dark.webp`,
-  libLight: `${BASE}/screens/134-library-grid-light.webp`,
-  libDark: `${BASE}/screens/134-library-grid-dark.webp`,
-  libListLight: `${BASE}/screens/134-library-list-light.webp`,
-  libListDark: `${BASE}/screens/134-library-list-dark.webp`,
-  aiLight: `${BASE}/screens/133-ai-light.webp`,
-  aiDark: `${BASE}/screens/133-ai-dark.webp`,
-};
+  libLight: `${BASE}/screens/ui140/${lang}-home-light.webp`,
+  libDark: `${BASE}/screens/ui140/${lang}-home-dark.webp`,
+  libListLight: `${BASE}/screens/ui140/${lang}-list-light.webp`,
+  libListDark: `${BASE}/screens/ui140/${lang}-list-dark.webp`,
+  aiLight: `${BASE}/screens/ui140/${lang}-ai-light.webp`,
+  aiDark: `${BASE}/screens/ui140/${lang}-ai-dark.webp`,
+});
+const arShots = pictures("ar");
+const enShots = pictures("en");
 
 /** GitHub deep links for the assets that exist; the releases page otherwise. */
 type AssetEntry = { name: string } | null;
@@ -188,7 +190,7 @@ const linuxAssets = assetLinks(linuxPreview?.packages ?? releases.platforms.linu
 const ar: Dict = {
   brand: "أوراكس ديسك",
   skipToContent: "انتقل إلى المحتوى",
-  previewLabel: "واجهة أوراكس ديسك 1.3.4 ببيانات عرض",
+  previewLabel: "معاينة الواجهة المحدّثة ببيانات توضيحية",
   whatsNew: {
     title: "ما الجديد؟",
     version: RELEASE_VERSION,
@@ -219,9 +221,9 @@ const ar: Dict = {
     sub: "ابحث عن أجهزتك المحفوظة أو اتصل برقم الجهاز. افتح جلسات VNC وRDP وSSH في مكتبة واحدة، من دون حساب.",
     cta: "تنزيل الآن",
     more: "خيارات التنزيل",
-    img: WEBP.libLight,
-    imgDark: WEBP.libDark,
-    alt: "شبكة الأجهزة المحفوظة في أوراكس ديسك، مع زر نسخ رقم محطة الدعم",
+    img: arShots.libLight,
+    imgDark: arShots.libDark,
+    alt: "لوحة التحكم ورقم الجهاز والمفضلة والجلسات الأخيرة",
   },
   useCases: [
     { title: "ساعد مستخدمًا برقم جهازه", copy: "أرسل رابط حزمة الاستقبال، ثم اتصل برقم الجهاز وانتظر موافقة صاحبه." },
@@ -232,32 +234,32 @@ const ar: Dict = {
     link: "استكشف المزيد",
     slides: [
       {
-        img: WEBP.libListLight,
-        imgDark: WEBP.libListDark,
-        alt: "عرض الأجهزة في قائمة، مع زر نسخ رقم محطة الدعم وإشعار يؤكد النسخ",
+        img: arShots.libListLight,
+        imgDark: arShots.libListDark,
+        alt: "قائمة الأجهزة المحفوظة وخيارات البحث والتصفية",
         title: "كل المضيفين في شاشة واحدة",
         copy: "اعرض أجهزتك في شبكة أو قائمة، وانسخ رقم الجهاز من صفه أو بطاقته.",
       },
       {
-        img: WEBP.approvalLight,
-        imgDark: WEBP.approvalDark,
+        img: arShots.approvalLight,
+        imgDark: arShots.approvalDark,
         alt: "طلب اتصال يعرض الصلاحيات وزر قبول أخضر وزر رفض أحمر",
         title: "موافقة واضحة قبل بدء الدعم",
         copy: "راجع صلاحيات التحكم والحافظة ونقل الملفات، ثم اقبل الطلب أو ارفضه.",
       },
       {
-        img: WEBP.keyboardLight,
-        imgDark: WEBP.keyboardDark,
+        img: arShots.keyboardLight,
+        imgDark: arShots.keyboardDark,
         alt: "لوحة المفاتيح الذكية داخل جلسة الدعم",
         title: "أرسل اختصاراتك بسهولة",
         copy: "اختر مفاتيح التعديل ثم أرسل الاختصار إلى الجهاز البعيد من اللوحة الذكية.",
       },
       {
-        img: WEBP.networkLight,
-        imgDark: WEBP.networkDark,
-        alt: "إعدادات الشبكة وفيها خيار إيقاظ ثم اتصال",
-        title: "إيقاظ الأجهزة المهيّأة",
-        copy: "فعّل «إيقاظ ثم اتصال» لإرسال حزمة Wake-on-LAN قبل الاتصال بجهاز محفوظ يدعم الإيقاظ.",
+        img: arShots.networkLight,
+        imgDark: arShots.networkDark,
+        alt: "إعدادات اكتشاف الأجهزة والاتصال عبر الشبكة",
+        title: "اكتشاف الأجهزة على الشبكة",
+        copy: "اختر خدمات اكتشاف الأجهزة واضبط إعدادات الاتصال عبر وكيل SOCKS5.",
       },
     ],
     pause: "إيقاف التمرير التلقائي",
@@ -269,9 +271,9 @@ const ar: Dict = {
     statement: "دَع الوكيل يقود نفس الجهاز الذي تقودَه أنت.",
     copy: "أوراكس ديسك يصل وكلاء مثل Claude Code وOpenCode بجلساتك عبر VNC وRDP وSSH — بلا تثبيت أي شيء على الجهاز البعيد. النظر والتقاط مجانيان، أما فتح جهاز أو تنفيذ أمر فلا يحدثان إلا بموافقتك، ويمكنك سحب العجلة من الوكيل بنقرة واحدة في أي لحظة.",
     link: "اعرف أكثر عن الطبقة",
-    img: WEBP.aiLight,
-    imgDark: WEBP.aiDark,
-    alt: "لوحة وكلاء الذكاء الاصطناعي في أوراكس ديسك بالوضع الداكن: الموافقات والأجهزة المصرّح بها",
+    img: arShots.aiLight,
+    imgDark: arShots.aiDark,
+    alt: "إعدادات وكلاء الذكاء الاصطناعي وصلاحيات الوصول",
   },
   facts: {
     kicker: "تحت الغطاء",
@@ -366,7 +368,7 @@ const ar: Dict = {
 const en: Dict = {
   brand: "OraxDesk",
   skipToContent: "Skip to content",
-  previewLabel: "OraxDesk 1.3.4 shown with demo data",
+  previewLabel: "Updated interface preview with demo data",
   whatsNew: {
     title: "What’s new?",
     version: RELEASE_VERSION,
@@ -397,9 +399,9 @@ const en: Dict = {
     sub: "Find your saved devices or connect by device number. Use VNC, RDP and SSH from one library without an account.",
     cta: "Download now",
     more: "Download options",
-    img: WEBP.libLight,
-    imgDark: WEBP.libDark,
-    alt: "The OraxDesk library with the Arabic wordmark beside the centered device number and a search bar aligned with the sidebar",
+    img: enShots.libLight,
+    imgDark: enShots.libDark,
+    alt: "Dashboard with device number, favorites and recent sessions",
   },
   useCases: [
     { title: "Help someone by device number", copy: "Share the Support download, enter their device number, and wait for their approval." },
@@ -410,32 +412,32 @@ const en: Dict = {
     link: "Explore more",
     slides: [
       {
-        img: WEBP.libListLight,
-        imgDark: WEBP.libListDark,
-        alt: "Device list with a confirmation after copying the support device number",
-        title: "Find devices in All Hosts",
+        img: enShots.libListLight,
+        imgDark: enShots.libListDark,
+        alt: "Saved devices in list view with search and filters",
+        title: "Find saved devices",
         copy: "Switch between grid and list views, and copy the device number from its card or row.",
       },
       {
-        img: WEBP.approvalLight,
-        imgDark: WEBP.approvalDark,
+        img: enShots.approvalLight,
+        imgDark: enShots.approvalDark,
         alt: "The approval dialog with permissions and separate Accept and Decline buttons",
         title: "Review access before accepting",
         copy: "Review keyboard and mouse, clipboard, and file permissions before accepting or declining.",
       },
       {
-        img: WEBP.keyboardLight,
-        imgDark: WEBP.keyboardDark,
+        img: enShots.keyboardLight,
+        imgDark: enShots.keyboardDark,
         alt: "The smart keyboard inside an OraxDesk support session",
         title: "Send remote shortcuts",
         copy: "Select modifier keys and send the shortcut from the smart keyboard.",
       },
       {
-        img: WEBP.networkLight,
-        imgDark: WEBP.networkDark,
-        alt: "Network preferences with the Wake then connect switch",
-        title: "Wake supported devices",
-        copy: "Enable Wake then connect to send a Wake-on-LAN packet before connecting to a configured device.",
+        img: enShots.networkLight,
+        imgDark: enShots.networkDark,
+        alt: "Network discovery and connection preferences",
+        title: "Network discovery",
+        copy: "Choose discovery services and configure connections through a SOCKS5 proxy.",
       },
     ],
     pause: "Pause auto-advance",
@@ -447,9 +449,9 @@ const en: Dict = {
     statement: "Let an agent drive the same machine you drive.",
     copy: "OraxDesk hands agents like Claude Code and OpenCode your sessions over VNC, RDP and SSH — nothing installed on the far end. Looking and capturing are free; opening a machine or running a command happens only with your consent, and you can take the wheel back with one click at any moment.",
     link: "More about the plane",
-    img: WEBP.aiLight,
-    imgDark: WEBP.aiDark,
-    alt: "The OraxDesk AI agents panel in dark mode: consents and approved machines",
+    img: enShots.aiLight,
+    imgDark: enShots.aiDark,
+    alt: "AI agent settings and access permissions",
   },
   facts: {
     kicker: "Under the hood",

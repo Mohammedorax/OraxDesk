@@ -8,8 +8,8 @@ import { AIFeature } from "@/components/tajarib/features";
 import { DownloadSection } from "@/components/tajarib/pricing";
 import { PricingSection } from "@/components/tajarib/plan";
 import { SiteFooter } from "@/components/tajarib/footer";
-import { BluePill, Section, TextLink } from "@/components/tajarib/shared";
-import Image from "next/image";
+import { BluePill, Section, TextLink, Screenshot } from "@/components/tajarib/shared";
+
 
 import { releaseNotesHref } from "@/lib/tajarib/content";
 const highlightsCopy = {
@@ -19,7 +19,7 @@ const highlightsCopy = {
     description: "انقر على رقم جهازك لنسخه، واتصل بأحد أجهزتك المفضلة مباشرة من لوحة التحكم. راجع الجلسات الأخيرة وتابع الجلسات النشطة من الشريط الجانبي.",
     caution: "اختر حزمة نظامك من قسم التنزيلات. عند الترقية من 1.3.6، ثبّت الحزمة يدويًا مرة واحدة.",
     action: "ملاحظات الإصدار على GitHub",
-    alt: "لوحة تحكم OraxDesk بالعربية تعرض رقم الجهاز والأجهزة المفضلة والجلسات الأخيرة.",
+    alt: "بطاقات الأجهزة المحفوظة في OraxDesk مع خيارات الاتصال والتصفية.",
   },
   en: {
     link: "What’s new in OraxDesk",
@@ -27,7 +27,7 @@ const highlightsCopy = {
     description: "Click your device number to copy it, or connect to a favorite directly from the dashboard. Use the sidebar to review recent sessions or return to an active one.",
     caution: "Choose your platform below. Upgrading from 1.3.6 requires one manual installation.",
     action: "Release notes on GitHub",
-    alt: "OraxDesk dashboard showing the device number, favorite devices and recent sessions.",
+    alt: "Saved devices in OraxDesk with connection and filter controls.",
   },
 };
 
@@ -46,12 +46,11 @@ function DesktopHighlights({ lang }: { lang: Lang }) {
           <p className="t-body-small mt-5 border-s-2 border-hairline-silver ps-4 text-slate">{copy.caution}</p>
           <BluePill href={releaseNotesHref} className="mt-6 min-h-11 text-center">{copy.action}</BluePill>
         </div>
-        <Image
-          src={base + (lang === "ar" ? "/rc2-ar.png" : "/rc2-en.png")}
+        <Screenshot
+          light={base + "/screens/ui140/" + lang + "-grid-light.webp"}
+          dark={base + "/screens/ui140/" + lang + "-grid-dark.webp"}
           alt={copy.alt}
-          width={1600}
-          height={900}
-          unoptimized
+          sizes="(max-width: 1024px) 95vw, 680px"
           className="h-auto w-full rounded-2xl border border-hairline-silver"
         />
       </div>
