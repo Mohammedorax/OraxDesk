@@ -1,8 +1,23 @@
 import { describe, expect, it } from "vitest";
 import { sessionReport } from "./sessionReport";
 import { updateConnectionQuality } from "./connectionQuality";
+import { firstPictureStages } from "./supportTiming";
 
 describe("sessionReport", () => {
+  it("separates initial dial phases without copying the attempt identifier", () => {
+    const dial = { start: 100, resolved: 375, attemptId: "private-attempt" };
+    const stages = firstPictureStages(dial, 2515, 2942, false);
+    expect(stages).toEqual({ lookup: 275, setup: 2240, picture: 427, total: 2942 });
+    const report = sessionReport({ protocol: "boundary", state: { state: "connected" },
+      quality: null, stats: null, size: null, localOffline: false, stages });
+    expect(report).toContain("Lookup complete to confirmation: 2240 ms");
+    expect(report).toContain("Confirmation to first draw: 427 ms");
+    expect(report).not.toContain(dial.attemptId);
+    expect(firstPictureStages(dial, 2515, 2942, true)).toBeUndefined();
+    expect(firstPictureStages(dial, 2515, null, false)).toBeUndefined();
+    expect(firstPictureStages(dial, 250, 2942, false)).toBeUndefined();
+    expect(firstPictureStages(dial, 2515, 2400, false)).toBeUndefined();
+  });
   it("copies the last measurements and only recognized failure codes", () => {
     const text = sessionReport({
       protocol: "boundary",

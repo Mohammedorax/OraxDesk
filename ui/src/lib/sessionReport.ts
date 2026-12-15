@@ -20,9 +20,10 @@ interface ReportInput {
   localOffline: boolean;
   sessionId?: string | null;
   osVersion?: string;
+  stages?: ReturnType<typeof import("./supportTiming").firstPictureStages>;
 }
 
-export function sessionReport({ protocol, state, quality, stats, size, localOffline, sessionId, osVersion }: ReportInput): string {
+export function sessionReport({ protocol, state, quality, stats, size, localOffline, sessionId, osVersion, stages }: ReportInput): string {
   const lines = [
     "OraxDesk connection diagnostics",
     `Application: OraxDesk ${version}`,
@@ -63,6 +64,14 @@ export function sessionReport({ protocol, state, quality, stats, size, localOffl
   if ((state.state === "reconnecting" || state.state === "disconnected") &&
       state.symbol && failureCodes.has(state.symbol)) {
     lines.push(`Failure code: ${state.symbol}`);
+  }
+  if (protocol === "boundary" && stages) {
+    const { lookup, setup, picture, total } = stages;
+    if ([lookup, setup, picture, total].every(n => Number.isSafeInteger(n) && n >= 0) &&
+        lookup + setup + picture === total) {
+      lines.push(`Number lookup: ${lookup} ms`, `Lookup complete to confirmation: ${setup} ms`,
+        `Confirmation to first draw: ${picture} ms`, `Connect to first draw: ${total} ms`);
+    }
   }
   return lines.join("\n");
 }

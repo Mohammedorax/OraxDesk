@@ -1,5 +1,14 @@
 // Use a monotonic clock and never persist identifiers or addresses.
 export interface DialTiming { start: number; resolved: number; attemptId: string }
+
+export function firstPictureStages(dial: DialTiming | undefined, confirmed: number | null,
+  drawn: number | null, continuation: boolean) {
+  if (!dial || continuation || confirmed === null || drawn === null) return;
+  const lookup = Math.round(dial.resolved - dial.start);
+  if (![lookup, confirmed, drawn].every(Number.isSafeInteger) ||
+      lookup < 0 || confirmed < lookup || drawn < confirmed) return;
+  return { lookup, setup: confirmed - lookup, picture: drawn - confirmed, total: drawn };
+}
 const pending = new Map<string, DialTiming>();
 function prune(now: number): void {
   for (const [id, d] of pending) if (now - d.resolved >= 15000) pending.delete(id);

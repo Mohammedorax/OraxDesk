@@ -1,4 +1,4 @@
-import { supportTiming, clearSupportDial } from "../lib/supportTiming";
+import { supportTiming, clearSupportDial, firstPictureStages } from "../lib/supportTiming";
 /** Session window: WebGL2 canvas + floating toolbar + reconnect UX (PRD/05). */
 import {
   Component,
@@ -2418,11 +2418,13 @@ function SessionView({
 
   const st = session.state;
   const diagnostics = useDiagnosticsPreview();
+  const stages = isBoundary ? firstPictureStages(dial, sessionReadyMs, firstDrawMs, continuation) : undefined;
   const currentData = connected && !localOffline;
   const health = supportHealth(st, localOffline, session.stats, session.connectionQuality);
   const reviewDiagnostics = (): void => {
     setConnectionInfoOpen(false);
     diagnostics.review({
+      stages,
       quality: currentData ? session.connectionQuality : null,
       stats: currentData ? session.stats : null,
       size: currentData ? remoteSize : null,
@@ -2585,7 +2587,13 @@ function SessionView({
                 <dt className="text-secondary">{lang === "ar" ? "العثور على الجهاز" : "Number lookup"}</dt>
                 <dd className="tabular-nums"><bdi>{Math.round(dial.resolved - dial.start)} ms</bdi></dd>
               </>}
-              {sessionReadyMs !== null && !continuation && <>
+              {stages && <>
+                <dt className="text-secondary">{lang === "ar" ? "من العثور على الجهاز إلى تأكيد الجلسة" : "Lookup complete to confirmation"}</dt>
+                <dd className="tabular-nums"><bdi>{stages.setup} ms</bdi></dd>
+                <dt className="text-secondary">{lang === "ar" ? "من التأكيد إلى أول صورة" : "Confirmation to first draw"}</dt>
+                <dd className="tabular-nums"><bdi>{stages.picture} ms</bdi></dd>
+              </>}
+              {!stages && sessionReadyMs !== null && !continuation && <>
                 <dt className="text-secondary">{lang === "ar" ? "من الطلب إلى تأكيد الجلسة" : "Request to session confirmation"}</dt>
                 <dd className="tabular-nums"><bdi>{sessionReadyMs} ms</bdi></dd>
               </>}
