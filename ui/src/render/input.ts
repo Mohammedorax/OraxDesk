@@ -21,7 +21,7 @@
 import type { WebGLRenderer } from "./WebGLRenderer";
 import { traceMark } from "./trace";
 import { tNow } from "../lib/i18n";
-import { codePointToKeysym, keyEventToIds, KEY_COMBO, KEYSYM, type KeyIds } from "./keysyms";
+import { codePointToKeysym, keyEventToIds, KEYSYM, type KeyIds } from "./keysyms";
 
 /**
  * Hand one packet to the transport.
@@ -48,7 +48,6 @@ export interface SessionInputOptions {
    */
   onForwardedPaste?: () => Promise<boolean>;
   onPasteSyncTimeout?: () => void;
-  onLocalFilePaste?: () => void;
 }
 
 const WHEEL_STEP = 40; // px of deltaY per click when deltaMode is pixels
@@ -91,17 +90,12 @@ const ALTGR_PAIR_WINDOW_MS = 50;
  * letter in `e.key` on most layouts. Returns null for keys this can't cheaply
  * decide (punctuation varies too much by layout to guess a baseline for).
  */
-const SHORTCUT_SYMBOLS: Readonly<Record<string, string>> = {
-  Backquote: "`", Minus: "-", Equal: "=", BracketLeft: "[", BracketRight: "]",
-  Backslash: "\\", Semicolon: ";", Quote: "'", Comma: ",", Period: ".", Slash: "/",
-};
-
 function baseCharForCode(code: string): string | null {
   const key = /^Key([A-Z])$/.exec(code);
   if (key) return key[1].toLowerCase();
   const digit = /^Digit([0-9])$/.exec(code);
   if (digit) return digit[1];
-  return SHORTCUT_SYMBOLS[code] ?? null;
+  return null;
 }
 
 /**
@@ -172,16 +166,10 @@ function isInjectedText(key: string): boolean {
   return Array.from(key).length > 1 && !/^[A-Z][A-Za-z0-9]*$/.test(key);
 }
 
-interface DeferredPaste {
-  key: KeyIds;
-  modifiers: KeyIds[];
-}
-
 /** A keydown that will make the REMOTE paste: Cmd/Ctrl+V (any extra
  *  modifiers, so paste-without-formatting and terminal Ctrl+Shift+V count)
  *  or the classic X11 Shift+Insert. */
 function isPasteChord(e: KeyboardEvent): boolean {
-  if (e.altKey || e.getModifierState("AltGraph")) return false;
   if (e.code === "KeyV" && (e.metaKey || e.ctrlKey)) return true;
   return e.code === "Insert" && e.shiftKey;
 }
@@ -282,10 +270,9 @@ export class SessionInput {
   private onZoomGesture?: (zoom: number) => void;
   private onForwardedPaste?: () => Promise<boolean>;
   private onPasteSyncTimeout?: () => void;
-  private onLocalFilePaste?: () => void;
 
   /** Packets parked behind an in-flight paste sync; null = nothing pending. */
-  private pendingSends: (Uint8Array | DeferredPaste)[] | null = null;
+  private pendingSends: (Uint8Array | KeyIds)[] | null = null;
 
   private viewOnly = false;
   private passthrough = false;
@@ -359,7 +346,6 @@ export class SessionInput {
     this.onZoomGesture = opts.onZoomGesture;
     this.onForwardedPaste = opts.onForwardedPaste;
     this.onPasteSyncTimeout = opts.onPasteSyncTimeout;
-    this.onLocalFilePaste = opts.onLocalFilePaste;
   }
 
   /**
@@ -1061,20 +1047,6 @@ export class SessionInput {
     for (let i = combo.length - 1; i >= 0; i--) this.sendKey(combo[i].keysym, combo[i].keycode, false);
   }
 
-  sendVirtualKey(modifiers: KeyIds[], key: KeyIds): void {
-    if (this.viewOnly) return;
-    const held = (key: number) => modifiers.some(({ keysym }) => keysym === key);
-    const paste = !held(KEYSYM.Alt_L) && (
-      (key.keysym === 0x76 && (held(KEYSYM.Control_L) || held(KEYSYM.Super_L)))
-      || (key.keysym === KEYSYM.Insert && held(KEYSYM.Shift_L))
-    );
-    if (this.onForwardedPaste && paste) {
-      this.deferForPaste({ key, modifiers });
-      return;
-    }
-    this.sendKeyCombo([...modifiers, key]);
-  }
-
   private onKeyDown = (e: KeyboardEvent): void => {
     // Typing in one of our own dialogs/fields: leave it alone entirely. This
     // also covers every keystroke of an in-progress dead-key sequence once
@@ -1125,11 +1097,7 @@ export class SessionInput {
     if (this.viewOnly) return;
     if (this.handleComposedChar(e)) return;
     if (e.code === "ControlLeft") this.ctrlLeftDownAt = performance.now();
-    // Use the physical letter for accelerators, while plain typing still
-    // carries the character produced by the user's keyboard layout.
-    const physical = (e.ctrlKey || e.metaKey || e.altKey) && !e.getModifierState("AltGraph")
-      ? baseCharForCode(e.code) : null;
-    const ids = keyEventToIds(physical ? { code: e.code, key: physical } : e);
+    const ids = keyEventToIds(e);
     if (!ids) {
       // A multi-character `e.key` that is not a DOM key name is text some
       // tool injected as a synthetic keystroke (dictation apps post a word
@@ -1139,15 +1107,7 @@ export class SessionInput {
       return;
     }
     if (this.onForwardedPaste && isPasteChord(e)) {
-      // Paste is a shortcut on the physical V key. A localized glyph here
-      // would be typed as text by the receiver instead of triggering Paste.
-      const pasteKey = e.code === "KeyV" ? keyEventToIds({ code: "KeyV", key: "v" }) ?? ids : ids;
-      this.deferForPaste({
-        key: pasteKey,
-        modifiers: e.ctrlKey
-          && !this.pressedKeys.has("ControlLeft")
-          && !this.pressedKeys.has("ControlRight") ? [KEY_COMBO.Control_L] : [],
-      });
+      this.deferForPaste(ids);
       return;
     }
     this.pressedKeys.set(e.code, ids);
@@ -1168,19 +1128,22 @@ export class SessionInput {
    * while waiting is parked behind it (see `dispatch`), and a timeout keeps
    * a wedged clipboard read from freezing typing.
    */
-  private deferForPaste(paste: DeferredPaste): void {
+  private deferForPaste(ids: KeyIds): void {
     const push = this.onForwardedPaste;
     if (!push) return;
     if (this.pendingSends) {
-      this.pendingSends.push(paste);
+      this.pendingSends.push(ids);
       return;
     }
-    const queue: (Uint8Array | DeferredPaste)[] = [];
+    const queue: (Uint8Array | KeyIds)[] = [];
     this.pendingSends = queue;
     const flush = (ready: boolean): void => {
       if (this.pendingSends !== queue) return;
       this.pendingSends = null;
-      if (ready) this.sendKeyCombo([...paste.modifiers, paste.key]);
+      if (ready) {
+        this.sendKey(ids.keysym, ids.keycode, true);
+        this.sendKey(ids.keysym, ids.keycode, false);
+      }
       for (const item of queue) {
         if (item instanceof Uint8Array) this.dispatch(item);
         else this.deferForPaste(item);
@@ -1221,11 +1184,7 @@ export class SessionInput {
    */
   private onLocalPaste = (ev: ClipboardEvent): void => {
     ev.preventDefault();
-    if (!this.typeLocalPaste || this.viewOnly) return;
-    if (ev.clipboardData?.types?.includes("Files")) {
-      this.onLocalFilePaste?.();
-      return;
-    }
+    if (!this.typeLocalPaste) return;
     const text = ev.clipboardData?.getData("text/plain") ?? "";
     if (text) this.forwardText(text);
   };
@@ -1297,8 +1256,7 @@ export class SessionInput {
    * releases normally, exactly once, no separate bookkeeping needed.
    */
   private handleComposedChar(e: KeyboardEvent): boolean {
-    if (!e.altKey || e.metaKey) return false;
-    if (e.ctrlKey && !e.getModifierState("AltGraph") && !this.pressedKeys.has("AltRight")) return false;
+    if (!e.altKey) return false;
     if (Array.from(e.key).length !== 1) return false; // not a single composed grapheme
     const code = e.code;
     // The modifier keys' own keydowns are handleAltGrPair / plain-modifier

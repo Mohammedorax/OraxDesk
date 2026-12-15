@@ -165,8 +165,7 @@ function Tab({
   status?: string;
 }): ReactNode {
   const t = useT();
-  const dragStart = useRef<{ pointer: number; x: number; y: number; moved: boolean } | null>(null);
-  const detachedClick = useRef(false);
+  const dragStart = useRef<{ pointer: number; x: number; y: number } | null>(null);
   return (
     <div
       ref={ref}
@@ -187,42 +186,24 @@ function Tab({
           ? "border-subtle bg-surface text-primary"
           : "border-transparent text-secondary hover:bg-surface/60",
       )}
-      onClick={(e) => {
-        if (detachedClick.current && e.detail !== 0) {
-          detachedClick.current = false;
-          return;
-        }
-        onSelect();
-      }}
+      onClick={onSelect}
       onPointerDown={onUndock ? (e) => {
-        detachedClick.current = false;
-        if (e.button !== 0 || e.pointerType !== "mouse" || e.ctrlKey || e.metaKey ||
-          (e.target as Element).closest("button")) return;
-        dragStart.current = { pointer: e.pointerId, x: e.clientX, y: e.clientY, moved: false };
+        if (e.button !== 0 || e.pointerType !== "mouse" || (e.target as Element).closest("button")) return;
+        dragStart.current = { pointer: e.pointerId, x: e.clientX, y: e.clientY };
         try {
           e.currentTarget.setPointerCapture(e.pointerId);
         } catch {
           dragStart.current = null;
         }
       } : undefined}
-      onPointerMove={onUndock ? (e) => {
-        const start = dragStart.current;
-        if (!start || start.pointer !== e.pointerId) return;
-        if (!(e.buttons & 1)) {
-          dragStart.current = null;
-          return;
-        }
-        if (Math.hypot(e.clientX - start.x, e.clientY - start.y) >= 16) start.moved = true;
-      } : undefined}
-      onPointerCancel={() => { dragStart.current = null; }}
       onPointerUp={onUndock ? (e) => {
         const start = dragStart.current;
         dragStart.current = null;
-        if (!start?.moved || start.pointer !== e.pointerId || e.button !== 0) return;
+        if (!start || start.pointer !== e.pointerId) return;
         const outside = e.clientX < 0 || e.clientX >= window.innerWidth ||
           e.clientY < 0 || e.clientY >= window.innerHeight;
-        if (outside && Math.hypot(e.clientX - start.x, e.clientY - start.y) >= 16) {
-          detachedClick.current = true;
+        const belowStrip = e.clientY - start.y >= 80;
+        if (belowStrip || (outside && Math.hypot(e.clientX - start.x, e.clientY - start.y) >= 16)) {
           onUndock();
         }
       } : undefined}

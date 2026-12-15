@@ -16,8 +16,8 @@ async-trait = "0.1"
 zeroize = "1"
 tempfile = "3"
 uuid = { version = "1", features = ["v4"] }
-if-addrs = "0.15"
+if-addrs.workspace = true
 
 open = "5"
 
-base64 = "0.22"
+base64.workspace = true

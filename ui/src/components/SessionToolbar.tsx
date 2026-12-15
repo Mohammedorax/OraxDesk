@@ -30,6 +30,10 @@ import { useT, type Translate } from "../lib/i18n";
 import type { LocalCursor } from "../state/SettingsContext";
 import type { CaptureStatus } from "../lib/tauri";
 import { classNames, formatBps, fullscreenHint, isMac, modKeyLabel } from "../lib/util";
+import { protocolShortName } from "../lib/types";
+import { supportHealth } from "../lib/supportHealth";
+import { SessionClock } from "./SessionClock";
+import "../styles/sessionCopy.css";
 import type { ConnectionQuality } from "../lib/connectionQuality";
 import { safeInvoke } from "../lib/tauri";
 import {
@@ -144,6 +148,8 @@ function storeLayout(key: string, value: string): void {
 
 export interface SessionToolbarProps {
   desktopName: string;
+  connectedSince: number | null;
+  awaitingPicture?: boolean;
   /**
    * Which protocol this session speaks. Four rows differ, and each for its
    * own reason, written out where it is gated rather than as a list here.
@@ -208,9 +214,6 @@ export interface SessionToolbarProps {
   onPassthrough: (v: boolean) => void;
   /** Open the "why we need Accessibility" explainer before any OS prompt. */
   onCapturePermission: () => void;
-  onSmartKeyboard: () => void;
-  onDock?: () => void;
-  docking: boolean;
   onSendCombo: (combo: "ctrl-alt-del" | "cmd-tab" | "win" | "alt-f4" | "escape") => void;
   onClipboardSend: () => void;
   clipboardAvailable?: boolean;
@@ -754,21 +757,21 @@ export function SessionToolbar(props: SessionToolbarProps): ReactNode {
         ? true
         : Number(style.top) - origin.y < viewport.h * 0.6;
 
-  // Zero means "never measured", not "instant": the core leaves it at 0 until
-  // a probe completes, and a session showing a confident "0ms" while the real
-  // round trip was ~290ms is worse than showing nothing (issue #1).
-  const rtt = props.connectionQuality?.sample.rttMs ?? props.stats?.rtt_ms ?? null;
-  const latency = rtt !== null && rtt > 0 ? rtt : null;
-  const pictureDelay = props.stats?.rtt_source === "update-pipeline";
+  const health = supportHealth(props.state, props.localOffline, props.stats, props.connectionQuality);
+  const healthLabel = t(`session.health.${health}`);
+  const route = props.state.state === "connected" && !props.localOffline
+    ? props.connectionQuality?.sample.route : null;
+  const routeLabel = route === "direct" ? t("session.routeDirect")
+    : route === "relay" ? t("session.routeRelay") : null;
   const boundaryQualityDisabled = props.protocol === "boundary" &&
     (props.state.state !== "connected" || !props.boundaryScreenQuality);
-  const latencyColor = props.localOffline ? "bg-danger"
-    : props.connectionQuality?.weak ? "bg-warning"
-    : latency === null || pictureDelay ? "bg-tertiary/50"
-    : latency < 120 ? "bg-success" : "bg-warning";
-  const connectionLabel = t(props.localOffline ? "session.connectionInfoOffline"
-    : props.connectionQuality?.weak ? "session.connectionInfoWeak"
-    : "session.connectionInfoHint");
+  const latencyColor = health === "poor" || health === "offline" ? "bg-danger"
+    : health === "limited" || health === "reconnecting" ? "bg-warning"
+    : health === "excellent" || health === "good" ? "bg-success" : "bg-tertiary/50";
+  const protocol = protocolShortName(props.protocol, t);
+  const connectionLabel = [t("session.connectionInfo"), props.desktopName, protocol, routeLabel,
+    props.awaitingPicture ? t("overlay.firstPicture") : props.state.state === "connected" ? t("ssh.connected") : null,
+    health === "unavailable" ? null : healthLabel].filter(Boolean).join(" · ");
 
   const capturing = props.captureStatus.state === "active";
 
@@ -824,7 +827,7 @@ export function SessionToolbar(props: SessionToolbarProps): ReactNode {
   }
 
   return (
-    <div ref={rootRef} style={style}>
+    <div ref={rootRef} style={style} className="session-copy">
       <div
         role="toolbar"
         aria-label={t("session.controls")}
@@ -899,11 +902,16 @@ export function SessionToolbar(props: SessionToolbarProps): ReactNode {
               onClick={props.onConnectionInfo}
             >
               <span aria-hidden="true" className={`h-2 w-2 rounded-full ${latencyColor}`} />
-              {/* Fixed width, right-aligned: the figure changes every second, and
-                  letting it size itself made the whole toolbar twitch sideways as
-                  the reading moved between "-", "9ms" and "290ms". */}
-              <span dir="ltr" className="inline-block min-w-[5ch] text-end text-xs tabular-nums text-secondary">
-                {latency !== null && !props.localOffline ? `${Math.round(latency)}ms` : "—"}
+              <span className="grid max-w-52 gap-0.5 text-start text-xs leading-tight">
+                <span className="flex min-w-0 items-center gap-1.5 font-medium">
+                  <bdi className="truncate">{props.desktopName}</bdi>
+                  <bdi className="shrink-0 text-accent">{protocol}</bdi>
+                </span>
+                <span className="flex items-center gap-1.5 whitespace-nowrap text-2xs text-secondary">
+                  <span>{props.awaitingPicture ? t("overlay.firstPicture") : health === "unavailable" ? t("ssh.connected") : healthLabel}</span>
+                  {routeLabel && <span>{routeLabel}</span>}
+                  <SessionClock since={props.connectedSince} />
+                </span>
               </span>
             </ToolButton>
 
@@ -1242,13 +1250,13 @@ export function SessionToolbar(props: SessionToolbarProps): ReactNode {
                 {t(props.protocol === "boundary" ? "session.boundaryQualityAuto" : "session.qualityAuto")}
               </MenuRow>
               <MenuRow disabled={boundaryQualityDisabled} selected={props.quality === "high"} onClick={() => props.onQuality("high")}>
-                {t("session.qualitySharp")}
+                {t(props.protocol === "boundary" ? "session.boundaryText" : "session.qualitySharp")}
               </MenuRow>
               <MenuRow disabled={boundaryQualityDisabled} selected={props.quality === "medium"} onClick={() => props.onQuality("medium")}>
                 {t("host.qualityBalanced")}
               </MenuRow>
               <MenuRow disabled={boundaryQualityDisabled} selected={props.quality === "low"} onClick={() => props.onQuality("low")}>
-                {t("session.qualityResponsive")}
+                {t(props.protocol === "boundary" ? "session.boundarySave" : "session.qualityResponsive")}
               </MenuRow>
               <MenuRow disabled={boundaryQualityDisabled} selected={props.quality === "bw"} onClick={() => props.onQuality("bw")}>
                 {t("host.qualityBw")}
@@ -1303,7 +1311,6 @@ export function SessionToolbar(props: SessionToolbarProps): ReactNode {
               />
               <div className="mt-1 border-t border-subtle pt-1">
                 <p className="px-2.5 py-1 text-2xs text-tertiary">{t("session.sendToRemote")}</p>
-                <MenuRow disabled={props.viewOnly} onClick={() => { setOpenMenu(null); props.onSmartKeyboard(); }}>{t("session.smartKeyboard")}</MenuRow>
                 <MenuRow onClick={() => props.onSendCombo("ctrl-alt-del")}>Ctrl+Alt+Del</MenuRow>
                 <MenuRow onClick={() => props.onSendCombo("cmd-tab")}>Cmd/Alt+Tab</MenuRow>
                 <MenuRow onClick={() => props.onSendCombo("win")}>{t("session.keyWindows")}</MenuRow>
@@ -1312,7 +1319,6 @@ export function SessionToolbar(props: SessionToolbarProps): ReactNode {
               </div>
             </div>
           ) : null}
-          {props.onDock && <MenuRow disabled={props.docking} onClick={props.onDock}>{t("session.dockTab")}</MenuRow>}
           {/*
             What folded away, offered back.
 
@@ -1736,14 +1742,14 @@ export function SessionStatusDetails({
       cancelled = true;
     };
   }, []);
-  const route = connectionQuality?.sample.route;
-  const rtt = connectionQuality?.sample.rttMs ?? stats?.rtt_ms ?? null;
-  const pictureDelay = stats?.rtt_source === "update-pipeline";
+  const route = connectionQuality?.sample.route ?? "unknown";
+  const rtt = connectionQuality?.sample.rttMs ?? (stats?.rtt_source === "none" ? null : stats?.rtt_ms ?? null);
+  const pictureDelay = !connectionQuality?.sample.rttMs && stats?.rtt_source === "update-pipeline";
   const receivedFps = connectionQuality?.sample.receivedFps;
   return (
     <div className="text-sm">
-      <p className="mb-2 break-words font-medium text-primary">{desktopName}</p>
-      {viaProxy ? <p className="mb-2 text-xs text-secondary">{t("session.viaProxy")}</p> : null}
+      <p className="mb-2 break-words font-medium text-primary"><bdi>{desktopName}</bdi></p>
+      {viaProxy && route === "unknown" ? <p className="mb-2 text-xs text-secondary">{t("session.viaProxy")}</p> : null}
       {localOffline || connectionQuality?.weak ? (
         <p role="status" className="mb-3 rounded-md bg-inset px-3 py-2 text-xs text-warning">
           {t(localOffline ? "diagnose.localOffline" : connectionQuality?.cause === "screen"
@@ -1764,7 +1770,7 @@ export function SessionStatusDetails({
         ) : null}
         <dt className="text-tertiary">{t(pictureDelay ? "session.pictureDelay" : "session.latency")}</dt>
         <dd className="tabular-nums text-primary">
-          {rtt !== null && rtt > 0 ? <bdi>{Math.round(rtt)} ms</bdi> : t("session.latencyUnavailable")}
+          {rtt !== null && Number.isFinite(rtt) && rtt > 0 ? <bdi>{Math.round(rtt)} ms</bdi> : t("session.latencyUnavailable")}
         </dd>
         {pictureSize ? (
           <>
@@ -1819,6 +1825,7 @@ export function SessionStatusDetails({
       ) : !connectionQuality ? (
         <p className="text-xs text-tertiary">{t("session.statsLater")}</p>
       ) : null}
+      <p className="mt-2 text-xs text-tertiary">{t("session.missingMetrics")}</p>
     </div>
   );
 }

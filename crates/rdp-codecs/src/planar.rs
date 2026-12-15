@@ -235,15 +235,9 @@ fn decode_plane(
     plane: &mut [u8],
     w: usize,
     h: usize,
-    rle: bool,
 ) -> Result<(), DecodeError> {
-    if rle {
-        decode_plane_rle(r, plane, w, h)?;
-        undo_delta(plane, w, h);
-    } else {
-        // Raw planes carry no delta encoding at all (MS-RDPEGDI 3.1.9.2).
-        plane[..w * h].copy_from_slice(r.take(w * h)?);
-    }
+    decode_plane_rle(r, plane, w, h)?;
+    undo_delta(plane, w, h);
     Ok(())
 }
 
@@ -458,17 +452,27 @@ pub fn decode(
         (w, h)
     };
     let plane_len = w * h;
-    scratch.grow(plane_len);
-    let [alpha, p1, p2, p3] = scratch.planes(plane_len);
-
-    // Plane order on the wire: alpha when present, then the three colour
-    // planes (MS-RDPEGDI 2.2.2.5.1).
-    if !na {
-        decode_plane(&mut r, alpha, w, h, rle)?;
-    }
-    decode_plane(&mut r, p1, w, h, rle)?;
-    decode_plane(&mut r, p2, sw, sh, rle)?;
-    decode_plane(&mut r, p3, sw, sh, rle)?;
+    // Raw planes already have their final layout. Borrow all of them
+    // (including discarded alpha) before writing any destination pixels.
+    let (alpha, p1, p2, p3): (&[u8], &[u8], &[u8], &[u8]) = if rle {
+        scratch.grow(plane_len);
+        let [alpha, p1, p2, p3] = scratch.planes(plane_len);
+        if !na {
+            decode_plane(&mut r, alpha, w, h)?;
+        }
+        decode_plane(&mut r, p1, w, h)?;
+        decode_plane(&mut r, p2, sw, sh)?;
+        decode_plane(&mut r, p3, sw, sh)?;
+        (alpha, p1, p2, p3)
+    } else {
+        let alpha = if na { &[][..] } else { r.take(plane_len)? };
+        (
+            alpha,
+            r.take(plane_len)?,
+            r.take(sw * sh)?,
+            r.take(sw * sh)?,
+        )
+    };
     if r.remaining() > TRAILING_SLACK {
         return Err(DecodeError::Range {
             what: "planar trailing bytes",
@@ -891,6 +895,20 @@ mod tests {
                 let _ = decode(&body, true, &mut scratch, &mut v);
             }
         }
+    }
+
+    #[test]
+    fn raw_planes_borrow_input_and_validate_discarded_alpha() {
+        let mut pool = PlanarScratch::new();
+        let mut out = [99; 8];
+        let mut v = view(&mut out, 2, 1, RowOrder::TopDown);
+        let packet = [0, 7, 8, 10, 11, 20, 21, 30, 31];
+        assert!(decode(&packet[..8], false, &mut pool, &mut v).is_err());
+        assert_eq!(out, [99; 8]);
+        let mut v = view(&mut out, 2, 1, RowOrder::TopDown);
+        decode(&packet, true, &mut pool, &mut v).unwrap();
+        assert_eq!(out, [10, 20, 30, 7, 11, 21, 31, 8]);
+        assert_eq!(pool.bytes(), 0);
     }
 
     #[test]

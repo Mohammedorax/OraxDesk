@@ -44,7 +44,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod dial;
 pub mod directory;
+mod pending;
 pub mod keys;
 
 pub use keys::RegistryKey;
@@ -423,7 +425,15 @@ impl Client {
 
     fn url(&self, path: &str) -> Url {
         let mut url = self.base.clone();
-        url.set_path(path);
+        if let Some(number_path) = path
+            .strip_suffix("?include=address")
+            .filter(|p| p.starts_with("/v1/devices/by-number/"))
+        {
+            url.set_path(number_path);
+            url.set_query(Some("include=address"));
+        } else {
+            url.set_path(path);
+        }
         url
     }
 
@@ -720,6 +730,12 @@ impl Client {
     }
 
     /// The public record for a device id.
+    // Only overlapping public reads share work. Never cache a device, address,
+    // or revocation result and never combine signed or consuming requests.
+    async fn call_get(&self, path: &str) -> Result<Value, Error> {
+        pending::read(&self.origin, path, self.get_with_retry(path)).await
+    }
+
     /// A GET, with one retry.
     ///
     /// A read that fails in TRANSIT has changed nothing, so asking again is
@@ -731,7 +747,7 @@ impl Client {
     ///
     /// Only a transport failure is retried. A 404 is an answer, and a 500 is
     /// an answer too; asking again would only make the failure slower.
-    async fn call_get(&self, path: &str) -> Result<Value, Error> {
+    async fn get_with_retry(&self, path: &str) -> Result<Value, Error> {
         match self.call(Method::GET, path, None, None).await {
             Ok(value) => Ok(value),
             Err(Error::Http(error)) if error.is_timeout() || error.is_connect() => {
@@ -754,6 +770,21 @@ impl Client {
             .call_get(&format!("/v1/devices/by-number/{digits}"))
             .await?;
         serde_json::from_value(value).map_err(|error| Error::Decode(error.to_string()))
+    }
+
+    /// A separate signed operation. Routine refresh never requests rotation.
+    pub async fn change_number(&self, keys: &DeviceKeys, current: &str) -> Result<String, Error> {
+        let id = device_id(&keys.identity);
+        let value = self.call(
+            Method::POST,
+            &format!("/v1/devices/{id}/change-number"),
+            Some((&keys.registry, &keys.identity)),
+            Some(json!({ "current": current })),
+        ).await?;
+        value["number"].as_str()
+            .filter(|n| n.len() == 9 && n.bytes().all(|c| c.is_ascii_digit()) && *n != current)
+            .map(str::to_owned)
+            .ok_or_else(|| Error::Decode("Invalid replacement number".into()))
     }
 
     /// Revokes this device. Pending codes are dropped by the Worker.
@@ -820,9 +851,14 @@ impl Client {
     pub async fn lookup_address(&self, id: &str) -> Result<Option<iroh::EndpointAddr>, Error> {
         let value = self.call_get(&format!("/v1/devices/{id}/address")).await;
         match value {
-            Ok(value) => serde_json::from_value(value)
-                .map(Some)
-                .map_err(|error| Error::Decode(error.to_string())),
+            Ok(value) => {
+                let addr: iroh::EndpointAddr = serde_json::from_value(value)
+                    .map_err(|error| Error::Decode(error.to_string()))?;
+                if addr.id.to_string() != id {
+                    return Err(Error::Decode("directory address identity mismatch".into()));
+                }
+                Ok(Some(addr))
+            }
             // A device that has not published is not an error: it is the
             // ordinary answer for a machine the directory has never heard of.
             Err(Error::Api { status: 404, .. }) => Ok(None),

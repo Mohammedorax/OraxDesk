@@ -2,12 +2,27 @@
 
 mod audio;
 mod dns;
+pub mod perf;
 mod session;
 pub mod tools;
 pub mod unattended;
 mod wire;
 use anyhow::{Result, ensure};
 pub use audio::Audio;
+
+/// Codec agreement only. This never grants access to a display.
+#[derive(Clone, Copy, Debug)]
+pub struct AvcV1(());
+impl AvcV1 {
+    /// Both peers must explicitly opt in and retain an ordered software fallback.
+    pub fn negotiate(
+        offer: Option<bool>,
+        accept: Option<bool>,
+        delta_pipeline: bool,
+    ) -> Option<Self> {
+        (offer == Some(true) && accept == Some(true) && delta_pipeline).then_some(Self(()))
+    }
+}
 use image::{ImageDecoder, ImageEncoder};
 pub type AudioSender = tokio::sync::mpsc::Sender<Audio>;
 pub use session::{
@@ -18,6 +33,7 @@ pub use session::{
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ConnectionFailure {
     ReceiverUnavailable,
+    RouteTimedOut,
     Unreachable,
     TimedOut,
     ApprovalTimedOut,
@@ -29,6 +45,7 @@ impl ConnectionFailure {
     fn symbol(self) -> &'static str {
         match self {
             Self::ReceiverUnavailable => "boundary-receiver-off",
+            Self::RouteTimedOut => "boundary-route-timeout",
             Self::Unreachable => "boundary-unreachable",
             Self::TimedOut => "timed-out",
             Self::ApprovalTimedOut => "boundary-approval-timeout",
@@ -42,6 +59,7 @@ impl std::fmt::Display for ConnectionFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::ReceiverUnavailable => "The computer has not published an address. Enable unattended access or use an invitation",
+            Self::RouteTimedOut => "No secure route answered before the connection deadline",
             Self::Unreachable => "Cannot reach the computer",
             Self::TimedOut => "Connection timed out",
             Self::ApprovalTimedOut => "Approval timed out",
@@ -52,25 +70,6 @@ impl std::fmt::Display for ConnectionFailure {
 }
 
 impl std::error::Error for ConnectionFailure {}
-
-/// Connectivity failures that may clear while restoring an established session.
-pub fn is_transient_connect_failure(error: &anyhow::Error) -> bool {
-    if let Some(failure) = error.downcast_ref::<ConnectionFailure>() {
-        return matches!(
-            failure,
-            ConnectionFailure::ReceiverUnavailable
-                | ConnectionFailure::Unreachable
-                | ConnectionFailure::TimedOut
-        );
-    }
-    use iroh::endpoint::ConnectionError;
-    error.chain().any(|cause| {
-        matches!(
-            cause.downcast_ref::<ConnectionError>(),
-            Some(ConnectionError::TimedOut | ConnectionError::Reset)
-        )
-    })
-}
 
 pub fn failure_symbol(error: &anyhow::Error) -> Option<&'static str> {
     if let Some(failure) = error.downcast_ref::<ConnectionFailure>() {
@@ -92,16 +91,60 @@ use std::io::Cursor;
 const JPEG_QUALITY: u8 = 70;
 pub use wire::{Button, Grants, Input, Invitation, Key, ScreenQuality};
 
-/// Opens a separate capture source on the calling thread.
-pub type CaptureFactory = Box<dyn FnOnce() -> Result<Box<dyn Desktop>> + Send>;
+/// Capture-local rectangles in output coordinates. Moves are (source x,y,destination x,y,w,h).
+#[derive(Default)]
+pub struct Damage {
+    pub moves: Vec<[u32; 6]>,
+    pub dirty: Vec<[u32; 4]>,
+}
+/// Session-local encoder created after consent and negotiation.
+pub trait VideoEncoder: Send {
+    /// One expired picture can still be inside the driver. Do not replace
+    /// its worker or send any predicted successor until a new IDR.
+    fn draining(&self) -> bool {
+        false
+    }
+    /// Return false while hardware is initializing. The current picture
+    /// must still be sent through the negotiated image pipeline.
+    fn ready(&mut self, _width: u32, _height: u32, _bps: u32) -> Result<bool> {
+        Ok(true)
+    }
+    /// A worker may retain the immutable picture until its native submit
+    /// returns, including when the calling side times out.
+    fn encode_shared(
+        &mut self,
+        frame: std::sync::Arc<Frame>,
+        bps: u32,
+        key: bool,
+    ) -> Result<(Vec<u8>, bool)> {
+        self.encode(&frame, bps, key)
+    }
+    /// Synchronous, ordered, one access unit. Called outside the desktop input thread.
+    fn encode(&mut self, frame: &Frame, bps: u32, key: bool) -> Result<(Vec<u8>, bool)>;
+}
+
+pub struct VideoUpdate {
+    pub timing: perf::Stamp,
+    pub width: u16,
+    pub height: u16,
+    pub key: bool,
+    pub bytes: Vec<u8>,
+    pub uploaded: tokio::sync::oneshot::Sender<bool>,
+}
 
 /// Implemented by a local platform backend, created only after consent.
 pub trait Desktop {
-    /// Open a screen source on its own thread when the backend supports it.
-    fn capture_factory(&self) -> Result<Option<CaptureFactory>> {
-        Ok(None)
+    fn video_encoder(&self, _agreement: AvcV1) -> Option<Box<dyn VideoEncoder>> {
+        None
+    }
+    fn take_damage(&mut self) -> Option<Damage> {
+        None
     }
     fn capture(&mut self) -> Result<Frame>;
+    /// Return None while a single requested frame is pending.
+    fn poll_capture(&mut self, _refresh: bool) -> Result<Option<Frame>> {
+        self.capture().map(Some)
+    }
     fn input(&mut self, input: Input) -> Result<()>;
     fn release(&mut self);
     fn clipboard(&mut self) -> Option<String> {
@@ -118,7 +161,6 @@ pub trait Desktop {
 }
 #[derive(Clone, Debug)]
 pub struct Frame {
-    pub captured_ms: Option<u64>,
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
@@ -138,7 +180,7 @@ impl Frame {
         image::codecs::png::PngEncoder::new_with_quality(
             &mut bytes,
             image::codecs::png::CompressionType::Fast,
-            image::codecs::png::FilterType::Sub,
+            image::codecs::png::FilterType::Adaptive,
         )
         .write_image(
             &self.rgba,
@@ -205,6 +247,9 @@ impl Frame {
     }
     /// A PNG or a JPEG screen, told apart by its first bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
+        Self::decode_sized(bytes, None)
+    }
+    fn decode_sized(bytes: &[u8], expected: Option<(u32, u32)>) -> Result<Self> {
         ensure!(bytes.len() <= wire::MAX_FRAME, "Screen packet is too large");
         let mut limits = image::Limits::default();
         limits.max_image_width = Some(wire::MAX_SIDE);
@@ -215,79 +260,30 @@ impl Frame {
             decoder.set_limits(limits)?;
             let (width, height) = decoder.dimensions();
             dimensions(width, height)?;
+            ensure!(
+                expected.is_none_or(|s| s == (width, height)),
+                "Invalid region size"
+            );
             image::DynamicImage::from_decoder(decoder)?
         } else {
             let decoder = image::codecs::png::PngDecoder::with_limits(Cursor::new(bytes), limits)?;
             let (width, height) = decoder.dimensions();
             dimensions(width, height)?;
+            ensure!(
+                expected.is_none_or(|s| s == (width, height)),
+                "Invalid region size"
+            );
             image::DynamicImage::from_decoder(decoder)?
         };
         let (width, height) = (image.width(), image.height());
         let rgba = image.into_rgba8().into_raw();
         Ok(Self {
-            captured_ms: None,
             width,
             height,
             rgba,
         })
     }
 }
-/// Return a small changed rectangle suitable for lossless screen updates.
-/// Larger changes and incompatible buffers require a complete screen.
-pub fn changed_region(
-    width: u32,
-    height: u32,
-    previous: &[u8],
-    current: &[u8],
-) -> Option<(u32, u32, Frame)> {
-    dimensions(width, height).ok()?;
-    let expected = width as usize * height as usize * 4;
-    if previous.len() != expected || current.len() != expected {
-        return None;
-    }
-    let stride = width as usize * 4;
-    let (mut left, mut top, mut right, mut bottom) = (width, height, 0, 0);
-    for (y, (a, b)) in previous
-        .chunks_exact(stride)
-        .zip(current.chunks_exact(stride))
-        .enumerate()
-    {
-        if a == b {
-            continue;
-        }
-        let mut row = a.chunks_exact(4).zip(b.chunks_exact(4));
-        let x = row.position(|(a, b)| a != b)? as u32;
-        let end = row
-            .rposition(|(a, b)| a != b)
-            .map_or(x + 1, |i| x + 2 + i as u32);
-        left = left.min(x);
-        right = right.max(end);
-        top = top.min(y as u32);
-        bottom = y as u32 + 1;
-    }
-    if bottom == 0
-        || u64::from(right - left) * u64::from(bottom - top) * 2
-            >= u64::from(width) * u64::from(height)
-    {
-        return None;
-    }
-    let mut rgba = Vec::with_capacity(((right - left) * (bottom - top) * 4) as usize);
-    for y in top..bottom {
-        let start = y as usize * stride + left as usize * 4;
-        rgba.extend_from_slice(&current[start..start + (right - left) as usize * 4]);
-    }
-    Some((
-        left,
-        top,
-        Frame {
-            width: right - left,
-            height: bottom - top,
-            rgba,
-            captured_ms: None,
-        },
-    ))
-}
-
 fn dimensions(width: u32, height: u32) -> Result<()> {
     ensure!(
         width > 0
@@ -302,46 +298,9 @@ fn dimensions(width: u32, height: u32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn distinguishes_temporary_dial_failures_from_approval_failures() {
-        for failure in [
-            ConnectionFailure::ReceiverUnavailable,
-            ConnectionFailure::Unreachable,
-            ConnectionFailure::TimedOut,
-        ] {
-            assert!(is_transient_connect_failure(
-                &anyhow::Error::new(failure).context("dial failed")
-            ));
-        }
-        for failure in [
-            ConnectionFailure::Declined,
-            ConnectionFailure::ApprovalTimedOut,
-        ] {
-            assert!(!is_transient_connect_failure(&failure.into()));
-        }
-        assert!(!is_transient_connect_failure(&anyhow::anyhow!(
-            "password rejected"
-        )));
-    }
-
-    #[test]
-    fn recognizes_lost_connections_in_stream_errors_during_redial() {
-        use iroh::endpoint::{ConnectionError, ReadError, ReadExactError, WriteError};
-        let read = ReadExactError::ReadError(ReadError::ConnectionLost(ConnectionError::TimedOut));
-        let write = WriteError::ConnectionLost(ConnectionError::Reset);
-        assert!(is_transient_connect_failure(&read.into()));
-        assert!(is_transient_connect_failure(&write.into()));
-        assert!(!is_transient_connect_failure(
-            &anyhow::Error::new(ReadError::ConnectionLost(ConnectionError::TimedOut))
-                .context(ConnectionFailure::ApprovalTimedOut)
-        ));
-    }
-
     #[test]
     fn frames_are_lossless_and_bounded() {
         let frame = Frame {
-            captured_ms: None,
             width: 2,
             height: 1,
             rgba: vec![12, 34, 56, 255, 7, 8, 9, 255],
@@ -352,7 +311,6 @@ mod tests {
         );
         assert!(
             Frame {
-                captured_ms: None,
                 width: u32::MAX,
                 height: 1,
                 rgba: vec![]
@@ -379,7 +337,6 @@ mod screen_tests {
             })
             .collect();
         let frame = Frame {
-            captured_ms: None,
             width,
             height,
             rgba,

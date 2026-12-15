@@ -312,7 +312,10 @@ async fn the_request_pipeline_resumes_with_one_request_when_continuous_updates_e
 ///
 /// Stats events are the visible proxy: one per tick, and none at all while
 /// the tick is starved.
-#[tokio::test]
+// The sender, receiver and draining consumer must be able to run concurrently.
+// On a single executor the mock yields after each update and can leave the
+// reader idle even when the test asks for a saturated stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn the_observation_tick_keeps_running_under_a_continuous_flood() {
     let server = MockServer::start(
         MockConfig::new()
@@ -369,6 +372,7 @@ async fn the_observation_tick_keeps_running_under_a_continuous_flood() {
             _ => None,
         })
         .fold(0.0f32, f32::max);
+    println!("DUTY,{ticks},{busiest}");
     assert!(
         busiest > 0.5,
         "a flooded session should report a high duty cycle, got {busiest}"

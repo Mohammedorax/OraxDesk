@@ -10,7 +10,8 @@
  * only. Paths are never assembled here from remote data, they go straight
  * back to Rust, which normalises them and rejects `..` traversal.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import "../styles/sessionCopy.css";
 import {
   breadcrumbs,
   isHidden,
@@ -175,15 +176,15 @@ export function FilePanel({ files, hostName, onClose, transport }: FilePanelProp
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="@container m-auto flex h-[min(88vh,760px)] w-[min(96vw,1180px)] max-w-full flex-col overflow-hidden rounded-lg border border-subtle bg-surface shadow-(--shadow-pop)">
+      <div className="file-manager session-copy m-auto flex h-[min(88vh,760px)] w-[min(96vw,1180px)] flex-col overflow-y-auto rounded-lg border border-subtle bg-surface shadow-(--shadow-pop)">
         {/* ------------------------------------------------------- header */}
-        <div className="flex items-center justify-between border-b border-subtle px-4 py-2.5">
-          <h2 className="truncate text-sm font-semibold text-primary">
+        <div className="session-panel-heading flex items-center justify-between gap-2 border-b border-subtle px-4 py-2.5">
+          <h2 className="truncate text-base font-semibold text-primary" title={hostName}>
             {t("files.title", { host: hostName })}
           </h2>
-          <div className="flex items-center gap-2">
+          <div className="flex min-w-0 items-center gap-2">
             {conn.state === "connected" ? (
-              <bdi dir="ltr" className="text-2xs text-tertiary">
+              <bdi dir="ltr" className="truncate text-xs text-secondary">
                 {transport === "boundary" ? "Boundary" : `${conn.username}@${conn.host} · SFTP`}
               </bdi>
             ) : null}
@@ -221,7 +222,7 @@ export function FilePanel({ files, hostName, onClose, transport }: FilePanelProp
         ) : null}
 
         {conn.state === "error" ? (
-          <div className="border-b border-subtle bg-danger-subtle px-4 py-2.5 text-sm text-danger">
+          <div role="alert" className="break-words border-b border-subtle bg-danger-subtle px-4 py-2.5 text-sm text-danger">
             {conn.message}
           </div>
         ) : null}
@@ -232,20 +233,7 @@ export function FilePanel({ files, hostName, onClose, transport }: FilePanelProp
         ) : null}
 
         {/* -------------------------------------------------------- panes */}
-        <div className="flex min-h-0 flex-1 flex-col @[800px]:flex-row">
-          <div className="flex shrink-0 gap-2 border-b border-subtle px-3 py-2 @[800px]:hidden" role="group" aria-label={t("files.panes")}>
-            {(["local", "remote"] as const).map((pane) => (
-              <button
-                key={pane}
-                type="button"
-                className={classNames("min-w-0 flex-1 truncate px-2 py-1 text-xs", focused === pane ? "btn-primary" : "btn-secondary")}
-                aria-pressed={focused === pane}
-                onClick={() => setFocused(pane)}
-              >
-                {pane === "local" ? t("files.localPane") : t("files.remotePane", { host: hostName })}
-              </button>
-            ))}
-          </div>
+        <div className="file-panes flex flex-1">
           <FilePane
             pane="local"
             title={t("files.localPane")}
@@ -261,10 +249,10 @@ export function FilePanel({ files, hostName, onClose, transport }: FilePanelProp
 
           {/* transfer buttons live between the panes, arrows pointing the
               way the bytes go */}
-          <div className="order-last flex shrink-0 flex-wrap items-center justify-center gap-2 border-t border-subtle bg-inset/40 p-2 @[800px]:order-none @[800px]:w-24 @[800px]:flex-col @[800px]:border-x @[800px]:border-t-0">
+          <div className="file-directions flex w-28 shrink-0 flex-col items-center justify-center gap-2 border-x border-subtle bg-inset/40 px-2">
             <button
               type="button"
-              className="btn-primary px-2 py-1.5 text-xs @[800px]:w-full"
+              className="btn-primary w-full px-2 py-1.5 text-xs"
               disabled={!canTransfer || busy || hasSelectedLocalFolder}
               title={
                 canTransfer
@@ -277,7 +265,7 @@ export function FilePanel({ files, hostName, onClose, transport }: FilePanelProp
             </button>
             <button
               type="button"
-              className="btn-secondary px-2 py-1.5 text-xs @[800px]:w-full"
+              className="btn-secondary w-full px-2 py-1.5 text-xs"
               disabled={!canTransfer || !files.remote.path || pasteStatus === "reading"}
               title={t("files.pasteTitle")}
               onClick={() => void pasteFiles()}
@@ -286,7 +274,7 @@ export function FilePanel({ files, hostName, onClose, transport }: FilePanelProp
             </button>
             <button
               type="button"
-              className="btn-secondary px-2 py-1.5 text-xs @[800px]:w-full"
+              className="btn-secondary w-full px-2 py-1.5 text-xs"
               disabled={!canDownload}
               title={t("files.downloadTitle")}
               onClick={() => void doDownload()}
@@ -310,11 +298,11 @@ export function FilePanel({ files, hostName, onClose, transport }: FilePanelProp
         </div>
 
         {hasSelectedLocalFolder || hasSelectedRemoteFolder ? (
-          <p role="status" className="px-3 py-1 text-xs text-secondary">{t("files.folderTransferUnavailable")}</p>
+          <p role="status" className="border-t border-subtle bg-inset px-3 py-2 text-xs text-secondary">{t("files.folderTransferUnavailable")}</p>
         ) : null}
 
         {/* ------------------------------------------------------ toolbar */}
-        <div className="flex flex-wrap items-center gap-2 border-t border-subtle px-3 py-2">
+        <div className="file-actions flex flex-wrap items-center gap-2 border-t border-subtle px-3 py-2">
           <button
             type="button"
             className="btn-secondary px-2.5 py-1 text-xs"
@@ -362,7 +350,7 @@ export function FilePanel({ files, hostName, onClose, transport }: FilePanelProp
             </button>
           ) : null}
           <span className="flex-1" />
-          <span className="hidden text-2xs text-tertiary @[540px]:block">
+          <span className="text-2xs text-tertiary">
             {t("files.keysHint")}
           </span>
         </div>
@@ -448,6 +436,7 @@ function FilePane({
 }: FilePaneProps): ReactNode {
   const t = useT();
   const lang = useLang();
+  const listId = useId();
   const listRef = useRef<HTMLDivElement>(null);
   const [cursor, setCursor] = useState(0);
 
@@ -556,17 +545,18 @@ function FilePane({
   return (
     <section
       className={classNames(
-        "min-h-0 min-w-0 flex-1 flex-col @[800px]:flex",
-        focused ? "flex bg-surface" : "hidden bg-surface/70",
+        "file-pane flex min-w-0 flex-1 flex-col",
+        focused ? "bg-surface" : "bg-surface/70",
       )}
       aria-label={title}
+      data-focused={focused}
       onPointerDown={() => {
         onFocus();
         listRef.current?.focus();
       }}
     >
       <header className="flex items-center gap-2 border-b border-subtle px-3 py-1.5">
-        <span className="shrink-0 text-2xs font-medium uppercase tracking-wide text-tertiary">
+        <span className="min-w-0 truncate text-sm font-semibold" title={title}>
           {title}
         </span>
         <span className="flex-1" />
@@ -577,6 +567,7 @@ function FilePane({
             state.showHidden ? "text-accent" : "text-tertiary hover:text-primary",
           )}
           aria-pressed={state.showHidden}
+          aria-label={state.showHidden ? t("files.hideHidden") : t("files.showHidden")}
           title={state.showHidden ? t("files.hideHidden") : t("files.showHidden")}
           onClick={() => files.setShowHidden(pane, !state.showHidden)}
         >
@@ -586,6 +577,7 @@ function FilePane({
           type="button"
           className="rounded-sm p-1 text-tertiary hover:text-primary"
           title={t("gethelp.refresh")}
+          aria-label={t("gethelp.refresh")}
           onClick={() => files.refresh(pane)}
         >
           <IconRefresh size={14} />
@@ -593,19 +585,20 @@ function FilePane({
       </header>
 
       {/* breadcrumbs */}
-      <nav className="flex flex-wrap items-center gap-0.5 border-b border-subtle px-3 py-1 text-xs" aria-label={t("files.locationAria", { pane: title })}>
+      <nav className="flex items-center gap-0.5 overflow-x-auto border-b border-subtle px-3 py-1 text-xs" aria-label={t("files.locationAria", { pane: title })}>
         {crumbs.length === 0 ? (
           <span className="text-tertiary">-</span>
         ) : (
           crumbs.map((c, i) => (
-            <span key={`${c.path}-${i}`} className="flex items-center">
-              {i > 0 ? <IconChevronRight size={11} className="text-tertiary" /> : null}
+            <span key={`${c.path}-${i}`} className="flex shrink-0 items-center">
+              {i > 0 ? <IconChevronRight size={11} className="text-tertiary rtl:rotate-180" /> : null}
               <button
                 type="button"
                 className="max-w-40 truncate rounded-sm px-1 py-0.5 text-secondary hover:bg-inset hover:text-primary"
+                title={c.path}
                 onClick={() => files.navigate(pane, c.path)}
               >
-                {c.label}
+                <bdi>{c.label}</bdi>
               </button>
             </span>
           ))
@@ -613,12 +606,10 @@ function FilePane({
       </nav>
 
       {/* column headers / sort */}
-      <div className="grid grid-cols-[minmax(0,1fr)_4rem] items-center gap-2 border-b border-subtle px-3 py-1 text-2xs text-tertiary @[540px]:grid-cols-[minmax(0,1fr)_5rem_9rem]">
+      <div className="grid grid-cols-[1fr_5rem_9rem] items-center gap-2 border-b border-subtle px-3 py-1 text-2xs text-tertiary">
         <SortButton label={t("files.colName")} active={state.sort === "name"} asc={state.sortAsc} onClick={() => files.setSort(pane, "name")} />
         <SortButton label={t("files.colSize")} active={state.sort === "size"} asc={state.sortAsc} onClick={() => files.setSort(pane, "size")} align="right" />
-        <span className="hidden @[540px]:contents">
-          <SortButton label={t("files.colModified")} active={state.sort === "date"} asc={state.sortAsc} onClick={() => files.setSort(pane, "date")} align="right" />
-        </span>
+        <SortButton label={t("files.colModified")} active={state.sort === "date"} asc={state.sortAsc} onClick={() => files.setSort(pane, "date")} align="right" />
       </div>
 
       {/* rows */}
@@ -626,6 +617,8 @@ function FilePane({
         ref={listRef}
         tabIndex={0}
         role="listbox"
+        aria-busy={state.loading}
+        aria-activedescendant={!disabled && !state.loading && !state.error && visible[cursor] ? `${listId}-${cursor}` : undefined}
         aria-multiselectable="true"
         aria-label={t("files.filesAria", { pane: title })}
         className="min-h-0 flex-1 overflow-y-auto outline-none"
@@ -650,11 +643,12 @@ function FilePane({
             return (
               <div
                 key={entry.path}
+                id={`${listId}-${i}`}
                 role="option"
                 aria-selected={selected}
                 tabIndex={-1}
                 className={classNames(
-                  "grid cursor-default grid-cols-[minmax(0,1fr)_4rem] items-center gap-2 px-3 py-1 text-xs @[540px]:grid-cols-[minmax(0,1fr)_5rem_9rem]",
+                  "grid cursor-default grid-cols-[1fr_5rem_9rem] items-center gap-2 px-3 py-1 text-xs",
                   selected ? "bg-accent/15 text-primary" : "text-secondary hover:bg-inset",
                   i === cursor && focused ? "ring-1 ring-inset ring-(--accent)" : "",
                 )}
@@ -665,13 +659,13 @@ function FilePane({
                   <span className={entry.isDir ? "text-accent" : "text-tertiary"}>
                     {entry.isDir ? <IconFolder size={14} /> : <IconFile size={14} />}
                   </span>
-                  <span className="truncate">{entry.name}</span>
+                  <bdi className="truncate" title={entry.name}>{entry.name}</bdi>
                   {entry.isSymlink ? <span className="shrink-0 text-2xs text-tertiary">↗</span> : null}
                 </span>
                 <span className="text-end tabular-nums text-tertiary">
                   {entry.isDir ? "-" : formatBytes(entry.size)}
                 </span>
-                <span className="hidden truncate text-end tabular-nums text-tertiary @[540px]:block">
+                <span className="truncate text-end tabular-nums text-tertiary">
                   {formatWhen(entry.modified, lang)}
                 </span>
               </div>
@@ -732,9 +726,9 @@ export function TransferQueue({ files }: { files: TransferQueueFiles }): ReactNo
   const finished = files.transfers.filter((t) => !isActiveTransfer(t));
 
   return (
-    <div className="max-h-56 shrink-0 overflow-y-auto border-t border-subtle bg-inset/30">
+    <div className="file-queue max-h-56 shrink-0 overflow-y-auto border-t border-subtle bg-inset/30" role="region" aria-label={t("files.transfers")}>
       <div className="flex items-center gap-2 px-3 py-1.5">
-        <span className="text-2xs font-medium uppercase tracking-wide text-tertiary">
+        <span className="text-xs font-semibold text-secondary">
           {t("files.transfers")}
           {running.length > 0 ? t("files.activeCount", { count: running.length }) : ""}
         </span>
@@ -851,7 +845,6 @@ function TransferRow({
     ? Math.max(0, Math.min(99, Math.floor((transfer.transferred / transfer.total) * 100)))
     : 0;
   const running = transfer.state === "running";
-  const indeterminate = running && !hasTotal;
   const tone =
     transfer.state === "failed"
       ? "bg-danger"
@@ -862,19 +855,19 @@ function TransferRow({
           : "bg-accent";
 
   return (
-    <li className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-sm px-1 py-1 text-2xs">
+    <li className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-sm px-2 py-1.5 text-xs">
       <span className="text-tertiary" aria-hidden="true">
         {transfer.direction === "upload" ? "↑" : "↓"}
       </span>
       <span className="min-w-0 flex-1 basis-24">
-        <span dir="auto" className="block break-words text-secondary">{transfer.name}</span>
+        <span dir="auto" className="block break-words font-medium text-primary">{transfer.name}</span>
         <span className="mt-0.5 block h-1 overflow-hidden rounded-pill bg-inset"
           role={running ? "progressbar" : undefined}
           aria-label={running ? transfer.name : undefined}
           aria-valuenow={running && hasTotal ? pct : undefined}>
           <span
-            className={classNames("block h-full", tone, indeterminate && "motion-safe:animate-pulse")}
-            style={{ width: indeterminate ? "35%" : `${pct}%` }}
+            className={classNames("block h-full", tone)}
+            style={{ width: `${pct}%` }}
           />
         </span>
       </span>
@@ -886,12 +879,12 @@ function TransferRow({
               : formatBytes(transfer.transferred)}
           </bdi>
         ) : completed ? (
-          <>{t("files.done")} · <bdi dir="ltr">100% · {formatBytes(hasTotal ? transfer.total : transfer.transferred)}</bdi></>
+          <>{t("files.done")} · <bdi dir="ltr">100% · {formatBytes(transfer.total)}</bdi></>
         ) : stateLabel(t, transfer)}
       </span>
       <bdi dir="ltr" className="tabular-nums text-tertiary">{running ? formatRate(transfer.bytesPerSec) : ""}</bdi>
       <bdi dir="ltr" className="tabular-nums text-tertiary">
-        {running && hasTotal ? formatEta(transfer.transferred, transfer.total, transfer.bytesPerSec) : ""}
+        {running ? formatEta(transfer.transferred, transfer.total, transfer.bytesPerSec) : ""}
       </bdi>
       {isActiveTransfer(transfer) ? (
         <button

@@ -22,19 +22,19 @@ function update(rects: ReturnType<typeof jpeg>[]) {
 }
 
 describe("coalesceByDamage", () => {
-  it("collapses a video region across frames to the newest", () => {
-    // Three frames all repainting the same region with slightly shifted tiles,
-    // which the exact per-tile pruner cannot collapse.
+  it("does not treat a damage box as proof that every pixel was repainted", () => {
+    // Without exact painted coverage, shifting tiles cannot supersede older
+    // pixels in the gaps. The exact pruner may still remove covered rects.
     const u: DamagedUpdate<ReturnType<typeof jpeg>>[] = [
       { rects: [jpeg(100, 100, 40, 30)], damage: box(100, 100, 200, 150) },
       { rects: [jpeg(110, 105, 42, 28)], damage: box(100, 100, 200, 150) },
       { rects: [jpeg(105, 110, 38, 33)], damage: box(100, 100, 200, 150) },
     ];
     const r = coalesceByDamage(u);
-    expect(r.kept[0]).toHaveLength(0); // superseded
-    expect(r.kept[1]).toHaveLength(0); // superseded
-    expect(r.kept[2]).toHaveLength(1); // newest kept
-    expect(r.dropped).toBe(2);
+    expect(r.kept[0]).toHaveLength(1);
+    expect(r.kept[1]).toHaveLength(1);
+    expect(r.kept[2]).toHaveLength(1);
+    expect(r.dropped).toBe(0);
   });
 
   it("keeps a menu whose damage box no video frame covers", () => {

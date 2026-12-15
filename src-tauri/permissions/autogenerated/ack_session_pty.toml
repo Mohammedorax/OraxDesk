@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-ack-session-pty"
+description = "Enables the ack_session_pty command without any pre-configured scope."
+commands.allow = ["ack_session_pty"]
+
+[[permission]]
+identifier = "deny-ack-session-pty"
+description = "Denies the ack_session_pty command without any pre-configured scope."
+commands.deny = ["ack_session_pty"]

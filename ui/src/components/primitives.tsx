@@ -13,6 +13,7 @@ import { useT } from "../lib/i18n";
 import { usePaneVisible } from "./Pane";
 import { classNames } from "../lib/util";
 import { IconCheck, IconAlert, IconInfo, IconX, IconChevronDown } from "./icons";
+import "../styles/supportDialogs.css";
 
 // ------------------------------------------------------------------- select
 
@@ -149,26 +150,31 @@ export function ContextMenu({
 }): ReactNode {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ x, y });
-  const opener = useRef(document.activeElement);
+
+  useLayoutEffect(() => {
+    const opener = document.activeElement;
+    ref.current?.querySelector<HTMLButtonElement>("button:enabled")?.focus({ preventScroll: true });
+    return () => {
+      if (opener instanceof HTMLElement && opener.isConnected && ref.current?.contains(document.activeElement)) {
+        opener.focus({ preventScroll: true });
+      }
+    };
+  }, []);
 
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
     const r = el.getBoundingClientRect();
     setPos({
-      x: Math.max(4, Math.min(x, window.innerWidth - r.width - 8)),
-      y: Math.max(4, Math.min(y, window.innerHeight - r.height - 8)),
+      x: Math.max(8, Math.min(x, window.innerWidth - r.width - 8)),
+      y: Math.max(8, Math.min(y, window.innerHeight - r.height - 8)),
     });
-    el.querySelector<HTMLButtonElement>("button:enabled")?.focus({ preventScroll: true });
   }, [x, y]);
 
   useEffect(() => {
     const close = (): void => onClose();
     const key = (e: KeyboardEvent): void => {
-      if (e.key === "Escape") {
-        onClose();
-        if (opener.current instanceof HTMLElement) opener.current.focus({ preventScroll: true });
-      }
+      if (e.key === "Escape") onClose();
     };
     window.addEventListener("pointerdown", close);
     window.addEventListener("keydown", key);
@@ -184,23 +190,22 @@ export function ContextMenu({
     <div
       ref={ref}
       role="menu"
-      className="fade-in fixed z-50 max-h-[calc(100vh-1rem)] min-w-44 max-w-[calc(100vw-1rem)] overflow-y-auto rounded-md border border-subtle bg-raised p-1 shadow-(--shadow-pop)"
+      className="support-context-menu fade-in fixed z-50 max-h-[calc(100vh-16px)] min-w-44 overflow-y-auto rounded-md border border-subtle bg-raised p-1 shadow-(--shadow-pop)"
       style={{ left: pos.x, top: pos.y }}
       onPointerDown={(e) => e.stopPropagation()}
-      onBlur={(e) => {
-        if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) onClose();
-      }}
-      onKeyDown={(e) => {
-        if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
-        const buttons = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>("button:enabled"));
-        if (!buttons.length) return;
+      onKeyDown={e => {
+        if (e.key === "Tab") {
+          onClose();
+          return;
+        }
+        if (!["Home", "End", "ArrowUp", "ArrowDown"].includes(e.key)) return;
         e.preventDefault();
         e.stopPropagation();
-        const active = buttons.indexOf(document.activeElement as HTMLButtonElement);
-        let next = active + (e.key === "ArrowDown" ? 1 : -1);
-        if (e.key === "Home") next = 0;
-        if (e.key === "End") next = buttons.length - 1;
-        buttons[(next + buttons.length) % buttons.length].focus();
+        const rows = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>("button:enabled"));
+        const current = rows.indexOf(document.activeElement as HTMLButtonElement);
+        const next = e.key === "Home" ? 0 : e.key === "End" ? rows.length - 1 :
+          (current + (e.key === "ArrowUp" ? -1 : 1) + rows.length) % rows.length;
+        rows[next]?.focus();
       }}
     >
       {items.map((item, i) => (
@@ -421,14 +426,14 @@ export function Dialog({
         aria-modal="true"
         aria-label={title}
         className={classNames(
-          "max-h-[85vh] overflow-y-auto rounded-lg border bg-surface shadow-(--shadow-pop)",
+          "support-dialog max-h-[85vh] overflow-y-auto rounded-lg border bg-surface shadow-(--shadow-pop)",
           headerContent ? "scroll-pt-24 min-[480px]:scroll-pt-16" : "scroll-pt-14",
           danger ? "border-danger" : "border-subtle",
         )}
         style={style}
       >
         <div className={classNames(
-          "sticky top-0 z-10 items-center border-b border-subtle bg-surface px-5 py-3.5",
+          "support-dialog-header sticky top-0 z-10 items-center border-b border-subtle bg-surface px-5 py-3.5",
           headerContent ? "grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-2 min-[480px]:grid-cols-[auto_minmax(0,1fr)_auto]" : "flex justify-between",
         )}>
           <h2 className={classNames("min-w-0 text-base font-semibold", danger ? "text-danger" : "text-primary")}>
@@ -451,7 +456,7 @@ export function Dialog({
             </div>
           )}
         </div>
-        <div className="p-5">{children}</div>
+        <div className="support-dialog-body p-5">{children}</div>
       </div>
     </div>
   );

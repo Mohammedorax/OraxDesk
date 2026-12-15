@@ -77,6 +77,16 @@ The nine digit number is a lookup key and **not a secret**: it resolves to the
 id, and the id resolves to the address. That is the price of reading a number
 down the phone, and it is why the by-number route is rate limited.
 
+Clients can request a fresh route in the same lookup with
+`GET /v1/devices/by-number/{number}?include=address`. A missing, expired or
+revoked route is omitted. Older clients can continue querying the address
+separately. Neither response grants access to a session.
+
+The number stays assigned across restarts, address changes and offline periods.
+Only an explicit, signed `POST /v1/devices/{id}/change-number` from the owner
+with the current number can replace it. On conflict, reload the device record
+before asking the user to confirm another change.
+
 A published address is taken apart and put back together from what is
 understood: the device id, and a list of transport addresses that are either a
 socket address or a relay URL. Any other field is refused, because a registry
@@ -211,8 +221,9 @@ The numbers that matter for a self-hosted deployment (Workers Free + D1 Free,
 October 2026): 100,000 Worker requests/day, 5,000,000 D1 rows read/day,
 100,000 rows written/day, 5 GB storage, and five Cron Triggers.
 
-This service refreshes a device's registration once at app start and then as a
-48-hour keep-alive (the sweep forgets a device after seven days). That is about
+Clients cache a successful registration for 48 hours. The sweep clears expired
+addresses and removes only unnumbered, non-revoked legacy devices after seven
+days of inactivity. Monitor storage as numbered devices accumulate. Budget about
 5–15 rows written per device per day including the sweep, so the **write** budget
 is the first to run out: roughly a few thousand always-on devices on the free
 plan, more if most machines are only registered when used. Upgrading to Workers

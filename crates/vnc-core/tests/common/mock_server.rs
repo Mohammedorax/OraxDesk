@@ -843,6 +843,11 @@ impl MockServer {
         self.rec.lock().unwrap().connections.clone()
     }
 
+    /// The endurance test consumes each verified interval exactly once.
+    pub fn clear_verified_messages(&self) {
+        self.rec.lock().unwrap().messages.clear();
+    }
+
     pub fn messages(&self) -> Vec<ClientMessage> {
         self.rec.lock().unwrap().messages.clone()
     }

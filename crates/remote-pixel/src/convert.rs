@@ -212,7 +212,7 @@ fn map_pixels<F: Fn(u32) -> [u8; 4]>(src: &[u8], dst: &mut [u8], bpp: usize, be:
 
 /// True for 32bpp little-endian BGRA, the format we always try to negotiate.
 #[inline]
-fn is_canonical_bgra(pf: &PixelFormat) -> bool {
+pub fn is_canonical_bgra(pf: &PixelFormat) -> bool {
     pf.true_colour
         && pf.bits_per_pixel == 32
         && !pf.big_endian
@@ -222,6 +222,23 @@ fn is_canonical_bgra(pf: &PixelFormat) -> bool {
         && pf.red_shift == 16
         && pf.green_shift == 8
         && pf.blue_shift == 0
+}
+
+/// Swizzle canonical little-endian BGRX pixels to RGBA in place.
+///
+/// The canonical format is the one negotiated for RFB, and its conversion is
+/// a pure byte permutation: alpha is always opaque. Converting in place lets
+/// Raw reuse its wire buffer instead of allocating a second full frame.
+pub fn convert_bgra_to_rgba_in_place(bytes: &mut [u8]) {
+    // The crate forbids unsafe code, so the kernel is written as independent
+    // 32-bit lanes: LLVM vectorizes this with the target's available SIMD
+    // width (SSE2/AVX2 on x86, NEON on aarch64) without intrinsics.
+    for pixel in bytes.as_chunks_mut::<4>().0 {
+        let v = u32::from_le_bytes(*pixel);
+        let rgba =
+            (v & 0x0000_ff00) | ((v >> 16) & 0x0000_00ff) | ((v & 0x0000_00ff) << 16) | 0xff00_0000;
+        *pixel = rgba.to_le_bytes();
+    }
 }
 
 /// As [`convert_to_rgba`] but with an optional colour map for indexed mode.
@@ -588,6 +605,19 @@ mod tests {
         let src = [0x10u8, 0x20, 0x30, 0x00];
         let rgba = convert_to_rgba(&src, &pf, 1);
         assert_eq!(rgba, vec![0x30, 0x20, 0x10, 255]);
+    }
+
+    #[test]
+    fn in_place_bgra_swizzle_matches_the_allocating_path() {
+        let pf = PixelFormat::bgra8888();
+        let mut src: Vec<u8> = (0..=255u8).cycle().take(4 * 37).collect();
+        // Keep the padding byte nonzero so the alpha overwrite is tested too.
+        for p in src.as_chunks_mut::<4>().0 {
+            p[3] = 0x5a;
+        }
+        let expected = convert_to_rgba(&src, &pf, src.len() / 4);
+        convert_bgra_to_rgba_in_place(&mut src);
+        assert_eq!(src, expected);
     }
 
     #[test]

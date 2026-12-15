@@ -495,16 +495,16 @@ export function SshTerminal({
       className="fade-in absolute inset-0 z-30 flex flex-col bg-scrim"
       role="dialog"
       aria-modal="true"
-      aria-label={`Terminal, ${hostName}`}
+      aria-label={`${t("session.terminal")} · ${hostName}`}
       onPointerDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="m-auto flex h-[min(88vh,760px)] w-[min(96vw,1100px)] flex-col overflow-hidden rounded-lg border border-subtle bg-surface shadow-(--shadow-pop)">
-        <div className="flex items-center justify-between border-b border-subtle px-4 py-2.5">
-          <h2 className="truncate text-sm font-semibold text-primary">Terminal, {hostName}</h2>
-          <div className="flex items-center gap-3">
-            <span className="flex items-center gap-1.5 text-2xs text-tertiary">
+      <div className="m-auto flex h-[min(88vh,760px)] max-h-full w-[min(96vw,1100px)] max-w-full flex-col overflow-hidden rounded-lg border border-subtle bg-surface shadow-(--shadow-pop)">
+        <div className="session-panel-heading flex items-center justify-between gap-2 border-b border-subtle px-4 py-2.5">
+          <h2 className="truncate text-sm font-semibold text-primary" title={hostName}>{t("session.terminal")} · <bdi>{hostName}</bdi></h2>
+          <div className="flex min-w-0 items-center gap-3">
+            <span role="status" className="flex items-center gap-1.5 text-xs text-secondary">
               <span className={classNames("h-1.5 w-1.5 rounded-full", status.dot)} />
               {status.label}
             </span>
@@ -519,7 +519,7 @@ export function SshTerminal({
           </div>
         </div>
 
-        <div className="relative min-h-0 flex-1 bg-inset">
+        <div className="ssh-sidecar relative min-h-0 flex-1 bg-inset">
           <div ref={containerRef} className="h-full w-full px-3 py-2" />
 
           {shellState === null || shellState.state === "connecting" ? (

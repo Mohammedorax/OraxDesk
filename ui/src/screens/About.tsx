@@ -1,6 +1,7 @@
 /** About & Help: identity, build fingerprint, and reference material worth having offline. */
 import { useEffect, useState, type ReactNode } from "react";
 import { Dialog } from "../components/primitives";
+import "../styles/supportTools.css";
 import { Wordmark } from "../components/Wordmark";
 import { useT, type MessageKey } from "../lib/i18n";
 import { openAboutLink, safeInvoke, writeClipboard } from "../lib/tauri";
@@ -8,7 +9,8 @@ import { classNames, fullscreenHint, modKeyLabel } from "../lib/util";
 import { useToasts } from "../state/ToastContext";
 import { useSettings } from "../state/SettingsContext";
 import { quickConnectShortcutLabel, toolbarShortcutLabel } from "../lib/connectionShortcuts";
-import { canCheckUpdates, checkForUpdate } from "../lib/updater";
+import { canCheckUpdates, checkForUpdate, prepareUpdate } from "../lib/updater";
+import { useInstallUpdate } from "../hooks/useInstallUpdate";
 
 export const AUTHOR_NAME = "psmux";
 
@@ -120,6 +122,8 @@ export function About({ onClose, allowUpdateCheck = false }: {
   const t = useT();
   const { settings } = useSettings();
   const { push } = useToasts();
+  const installUpdate = useInstallUpdate();
+  const [prepared, setPrepared] = useState<string>();
   const [tab, setTab] = useState<Tab>("About");
   const info = useAboutInfo();
   const [copied, setCopied] = useState(false);
@@ -143,6 +147,7 @@ export function About({ onClose, allowUpdateCheck = false }: {
     try {
       const version = await checkForUpdate();
       setUpdate(version ? { state: "available", version } : { state: "current" });
+      if (version && await prepareUpdate(version)) setPrepared(version);
     } catch {
       setUpdate({ state: "failed" });
     }
@@ -161,15 +166,16 @@ export function About({ onClose, allowUpdateCheck = false }: {
   };
 
   return (
-    <Dialog title={t("about.title")} onClose={onClose} width={560}>
-      <nav className="mb-4 flex gap-1 border-b border-subtle" aria-label={t("about.sectionsLabel")}>
+    <Dialog title={t("about.title")} onClose={onClose} width={660}>
+      <div className="support-tools support-about">
+      <nav className="mb-4 flex flex-wrap gap-1 border-b border-subtle" aria-label={t("about.sectionsLabel")}>
         {(["About", "Help"] as const).map((name) => (
           <button
             key={name}
             type="button"
             aria-current={tab === name ? "true" : undefined}
             className={classNames(
-              "-mb-px border-b-2 px-3 py-1.5 text-sm",
+              "-mb-px min-h-9 border-b-2 px-3 py-1.5 text-sm",
               tab === name
                 ? "border-accent font-medium text-primary"
                 : "border-transparent text-secondary hover:text-primary",
@@ -183,21 +189,21 @@ export function About({ onClose, allowUpdateCheck = false }: {
 
       {tab === "About" ? (
         <div className="space-y-4">
-          <div>
+          <div className="support-about-identity">
             <div className="flex items-center gap-3">
               <img
                 src="/brand/icon-256.png"
                 alt=""
                 aria-hidden="true"
-                className="size-11 rounded-lg"
+                className="size-12 shrink-0 rounded-lg"
               />
               <div>
-                <h3 className="text-lg text-primary"><Wordmark /></h3>
+                <h3 className="text-xl font-semibold text-primary"><Wordmark /></h3>
                 <p className="text-sm font-medium text-secondary">{t("brand.tagline")}</p>
               </div>
             </div>
-            <p className="mt-2 text-sm text-tertiary">{t("about.tagline")}</p>
-            <p className="mt-1 text-sm text-tertiary">
+            <p className="mt-3 text-sm text-secondary">{t("about.tagline")}</p>
+            <p className="mt-1 text-xs text-secondary">
               {t("about.version", { version: info ? `${info.appVersion} (${info.gitDescribe})` : "-" })}
             </p>
           </div>
@@ -209,6 +215,11 @@ export function About({ onClose, allowUpdateCheck = false }: {
                 {t(update.state === "checking" ? "update.checking" : "update.check")}
               </button>
               <span role="status" className="text-secondary">{updateMessage}</span>
+              {update.state === "available" && prepared === update.version && (
+                <button type="button" className="btn-primary" onClick={() => installUpdate(update.version)}>
+                  {t("update.install")}
+                </button>
+              )}
               {update.state === "available" && (
                 <button type="button" className="text-accent hover:underline" onClick={() => openLink("releases")}>
                   {t("update.openRelease")}
@@ -229,7 +240,7 @@ export function About({ onClose, allowUpdateCheck = false }: {
                   {copied ? t("about.copied") : t("about.copyReport")}
                 </button>
               </div>
-              <dl className="space-y-1 rounded-md bg-inset/50 p-3 font-mono text-xs">
+              <dl className="support-build space-y-2 rounded-md border border-subtle p-3 text-xs">
                 <div className="flex gap-2">
                   <dt className="w-20 shrink-0 text-tertiary">{t("about.commit")}</dt>
                   <dd className="text-primary break-all" title={info.gitHash}>
@@ -335,10 +346,10 @@ export function About({ onClose, allowUpdateCheck = false }: {
 
           <section>
             <h3 className="mb-1.5 text-sm font-semibold text-primary">{t("about.shortcuts")}</h3>
-            <dl className="grid grid-cols-2 gap-x-4 gap-y-1 text-sm">
+            <dl className="grid gap-x-4 gap-y-2 text-sm min-[720px]:grid-cols-2">
               {SHORTCUTS.map(([keys, what]) => (
                 <div key={keys} className="flex items-baseline gap-2">
-                  <dt className="shrink-0 rounded-sm bg-inset px-1.5 py-0.5 font-mono text-xs text-primary">
+                  <dt className="mono shrink-0 rounded-sm bg-inset px-1.5 py-0.5 text-xs text-primary" dir="ltr">
                     {what === "about.shortcut.quickConnect" ? quickConnectShortcutLabel(settings.quickConnectShortcut)
                       : what === "about.shortcut.toolbar" ? toolbarShortcutLabel(settings.sessionToolbarShortcut) : keys}
                   </dt>
@@ -374,6 +385,7 @@ export function About({ onClose, allowUpdateCheck = false }: {
           </div>
         </div>
       )}
+      </div>
     </Dialog>
   );
 }

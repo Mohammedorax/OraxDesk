@@ -1,0 +1,12 @@
+/* Include the shared dialog heading and step labels in this form's spacing. */
+[role="dialog"]:has(> div > form.host-entry) {
+  word-spacing: .13em;
+}
+.host-entry :is(input, select, button) {
+  word-spacing: inherit;
+}
+.host-entry .mono {
+  font-family: var(--font-mono);
+  word-spacing: normal;
+  unicode-bidi: isolate;
+}

@@ -4,7 +4,9 @@ use tokio::io::AsyncRead;
 
 use super::read_exact_vec;
 use crate::error::Result;
-use crate::pixel::convert::convert_to_rgba_mapped;
+use crate::pixel::convert::{
+    convert_bgra_to_rgba_in_place, convert_to_rgba_mapped, is_canonical_bgra,
+};
 use crate::pixel::ColourMap;
 use crate::types::{PixelFormat, Rect, RectPayload};
 
@@ -16,10 +18,17 @@ pub(crate) async fn decode<R: AsyncRead + Unpin>(
 ) -> Result<RectPayload> {
     let bpp = pf.bytes_per_pixel();
     let len = rect.area() * bpp;
-    let data = read_exact_vec(reader, len, "raw").await?;
-    Ok(RectPayload::Rgba(
-        convert_to_rgba_mapped(&data, pf, rect.area(), map).into(),
-    ))
+    let mut data = read_exact_vec(reader, len, "raw").await?;
+    // Canonical 32bpp BGRX is a byte permutation, so the wire allocation is
+    // also the finished RGBA payload: no second full-frame allocation.
+    if is_canonical_bgra(pf) {
+        convert_bgra_to_rgba_in_place(&mut data);
+        Ok(RectPayload::Rgba(data.into()))
+    } else {
+        Ok(RectPayload::Rgba(
+            convert_to_rgba_mapped(&data, pf, rect.area(), map).into(),
+        ))
+    }
 }
 
 #[cfg(test)]

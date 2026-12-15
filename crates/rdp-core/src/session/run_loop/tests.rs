@@ -291,7 +291,7 @@ fn a_fast_path_bitmap_update_becomes_a_framebuffer_update() {
     assert!(reply.is_none());
     assert_eq!(events.len(), 1);
     match &events[0] {
-        SessionEvent::FramebufferUpdate { rects, damage, .. } => {
+        SessionEvent::FramebufferUpdate { rects, damage } => {
             assert_eq!(rects.len(), 1);
             assert_eq!(rects[0].rect, remote_core::Rect::new(2, 4, 2, 2));
             assert_eq!(*damage, remote_core::Rect::new(2, 4, 2, 2));
@@ -989,4 +989,20 @@ async fn a_server_that_advertised_no_refresh_rect_support_is_never_probed() {
     rl.tick(&events).await.expect("tick");
     assert!(rx.try_recv().is_err());
     assert!(rl.probe_baseline.is_none());
+}
+
+#[tokio::test]
+async fn refresh_without_server_capability_reconnects_for_a_full_resync() {
+    let (tx, mut rx) = mpsc::channel(crate::transport::writer::WRITER_QUEUE);
+    let (events, _erx) = mpsc::channel(16);
+    let mut rl = loop_with(&[][..], tx);
+    rl.activated.server_refresh_rect_support = false;
+
+    let err = rl
+        .handle_command(ClientCommand::Refresh, &events)
+        .await
+        .expect_err("unsupported refresh must not emit a PDU");
+    assert!(matches!(err, RdpError::ConnectionClosed));
+    assert!(err.is_transient());
+    assert!(rx.try_recv().is_err());
 }

@@ -1,9 +1,16 @@
-#[path = "region.rs"]
-mod region;
-enum Screen {
-    Encoded(Vec<u8>),
-    Regions(region::Snapshot),
+#[path = "delta.rs"]
+mod delta;
+#[path = "hybrid.rs"]
+mod hybrid;
+#[path = "progressive.rs"]
+pub(crate) mod progressive;
+pub(crate) fn hybrid_enabled() -> bool {
+    std::env::var("ORAXDESK_HYBRID").is_ok_and(|s| s == "1")
 }
+#[path = "network.rs"]
+mod network;
+#[path = "streaming.rs"]
+mod streaming;
 use crate::{
     Audio, ConnectionFailure, Desktop, Frame, Grants, Input, Invitation, ScreenQuality, tools,
     wire::{self, Message},
@@ -13,6 +20,7 @@ use iroh::{
     Endpoint, RelayMode,
     endpoint::{Connection, presets},
 };
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -42,7 +50,6 @@ pub enum Event {
         peer: String,
         control: bool,
         screen_quality: bool,
-        extended_keys: bool,
     },
     Control(bool),
     /// On the helper's side: the person changed whether commands and files
@@ -54,7 +61,6 @@ pub enum Event {
     /// On the host's side: one line for each command or file request the
     /// helper ran, so the person can see what was done.
     Activity(String),
-    ReceivedFile(String),
     /// On the helper's side: the person helped chose to let this helper in
     /// any time. `machine` is the ID to save and connect to later.
     Paired {
@@ -76,6 +82,7 @@ pub struct Connectivity {
     pub rtt: Option<Duration>,
     /// A screen is currently taking longer than expected to transfer.
     pub screen_slow: bool,
+    pub network: network::Network,
     pub warning: Option<String>,
 }
 #[derive(Clone)]
@@ -150,11 +157,13 @@ struct Permission {
     generation: u64,
 }
 enum DesktopCommand {
+    Refresh,
     Input(Input),
     Clipboard(String),
 }
 
 pub struct Session {
+    pub video: mpsc::Receiver<crate::VideoUpdate>,
     pub events: mpsc::Receiver<Event>,
     pub frames: watch::Receiver<Option<Arc<Frame>>>,
     pub connectivity: watch::Receiver<Connectivity>,
@@ -237,6 +246,13 @@ impl Session {
         });
     }
 
+    /// Best effort. Never crowd a key release out of the input channel.
+    pub fn request_full_picture(&self) {
+        if self.input.capacity() > 8 {
+            let _ = self.input.try_send(DesktopCommand::Refresh);
+        }
+    }
+
     pub fn input(&self, input: Input) -> Result<()> {
         input.validate()?;
         match self.input.try_send(DesktopCommand::Input(input)) {
@@ -261,6 +277,7 @@ impl Drop for Session {
     }
 }
 pub(crate) struct Worker {
+    video: mpsc::Sender<crate::VideoUpdate>,
     pub(crate) resumable_uploads: Option<Arc<tools::ResumableUploads>>,
     connectivity: watch::Sender<Connectivity>,
     events: mpsc::Sender<Event>,
@@ -279,6 +296,7 @@ pub(crate) fn channels() -> (Session, Worker) {
     let (connectivity_tx, connectivity) = watch::channel(Connectivity::default());
     let (events_tx, events) = mpsc::channel(32);
     let (frames_tx, frames) = watch::channel(None);
+    let (video_tx, video) = mpsc::channel(1);
     let (audio_tx, audio) = mpsc::channel(24);
     let (input, input_rx) = mpsc::channel(128);
     let (screen_quality, requested_quality) = watch::channel(None);
@@ -293,6 +311,7 @@ pub(crate) fn channels() -> (Session, Worker) {
     let cancel = CancellationToken::new();
     (
         Session {
+            video,
             connectivity,
             events,
             frames,
@@ -306,6 +325,7 @@ pub(crate) fn channels() -> (Session, Worker) {
             cancel: cancel.clone(),
         },
         Worker {
+            video: video_tx,
             resumable_uploads: None,
             connectivity: connectivity_tx,
             events: events_tx,
@@ -420,6 +440,15 @@ pub(crate) async fn endpoint_with(
     key: Option<iroh::SecretKey>,
     lookup: Lookup,
 ) -> Result<Endpoint> {
+    endpoint_with_port(options, key, lookup, None).await
+}
+
+pub(crate) async fn endpoint_with_port(
+    options: &HostOptions,
+    key: Option<iroh::SecretKey>,
+    lookup: Lookup,
+    preferred_port: Option<u16>,
+) -> Result<Endpoint> {
     ensure!(
         options.bind_ip.is_none() || !options.relay,
         "Private interface mode cannot enable a relay"
@@ -462,6 +491,10 @@ pub(crate) async fn endpoint_with(
     if let Some(key) = key {
         builder = builder.secret_key(key);
     }
+    if let Some(port) = preferred_port {
+        ensure!(options.bind_ip.is_none() && matches!(lookup, Lookup::ResolveDirectory));
+        builder = builder.bind_addr(std::net::SocketAddr::from(([0, 0, 0, 0], port)))?;
+    }
     if let Some(ip) = options.bind_ip {
         ensure!(
             !ip.is_unspecified() && !ip.is_multicast(),
@@ -471,6 +504,10 @@ pub(crate) async fn endpoint_with(
             .clear_ip_transports()
             .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
             .bind_addr(std::net::SocketAddr::new(ip, 0))?;
+    }
+    #[cfg(test)]
+    if options.relay && std::env::var_os("P63_RELAY_ONLY").is_some() {
+        builder = builder.clear_ip_transports();
     }
     Ok(builder.bind().await?)
 }
@@ -533,6 +570,7 @@ fn parse_relay_url(value: &str) -> Result<iroh::RelayUrl> {
     );
     Ok(url)
 }
+#[cfg(test)]
 fn route_snapshot(connection: &Connection) -> (Route, Option<Duration>) {
     let paths = connection.paths();
     match paths.iter().find(|path| path.is_selected()) {
@@ -553,23 +591,78 @@ async fn monitor_route(
     connection: &Connection,
     updates: &watch::Sender<Connectivity>,
     screen_started: &watch::Receiver<Option<Instant>>,
+    demand: Option<&AtomicU64>,
+    feedback: Option<&watch::Receiver<streaming::Feedback>>,
 ) {
+    let mut policy = network::Policy::default();
+    let mut identity = None;
+    let mut previous = Instant::now();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _ = connection.closed() => return,
-            _ = tick.tick() => {
-                let (route, rtt) = route_snapshot(connection);
-                let screen_slow = screen_started.borrow()
-                    .is_some_and(|started| started.elapsed() >= Duration::from_secs(1));
-                updates.send_modify(|info| {
-                    info.route = Some(route);
-                    info.rtt = rtt;
-                    info.screen_slow = screen_slow;
-                });
-            }
+            _ = tick.tick() => {}
         }
+        let paths = connection.paths();
+        let selected = paths.iter().find(|p| p.is_selected());
+        let key = selected
+            .as_ref()
+            .map(|p| (p.id(), p.remote_addr().clone(), p.local_addr().clone()));
+        if key != identity {
+            policy.reset();
+            identity = key;
+        }
+        let (route, sample) = match selected {
+            Some(p) => {
+                let route = if p.is_ip() {
+                    Route::Direct
+                } else if p.is_relay() {
+                    Route::Relay
+                } else {
+                    Route::Unknown
+                };
+                let st = p.stats();
+                (
+                    route,
+                    Some(network::Sample {
+                        offered: demand
+                            .map(|d| d.load(Ordering::Relaxed))
+                            .unwrap_or_default(),
+                        rtt: st.rtt,
+                        sent: st.sent_packets.saturating_sub(st.sent_plpmtud_probes),
+                        lost: st.lost_packets.saturating_sub(st.lost_plpmtud_probes),
+                        bytes: st.sent_bytes,
+                        estimate: st.bandwidth_estimate,
+                        cwnd: st.cwnd,
+                    }),
+                )
+            }
+            None => (Route::Unknown, None),
+        };
+        let rtt = sample.map(|s| s.rtt);
+        let blocked = screen_started
+            .borrow()
+            .map(|start| start.elapsed())
+            .unwrap_or_default();
+        let screen_slow = blocked.saturating_sub(rtt.unwrap_or_default()) >= Duration::from_secs(1);
+        let now = Instant::now();
+        let ack = feedback.and_then(|rx| {
+            let (serial, recover) = *rx.borrow();
+            (!recover).then_some(serial)
+        });
+        let dt = now.duration_since(previous);
+        let network = match ack {
+            Some(_) => policy.observe_with_ack(sample, dt, blocked, ack),
+            None => policy.observe(sample, dt, blocked),
+        };
+        previous = now;
+        updates.send_modify(|info| {
+            info.route = Some(route);
+            info.rtt = rtt;
+            info.screen_slow = screen_slow;
+            info.network = network;
+        });
     }
 }
 struct EndpointGuard(Endpoint);
@@ -632,7 +725,7 @@ where
             let connection = incoming.await?;
             let guard = Close(connection.clone());
             let (send, mut recv) = connection.accept_bi().await?;
-            let (name, tools, jpeg, regions, separate_grants) =
+            let (name, tools, jpeg, pipeline_v1, delta_v1, avc_v1, progressive_v1, separate_grants) =
                 wire::validate_hello(wire::read(&mut recv).await?, &invite)?;
             Ok::<_, anyhow::Error>((
                 guard,
@@ -641,12 +734,26 @@ where
                 name,
                 tools,
                 jpeg,
-                regions,
+                pipeline_v1,
+                delta_v1,
+                avc_v1,
+                progressive_v1,
                 separate_grants,
             ))
         };
-        let Ok(Ok((guard, mut send, recv, name, tools, jpeg, regions, separate_grants))) =
-            tokio::time::timeout(Duration::from_secs(5), handshake).await
+        let Ok(Ok((
+            guard,
+            mut send,
+            recv,
+            name,
+            tools,
+            jpeg,
+            pipeline_v1,
+            delta_v1,
+            avc_v1,
+            progressive_v1,
+            separate_grants,
+        ))) = tokio::time::timeout(Duration::from_secs(5), handshake).await
         else {
             continue;
         };
@@ -689,7 +796,10 @@ where
             allowed,
             tools,
             jpeg,
-            regions,
+            pipeline_v1,
+            delta_v1,
+            avc_v1,
+            progressive_v1,
             separate_grants,
             desktop,
         )
@@ -717,7 +827,10 @@ pub(crate) async fn serve<F>(
     allowed: bool,
     tools: bool,
     jpeg: bool,
-    regions: bool,
+    pipeline_v1: bool,
+    delta_v1: bool,
+    avc_v1: Option<bool>,
+    progressive_v1: Option<bool>,
     separate_grants: bool,
     desktop: F,
 ) -> Result<()>
@@ -738,10 +851,21 @@ where
     let permission_rx = worker.control.clone();
     let input_permission = worker.control.clone();
     let (input_tx, input_rx) = mpsc::channel(128);
-    let (screen_tx, screen_rx) = watch::channel(None::<Arc<Screen>>);
+    send.set_priority(2)?;
+    let (ack_tx, ack_rx) = watch::channel((0, false));
+    let observed_ack = ack_rx.clone();
+    let delta_v1 = delta_v1 && jpeg && pipeline_v1;
+    let progressive = progressive_v1 == Some(true) && delta_v1 && progressive::enabled();
+    let focus = AtomicU64::new(5000);
+    let agreement = crate::AvcV1::negotiate(avc_v1, Some(hybrid_enabled()), delta_v1);
+    let (raw_tx, raw_rx) = watch::channel(None);
+    let (screen_tx, screen_rx) = watch::channel(None::<Arc<Vec<u8>>>);
     let (screen_started, screen_transfer) = watch::channel(None);
     let (quality_tx, quality_rx) = watch::channel(None);
     let connectivity = worker.connectivity.subscribe();
+    let network_rx = connectivity.clone();
+    let demand = Arc::new(AtomicU64::new(0));
+    let encoded_bytes = demand.clone();
     let (clipboard_tx, mut clipboard_rx) = watch::channel(None);
     let (audio_tx, mut audio_rx) = mpsc::channel::<Audio>(24);
     let grants = worker.tools_tx.subscribe();
@@ -767,9 +891,11 @@ where
             cancel,
             media,
             ScreenSettings {
+                agreement,
+                raw: delta_v1.then_some(raw_tx),
                 jpeg,
-                regions,
                 quality: quality_rx,
+                encoded_bytes,
                 connectivity,
             },
         )
@@ -781,9 +907,13 @@ where
             tools: tools.then_some(tools_now.legacy_allowed()),
             grants: separate_grants.then_some(tools_now),
             screen_quality: jpeg.then_some(true),
-            extended_keys: Some(true),
+            refresh_v1: delta_v1.then_some(true),
             upload_resume: (separate_grants && worker.resumable_uploads.is_some()).then_some(true),
             file_integrity: separate_grants.then_some(true),
+            pipeline_v1: pipeline_v1.then_some(true),
+            delta_v1: delta_v1.then_some(true),
+            avc_v1: agreement.map(|_| true),
+            progressive_v1: progressive.then_some(true),
         },
     )
     .await?;
@@ -792,12 +922,12 @@ where
             peer,
             control: allowed,
             screen_quality: jpeg,
-            extended_keys: true,
         })
         .await?;
     // Ignore the initial false UI value; subsequent changes are local permission decisions.
     worker.control.borrow_and_update();
     let read_input = async {
+        let mut last_refresh: Option<Instant> = None;
         loop {
             let message: Message =
                 tokio::time::timeout(Duration::from_secs(5), wire::read(&mut recv))
@@ -805,6 +935,24 @@ where
                     .context("Helper stopped responding")??;
             match message {
                 Message::Ping => {}
+                Message::RequestFullPicture if delta_v1 => {
+                    if last_refresh.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+                        && input_tx.capacity() > 8
+                        && input_tx.try_send((0, DesktopCommand::Refresh)).is_ok()
+                    {
+                        last_refresh = Some(Instant::now());
+                    }
+                }
+                Message::ScreenAck { serial, recover } if pipeline_v1 => {
+                    ack_tx.send_if_modified(|v| {
+                        if serial > v.0 {
+                            *v = (serial, recover);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
                 Message::ScreenQuality(quality) if jpeg => {
                     quality_tx.send_replace(Some(quality));
                 }
@@ -825,6 +973,9 @@ where
                     input.validate()?;
                     let permission = *input_permission.borrow();
                     if permission.allowed || matches!(input, Input::Release) {
+                        if progressive && let Input::Move { y, .. } = &input {
+                            focus.store((*y * 10000.0) as u64, Ordering::Relaxed);
+                        }
                         match input_tx
                             .try_send((permission.generation, DesktopCommand::Input(input)))
                         {
@@ -892,7 +1043,6 @@ where
         Ok::<(), anyhow::Error>(())
     };
     let activity = worker.events.clone();
-    let received = worker.events.clone();
     let serve_tools = async {
         if !tools {
             return std::future::pending::<Result<()>>().await;
@@ -906,12 +1056,6 @@ where
                 let activity = activity.clone();
                 tokio::spawn(async move {
                     let _ = activity.send(Event::Activity(line)).await;
-                });
-            },
-            move |path| {
-                let received = received.clone();
-                tokio::spawn(async move {
-                    let _ = received.send(Event::ReceivedFile(path)).await;
                 });
             },
         )
@@ -929,11 +1073,14 @@ where
     };
     let result = tokio::select! {
         _ = send_audio => Ok(()),
-        _ = monitor_route(connection, &worker.connectivity, &screen_transfer) => Ok(()),
+        _ = monitor_route(connection, &worker.connectivity, &screen_transfer,Some(&demand),Some(&observed_ack)) => Ok(()),
         result = read_input => result,
         result = write_control => result,
         result = serve_tools => result,
-        result = send_screens(connection, screen_rx, screen_started) => result,
+        result = async {
+            if delta_v1 {streaming::send_adaptive(connection,raw_rx,screen_started,ack_rx,network_rx,progressive.then_some(&focus)).await} else if pipeline_v1 { streaming::send_adaptive(connection,screen_rx,screen_started,ack_rx,network_rx,None).await }
+            else {send_screens(connection, screen_rx, screen_started).await}
+        } => result,
         result = capture => result.context("Capture worker failed")?,
         _ = connection.closed() => Ok(()),
     };
@@ -1068,7 +1215,6 @@ mod clipboard_tests {
     impl Desktop for PasteObserver {
         fn capture(&mut self) -> Result<Frame> {
             Ok(Frame {
-                captured_ms: None,
                 width: 1,
                 height: 1,
                 rgba: vec![0, 0, 0, 255],
@@ -1213,6 +1359,7 @@ mod clipboard_tests {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ScreenProfile {
+    video_allowed: bool,
     interval_ms: u64,
     jpeg_quality: u8,
     bounds: Option<(u32, u32)>,
@@ -1220,8 +1367,10 @@ struct ScreenProfile {
 }
 
 struct ScreenSettings {
+    agreement: Option<crate::AvcV1>,
+    raw: Option<watch::Sender<Option<Arc<delta::Raw>>>>,
+    encoded_bytes: Arc<AtomicU64>,
     jpeg: bool,
-    regions: bool,
     quality: watch::Receiver<Option<ScreenQuality>>,
     connectivity: watch::Receiver<Connectivity>,
 }
@@ -1231,17 +1380,73 @@ impl ScreenProfile {
         use ScreenQuality::*;
         let (interval_ms, jpeg_quality, bounds, grayscale) = match (requested, slow) {
             (Some(High), _) => (83, 84, None, false),
-            (Some(Low), _) | (Some(Auto), true) => (167, 48, Some((1280, 800)), false),
+            (Some(Low), _) | (Some(Auto) | None, true) => (167, 48, Some((1280, 800)), false),
             (Some(BlackAndWhite), _) => (167, 52, Some((1280, 800)), true),
             (Some(Medium | Auto), _) | (None, _) => (125, crate::JPEG_QUALITY, None, false),
         };
         Self {
+            video_allowed: !matches!(requested, Some(High | BlackAndWhite)),
             interval_ms,
             jpeg_quality,
             bounds,
             grayscale,
         }
     }
+}
+
+// An interaction can precede the next normal sample by almost a full period.
+// Bound the extra work to a short burst and never override a manual quality,
+// an encoder's pacing, or a congested path.
+#[derive(Default)]
+struct InteractionPacing {
+    active_until: Option<Instant>,
+    earliest: Option<Instant>,
+}
+
+impl InteractionPacing {
+    fn note(&mut self, input: &Input, now: Instant) {
+        if matches!(
+            input,
+            Input::Text(_)
+                | Input::Key { down: true, .. }
+                | Input::Scroll { .. }
+                | Input::Button { .. }
+        ) {
+            self.active_until = Some(now + Duration::from_millis(350));
+        }
+    }
+    fn enabled(
+        &self,
+        now: Instant,
+        quality: Option<ScreenQuality>,
+        pressure: u8,
+        adaptive: u64,
+    ) -> bool {
+        adaptive == 0
+            && pressure == 0
+            && matches!(quality, None | Some(ScreenQuality::Auto))
+            && self.active_until.is_some_and(|until| now < until)
+    }
+    fn next(&mut self, now: Instant, interval: u64) -> Instant {
+        let next = now + Duration::from_millis(interval.min(83));
+        self.earliest = Some(next);
+        next
+    }
+}
+
+#[test]
+fn interaction_pacing_is_bounded_and_respects_manual_selection() {
+    let now = Instant::now();
+    let mut burst = InteractionPacing::default();
+    burst.note(&Input::Move { x: 0.5, y: 0.5 }, now);
+    assert!(!burst.enabled(now, None, 0, 0));
+    burst.note(&Input::Text("ن".into()), now);
+    assert!(burst.enabled(now, Some(ScreenQuality::Auto), 0, 0));
+    assert!(!burst.enabled(now, Some(ScreenQuality::Medium), 0, 0));
+    assert!(!burst.enabled(now, None, 1, 0));
+    assert!(!burst.enabled(now, None, 0, 125));
+    assert_eq!(burst.next(now, 125), now + Duration::from_millis(83));
+    assert!(!burst.enabled(now + Duration::from_millis(350), None, 0, 0));
 }
 
 #[derive(Default)]
@@ -1271,98 +1476,18 @@ fn static_picture_backs_off_but_resumes_on_change() {
     assert_eq!(cadence.observe(true, 125), Duration::from_millis(125));
 }
 
-#[test]
-fn input_is_dispatched_while_capture_is_blocked() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[derive(Clone)]
-    struct Probe {
-        count: Arc<AtomicUsize>,
-        started: std::sync::mpsc::Sender<()>,
-        stop: CancellationToken,
-    }
-    impl Desktop for Probe {
-        fn capture_factory(&self) -> Result<Option<crate::CaptureFactory>> {
-            let source = self.clone();
-            Ok(Some(Box::new(move || Ok(Box::new(source)))))
-        }
-        fn capture(&mut self) -> Result<Frame> {
-            self.started.send(())?;
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while self.count.load(Ordering::Acquire) < 2 {
-                anyhow::ensure!(Instant::now() < deadline, "input waited for capture");
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            self.stop.cancel();
-            Ok(Frame {
-                captured_ms: None,
-                width: 1,
-                height: 1,
-                rgba: vec![0; 4],
-            })
-        }
-        fn input(&mut self, _: Input) -> Result<()> {
-            self.count.fetch_add(1, Ordering::Release);
-            Ok(())
-        }
-        fn release(&mut self) {}
-    }
-
-    let (started, capturing) = std::sync::mpsc::channel();
-    let cancel = CancellationToken::new();
-    let probe = Probe {
-        count: Arc::default(),
-        started,
-        stop: cancel.clone(),
-    };
-    let (tx, rx) = mpsc::channel(4);
-    let sender = std::thread::spawn(move || {
-        capturing.recv_timeout(Duration::from_secs(5)).unwrap();
-        for event in [Input::Move { x: 0.5, y: 0.5 }, Input::Text("a".into())] {
-            tx.blocking_send((1, DesktopCommand::Input(event))).unwrap();
-        }
-    });
-    desktop_loop(
-        || Ok(Box::new(probe)),
-        rx,
-        watch::channel(Permission {
-            allowed: true,
-            generation: 1,
-        })
-        .1,
-        watch::channel(None).0,
-        cancel,
-        DesktopMedia {
-            grants: watch::channel(Grants::default()).0,
-            clipboard_tx: watch::channel(None).0,
-            audio_tx: mpsc::channel(1).0,
-            events: mpsc::channel(1).0,
-            separate_grants: true,
-            clipboard_enabled: false,
-            audio_enabled: false,
-            clipboard: None,
-        },
-        ScreenSettings {
-            jpeg: true,
-            regions: true,
-            quality: watch::channel(None).1,
-            connectivity: watch::channel(Connectivity::default()).1,
-        },
-    )
-    .unwrap();
-    sender.join().unwrap();
-}
-
 fn desktop_loop<F>(
     factory: F,
     mut input: mpsc::Receiver<(u64, DesktopCommand)>,
     permission: watch::Receiver<Permission>,
-    screens: watch::Sender<Option<Arc<Screen>>>,
+    screens: watch::Sender<Option<Arc<Vec<u8>>>>,
     cancel: CancellationToken,
     mut media: DesktopMedia,
     ScreenSettings {
+        agreement,
+        raw,
+        encoded_bytes,
         jpeg,
-        regions,
         mut quality,
         mut connectivity,
     }: ScreenSettings,
@@ -1377,102 +1502,33 @@ where
         }
     }
     let mut desktop = Release(factory()?);
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let wake = AtomicBool::new(false);
     let mut capture_at = Instant::now();
+    let mut requested_at = None;
     let mut cadence = CaptureCadence::default();
-    let mut last_frame: Option<Arc<Frame>> = None;
-    let mut high_latency = false;
-    let mut slow_screen_until = None;
-    let mut profile = ScreenProfile::for_quality(None, false);
-    let mut capture = |source: &mut dyn Desktop| -> Result<Duration> {
-        if wake.swap(false, Ordering::Relaxed) && cadence.unchanged >= 2 {
-            cadence = CaptureCadence::default();
-            capture_at = Instant::now();
-        }
-        let connectivity_changed = connectivity.has_changed().unwrap_or(false);
-        let slowdown_elapsed = slow_screen_until.is_some_and(|until| until <= Instant::now());
-        if quality.has_changed().unwrap_or(false) || connectivity_changed || slowdown_elapsed {
-            if slowdown_elapsed {
-                slow_screen_until = None;
-            }
-            if connectivity_changed {
-                let connection = connectivity.borrow_and_update();
-                if let Some(rtt) = connection.rtt {
-                    high_latency =
-                        rtt >= Duration::from_millis(if high_latency { 250 } else { 450 });
-                }
-                if connection.screen_slow {
-                    slow_screen_until = Some(Instant::now() + Duration::from_secs(5));
-                }
-            }
-            let slow_screen = slow_screen_until.is_some_and(|until| until > Instant::now());
-            let requested = *quality.borrow_and_update();
-            let mut next = ScreenProfile::for_quality(requested, high_latency || slow_screen);
-            if regions && !high_latency && !slow_screen && next.bounds.is_none() {
-                next.interval_ms = if requested == Some(ScreenQuality::High) {
-                    16
-                } else {
-                    33
-                };
-            }
-            if next != profile {
-                profile = next;
-                last_frame = None;
-                cadence = CaptureCadence::default();
-                capture_at = Instant::now();
-            }
-        }
-        let capture_started = Instant::now();
-        if capture_started >= capture_at {
-            let time = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()
-                .map(|d| d.as_millis() as u64);
-            let mut frame = source.capture()?;
-            frame.captured_ms = time;
-            let frame = Arc::new(frame);
-            // Dedupe BEFORE the encoder. `send_screens` dedupes too, but
-            // only after the expensive part: a still desktop otherwise costs
-            // a full-screen JPEG or PNG encode eight times a second for the
-            // whole life of the session, on the machine being controlled.
-            // The compare is a memcmp and the move below keeps it copy-free.
-            let unchanged = last_frame.as_ref().is_some_and(|last| {
-                last.width == frame.width && last.height == frame.height && last.rgba == frame.rgba
-            });
-            if !unchanged {
-                let encoded = Arc::new(if regions {
-                    Screen::Regions(region::Snapshot {
-                        frame: frame.clone(),
-                        profile,
-                    })
-                } else {
-                    Screen::Encoded(if jpeg {
-                        frame.encode_jpeg_with(
-                            profile.jpeg_quality,
-                            profile.grayscale,
-                            profile.bounds,
-                        )?
-                    } else {
-                        frame.encode()?
-                    })
-                });
-                if !cancel.is_cancelled() {
-                    screens.send_replace(Some(encoded));
-                }
-                last_frame = Some(frame);
-            }
-            capture_at = capture_started + cadence.observe(!unchanged, profile.interval_ms);
-        }
-        Ok(capture_at
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(8)))
-    };
+    let mut burst = InteractionPacing::default();
     let mut last_input = Instant::now();
+    let raw_frames = raw; // Absent for legacy full-screen senders.
+    let mut state = delta::Encoder::default();
+    state.hybrid.codec = agreement.and_then(|a| desktop.0.video_encoder(a));
+    let classify = state.hybrid.codec.is_some();
+    let interval = state.hybrid.interval.clone();
+    let encoder = Arc::new(std::sync::Mutex::new(state));
+    let mut generation_id = 0u64;
+    let mut refresh_epoch = 0u64;
+    let mut encoding_epoch = 0u64;
+    let mut refresh = true;
+    let mut damage = None;
+    let mut last_frame: Option<Frame> = None;
+    // One encoder per active desktop at most. Poll completion after input, never
+    // wait for the codec on the thread that owns OS input and clipboard state.
+    let mut encoding: Option<
+        oneshot::Receiver<Result<(Frame, Arc<Vec<u8>>, ScreenProfile, u8, crate::perf::Capture)>>,
+    > = None;
+
+    let mut profile = ScreenProfile::for_quality(None, false);
     let mut clipboard_at = Instant::now();
     let mut generation = permission.borrow().generation;
-    let capture_factory = desktop.0.capture_factory()?;
-    let mut dispatch = |desktop: &mut Release| -> Result<()> {
+    while !cancel.is_cancelled() {
         let current = *permission.borrow();
         if current.generation != generation || last_input.elapsed() > Duration::from_secs(2) {
             desktop.0.release();
@@ -1488,63 +1544,218 @@ where
                 break;
             }
             match event {
+                DesktopCommand::Refresh => {
+                    refresh_epoch = refresh_epoch.wrapping_add(1);
+                    refresh = true;
+                    last_frame = None;
+                    cadence = CaptureCadence::default();
+                    capture_at = Instant::now();
+                }
                 DesktopCommand::Clipboard(text) => media.set_clipboard(&mut *desktop.0, text),
                 DesktopCommand::Input(input) => {
                     let current = *permission.borrow();
                     if matches!(input, Input::Release) {
                         desktop.0.release();
                     } else if current.allowed && current.generation == epoch {
+                        let now = Instant::now();
+                        burst.note(&input, now);
                         desktop.0.input(input)?;
+                        if burst.enabled(
+                            now,
+                            *quality.borrow(),
+                            connectivity.borrow().network.pressure,
+                            interval.load(Ordering::Relaxed),
+                        ) {
+                            capture_at = capture_at.min(burst.earliest.unwrap_or(now).max(now));
+                        }
                         // Wake the capture cadence on accepted input, including
                         // a desktop backed off because it was static.
-                        wake.store(true, Ordering::Relaxed);
+                        if cadence.unchanged >= 2 {
+                            cadence = CaptureCadence::default();
+                            capture_at = Instant::now();
+                        }
                     }
                     last_input = Instant::now();
                 }
             }
         }
         if cancel.is_cancelled() {
-            return Ok(());
+            break;
         }
         if Instant::now() >= clipboard_at {
             media.poll_clipboard(&mut *desktop.0);
             clipboard_at = Instant::now() + Duration::from_millis(250);
         }
-        Ok(())
-    };
-    let pause = Duration::from_millis(8);
-    if let Some(open_capture) = capture_factory {
-        let stop = cancel.child_token();
-        std::thread::scope(|scope| -> Result<()> {
-            let worker = scope.spawn(|| -> Result<()> {
-                let _stop_on_exit = stop.clone().drop_guard();
-                let mut source = open_capture()?;
-                while !stop.is_cancelled() {
-                    std::thread::sleep(capture(&mut *source)?);
-                }
-                Ok(())
-            });
-            let input_result = (|| -> Result<()> {
-                let _stop_on_exit = stop.clone().drop_guard();
-                while !stop.is_cancelled() {
-                    dispatch(&mut desktop)?;
-                    std::thread::sleep(pause);
-                }
-                Ok(())
-            })();
-            desktop.0.release();
-            worker
-                .join()
-                .map_err(|_| anyhow::anyhow!("Screen capture thread panicked"))??;
-            input_result
-        })
-    } else {
-        while !cancel.is_cancelled() {
-            dispatch(&mut desktop)?;
-            std::thread::sleep(capture(&mut *desktop.0)?);
+        let connectivity_changed = connectivity.has_changed().unwrap_or(false);
+        if quality.has_changed().unwrap_or(false) || connectivity_changed {
+            let pressure = connectivity.borrow_and_update().network.pressure;
+            let requested = *quality.borrow_and_update();
+            let mut next = ScreenProfile::for_quality(requested, pressure >= 2);
+            if pressure > 0 && matches!(requested, None | Some(ScreenQuality::Auto)) {
+                // Slow cadence first. Keep explicit quality selections intact.
+                next.interval_ms = 167;
+            }
+            if next != profile {
+                profile = next;
+                refresh = true;
+                last_frame = None;
+                cadence = CaptureCadence::default();
+                capture_at = Instant::now();
+            }
         }
-        Ok(())
+        let capture_started = Instant::now();
+        if let Some(rx) = encoding.as_mut() {
+            match rx.try_recv() {
+                Ok(result) => {
+                    let (raw, encoded, used, streak, timing) = result?;
+                    if profile == used && encoding_epoch == refresh_epoch && !cancel.is_cancelled()
+                    {
+                        if let Some(tx) = &raw_frames {
+                            // Only publish results for the active capture profile.
+                            tx.send_replace(Some(Arc::new(delta::Raw {
+                                encoder: encoder.clone(),
+                                frame: Arc::new(raw),
+                                streak,
+                                timing,
+                                profile,
+                                seq: generation_id,
+                                refresh_epoch,
+                                damage: damage.take(),
+                                demand: encoded_bytes.clone(),
+                            })));
+                            refresh = false;
+                        } else {
+                            encoded_bytes.fetch_add(encoded.len() as u64, Ordering::Relaxed);
+                            screens.send_replace(Some(encoded));
+                            last_frame = Some(raw);
+                        }
+                    }
+                    encoding = None;
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {}
+                Err(oneshot::error::TryRecvError::Closed) => bail!("Screen encoder stopped"),
+            }
+        }
+        if encoding.is_none() && capture_started >= capture_at {
+            let requested = *requested_at.get_or_insert(capture_started);
+            let Some(frame) = desktop.0.poll_capture(if raw_frames.is_some() {
+                refresh
+            } else {
+                last_frame.is_none()
+            })?
+            else {
+                std::thread::sleep(Duration::from_millis(8));
+                continue;
+            };
+            // Dedupe BEFORE the encoder. `send_screens` dedupes too, but
+            // only after the expensive part: a still desktop otherwise costs
+            // a full-screen JPEG or PNG encode eight times a second for the
+            // whole life of the session, on the machine being controlled.
+            // The compare is a memcmp and the move below keeps it copy-free.
+            let same = |last: &Frame| {
+                last.width == frame.width && last.height == frame.height && last.rgba == frame.rgba
+            };
+            let timing = crate::perf::enabled().then(|| crate::perf::Capture {
+                poll: requested.elapsed().as_micros() as u64,
+                call: capture_started.elapsed().as_micros() as u64,
+                ..Default::default()
+            });
+            let hints = raw_frames.as_ref().and_then(|_| desktop.0.take_damage());
+            let unchanged = if let Some(tx) = &raw_frames {
+                // Preserve the idle cadence for CPU capture. A bounded resize changes geometry,
+                // so compare that profile only after normalizing in the encoder.
+                !refresh
+                    && hints.is_none()
+                    && profile.bounds.is_none()
+                    && tx
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|previous| same(&previous.frame))
+            } else {
+                last_frame.as_ref().is_some_and(same)
+            };
+            if !unchanged {
+                last_frame = None;
+                let (tx, rx) = oneshot::channel();
+                encoding_epoch = refresh_epoch;
+                encoding = Some(rx);
+                let use_delta = raw_frames.is_some();
+                if use_delta {
+                    generation_id += 1;
+                    damage = hints;
+                }
+                // Keep only one normalized reference during classification.
+                // Never hold the watch lock across the scan or block OS input.
+                let adjacent = raw_frames
+                    .as_ref()
+                    .filter(|_| classify && profile.video_allowed)
+                    .and_then(|tx| tx.borrow().clone());
+                tokio::task::spawn_blocking(move || {
+                    if use_delta {
+                        let clock = crate::perf::start();
+                        let result = delta::normalize(frame, profile).map(|f| {
+                            let classified = crate::perf::start();
+                            let streak = hybrid::streak(
+                                &f,
+                                adjacent
+                                    .as_ref()
+                                    .filter(|p| p.profile.video_allowed)
+                                    .map(|p| (p.frame.as_ref(), p.streak)),
+                            );
+                            let mut measured = timing.unwrap_or_default();
+                            if let (Some(start), Some(mid)) = (clock, classified) {
+                                measured.normalize = mid.duration_since(start).as_micros() as u64;
+                                measured.classify = mid.elapsed().as_micros() as u64;
+                            }
+                            measured.ready = Some(Instant::now());
+                            (f, Arc::new(Vec::new()), profile, streak, measured)
+                        });
+                        let _ = tx.send(result);
+                        return;
+                    }
+                    let bytes = if jpeg {
+                        frame.encode_jpeg_with(
+                            profile.jpeg_quality,
+                            profile.grayscale,
+                            profile.bounds,
+                        )
+                    } else {
+                        frame.encode()
+                    };
+                    let _ = tx.send(
+                        bytes.map(|bytes| (frame, Arc::new(bytes), profile, 0, Default::default())),
+                    );
+                });
+            }
+            let adaptive = interval.load(Ordering::Relaxed);
+            let ms = if adaptive == 0 {
+                profile.interval_ms
+            } else {
+                adaptive
+            };
+            requested_at = None;
+            // Polling a pending GPU request already consumed part of this
+            // video period. Never issue catch-up requests for missed periods.
+            let start = if adaptive == 0 {
+                capture_started
+            } else {
+                requested
+            };
+            let normal = (start + cadence.observe(!unchanged, ms)).max(capture_started);
+            capture_at = if burst.enabled(
+                capture_started,
+                *quality.borrow(),
+                connectivity.borrow().network.pressure,
+                adaptive,
+            ) {
+                burst.next(capture_started, ms).min(normal)
+            } else {
+                normal
+            };
+        }
+        std::thread::sleep(Duration::from_millis(8));
     }
+    Ok(())
 }
 /// How long one screen may take to reach the helper before it is given up.
 /// A whole screen is several hundred kilobytes, and on a slow uplink, such as
@@ -1556,12 +1767,11 @@ const SCREEN_DEADLINE: Duration = Duration::from_secs(15);
 
 async fn send_screens(
     connection: &Connection,
-    mut screens: watch::Receiver<Option<Arc<Screen>>>,
+    mut screens: watch::Receiver<Option<Arc<Vec<u8>>>>,
     screen_started: watch::Sender<Option<Instant>>,
 ) -> Result<()> {
-    let mut last: Option<Arc<Screen>> = None;
+    let mut last: Option<Arc<Vec<u8>>> = None;
     let mut retry = false;
-    let mut serial = 0u64;
     loop {
         if retry {
             // After a timeout, a static desktop may have no new capture.
@@ -1577,51 +1787,18 @@ async fn send_screens(
             .context("Missing screen")?;
         // A still screen is captured eight times a second; sending the same
         // picture again only costs the link.
-        if !retry && last.as_ref().is_some_and(|last| Arc::ptr_eq(last, &bytes)) {
+        if last.as_ref().is_some_and(|last| **last == *bytes) {
             retry = false;
             continue;
         }
-        serial += 1;
-        let payload;
-        let wire_bytes = match &*bytes {
-            Screen::Encoded(data) => data.as_slice(),
-            Screen::Regions(_) => {
-                let current = bytes.clone();
-                let base = if retry { None } else { last.clone() };
-                payload = tokio::task::spawn_blocking(move || {
-                    let Screen::Regions(current) = &*current else {
-                        unreachable!()
-                    };
-                    current.encode(
-                        base.as_deref().and_then(|item| match item {
-                            Screen::Regions(old) => Some(old),
-                            _ => None,
-                        }),
-                        serial,
-                    )
-                })
-                .await??;
-                &payload
-            }
-        };
         let mut stream = connection.open_uni().await?;
         screen_started.send_replace(Some(Instant::now()));
         let result = tokio::time::timeout(SCREEN_DEADLINE, async {
-            match stream.write_all(wire_bytes).await {
+            match stream.write_all(&bytes).await {
                 Err(iroh::endpoint::WriteError::Stopped(_)) => return Ok(false),
                 other => other?,
             }
             stream.finish()?;
-            if matches!(&*bytes, Screen::Regions(_)) {
-                // Advance the delta base only after the receiver reconstructed this exact frame.
-                loop {
-                    let mut ack = connection.accept_uni().await?;
-                    let data = ack.read_to_end(8).await?;
-                    if data.as_slice() == serial.to_le_bytes() {
-                        return Ok(true);
-                    }
-                }
-            }
             Ok::<_, anyhow::Error>(stream.stopped().await?.is_none())
         })
         .await;
@@ -1693,12 +1870,23 @@ async fn run_viewer(
             name,
             tools,
             jpeg: true,
-            regions: true,
+            pipeline_v1: true,
+            delta_v1: true,
+            avc_v1: (tools && hybrid_enabled()).then_some(true),
+            progressive_v1: progressive::enabled().then_some(true),
             separate_grants: tools,
         },
     )
     .await?;
-    let result = watch_session(worker, &connection, send, recv).await;
+    let result = watch_session(
+        worker,
+        &connection,
+        send,
+        recv,
+        tools && hybrid_enabled(),
+        None,
+    )
+    .await;
     drop(guard);
     endpoint.close().await;
     result
@@ -1711,7 +1899,14 @@ pub(crate) async fn watch_session(
     connection: &Connection,
     mut send: iroh::endpoint::SendStream,
     mut recv: iroh::endpoint::RecvStream,
+    offered: bool,
+    first_frame: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<()> {
+    let received_picture = || {
+        if let Some(ready) = first_frame {
+            ready.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    };
     worker
         .emit(Event::Status(
             "Checking authorization on the remote computer".into(),
@@ -1732,28 +1927,52 @@ pub(crate) async fn watch_session(
     })
     .await
     .context(ConnectionFailure::ApprovalTimedOut)??;
-    let (control, tools, grants, screen_quality, extended_keys, upload_resume, file_integrity) =
-        match grant {
-            Message::Granted {
-                control,
-                tools,
-                grants,
-                screen_quality,
-                extended_keys,
-                upload_resume,
-                file_integrity,
-            } => (
-                control,
-                tools,
-                grants,
-                screen_quality == Some(true),
-                extended_keys == Some(true),
-                upload_resume == Some(true),
-                file_integrity == Some(true),
-            ),
-            Message::Refused(reason) => bail!("{reason}"),
-            _ => return Err(ConnectionFailure::Declined.into()),
-        };
+    let (
+        control,
+        tools,
+        grants,
+        screen_quality,
+        refresh_v1,
+        upload_resume,
+        file_integrity,
+        pipeline_v1,
+        delta_v1,
+        avc,
+        progressive,
+    ) = match grant {
+        Message::Granted {
+            control,
+            tools,
+            grants,
+            screen_quality,
+            refresh_v1,
+            upload_resume,
+            file_integrity,
+            pipeline_v1,
+            delta_v1,
+            avc_v1,
+            progressive_v1,
+        } => (
+            control,
+            tools,
+            grants,
+            screen_quality == Some(true),
+            refresh_v1 == Some(true),
+            upload_resume == Some(true),
+            file_integrity == Some(true),
+            pipeline_v1 == Some(true),
+            pipeline_v1 == Some(true) && delta_v1 == Some(true),
+            avc_v1 == Some(true),
+            progressive_v1 == Some(true),
+        ),
+        Message::Refused(reason) => bail!("{reason}"),
+        _ => return Err(ConnectionFailure::Declined.into()),
+    };
+    ensure!(
+        !progressive || (delta_v1 && progressive::enabled()),
+        "Unnegotiated progressive screen"
+    );
+    ensure!(!avc || (offered && delta_v1), "Unnegotiated AVC");
     // Only a host that answered about tools serves them. One that did not is
     // older than they are, and a request sent to it would wait on a stream
     // nothing reads.
@@ -1775,7 +1994,6 @@ pub(crate) async fn watch_session(
             peer: connection.remote_id().to_string(),
             control,
             screen_quality,
-            extended_keys,
         })
         .await?;
     let events = worker.events.clone();
@@ -1808,11 +2026,15 @@ pub(crate) async fn watch_session(
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())
     };
+    send.set_priority(2)?;
+    let (decoded, mut report) = watch::channel((0u64, false));
     let write_input = async {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         loop {
             let message = tokio::select! {
                 event = worker.input.recv() => match event.context("Window closed")? {
+                    DesktopCommand::Refresh if refresh_v1 && delta_v1 => Message::RequestFullPicture,
+                    DesktopCommand::Refresh => continue,
                     DesktopCommand::Input(input) => Message::Input(input),
                     DesktopCommand::Clipboard(text) => {
                         if !tools_tx.borrow().clipboard { continue; }
@@ -1821,6 +2043,11 @@ pub(crate) async fn watch_session(
                     }
                 },
                 _ = tick.tick() => Message::Ping,
+                changed=report.changed(),if pipeline_v1=>{
+                    changed?;
+                    let (serial,recover)=*report.borrow_and_update();
+                    Message::ScreenAck{serial,recover}
+                }
                 changed = worker.screen_quality.changed(), if screen_quality => {
                     changed?;
                     let quality = *worker.screen_quality.borrow_and_update();
@@ -1849,13 +2076,73 @@ pub(crate) async fn watch_session(
         }
     };
     let (screen_started, screen_transfer) = watch::channel(None);
-    let read_frames = async {
+    // A blocked decoder keeps only the most recent complete packet. All v1
+    // frames are independent, so a cumulative report may skip older serials.
+    let (packets, mut latest) = watch::channel(None::<(u64, Option<Arc<Vec<u8>>>)>);
+    let decode_latest = async {
         loop {
-            let mut stream = connection.accept_uni().await?;
+            latest.changed().await?;
+            let (serial, data) = latest
+                .borrow_and_update()
+                .clone()
+                .context("Missing packet")?;
+            let Some(data) = data else {
+                decoded.send_replace((serial, true));
+                continue;
+            };
+            let result =
+                tokio::task::spawn_blocking(move || Frame::decode(&data[streaming::HEADER..]))
+                    .await?;
+            match result {
+                Ok(frame) => {
+                    worker.frames.send_replace(Some(Arc::new(frame)));
+                    received_picture();
+                    decoded.send_replace((serial, false));
+                }
+                Err(_) => {
+                    decoded.send_replace((serial, true));
+                }
+            }
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), anyhow::Error>(())
+    };
+    let read_frames = async {
+        let mut previous = 0;
+        let mut reference = None;
+        let mut retired = None;
+        let mut assembly = None::<progressive::Assembly>;
+        let mut prediction = None;
+        use crate::perf::{Stage, Stamp, start};
+        let mut timing = Stamp::local();
+        loop {
+            let mut stream = if let Some(a) = &assembly {
+                match tokio::time::timeout(
+                    SCREEN_DEADLINE.saturating_sub(a.began.elapsed()),
+                    connection.accept_uni(),
+                )
+                .await
+                {
+                    Ok(s) => s?,
+                    Err(_) => {
+                        previous = a.serial;
+                        decoded.send_replace((previous, true));
+                        assembly = None;
+                        continue;
+                    }
+                }
+            } else {
+                connection.accept_uni().await?
+            };
+            let receipt = start();
             screen_started.send_replace(Some(Instant::now()));
             let received = tokio::time::timeout(
                 SCREEN_DEADLINE,
-                stream.read_to_end(wire::MAX_FRAME + region::HEADER),
+                stream.read_to_end(if pipeline_v1 {
+                    streaming::MAX_PACKET
+                } else {
+                    wire::MAX_FRAME
+                }),
             )
             .await;
             screen_started.send_replace(None);
@@ -1870,24 +2157,125 @@ pub(crate) async fn watch_session(
                     continue;
                 }
             };
-            let serial = region::serial(&bytes);
-            let base = worker.frames.borrow().clone();
-            let frame = tokio::task::spawn_blocking(move || region::decode(&bytes, base)).await??;
-            worker.frames.send_replace(Some(Arc::new(frame)));
-            if let Some(serial) = serial {
-                let mut ack = connection.open_uni().await?;
-                ack.write_all(&serial.to_le_bytes()).await?;
-                ack.finish()?;
+            if pipeline_v1 {
+                let (serial, payload) = streaming::unpack(&bytes, previous)?;
+                if progressive && bytes[16..].starts_with(progressive::MAGIC) {
+                    ensure!(payload.is_some(), "Dependent preview");
+                    let (pending, complete) = tokio::task::spawn_blocking(move || -> Result<_> {
+                        let mut state = assembly;
+                        let complete =
+                            progressive::Assembly::apply(&mut state, serial, &bytes[16..])?;
+                        Ok((state, complete))
+                    })
+                    .await??;
+                    assembly = pending;
+                    if complete {
+                        previous = serial;
+                        prediction = None;
+                        let frame = Arc::new(assembly.take().unwrap().frame);
+                        reference = Some((serial, frame.clone()));
+                        retired = worker.frames.send_replace(Some(frame));
+                        received_picture();
+                        decoded.send_replace((serial, false));
+                    } else if let Some(a) = &assembly
+                        && reference.is_some()
+                        && a.preview()
+                    {
+                        worker.frames.send_replace(Some(Arc::new(a.frame.clone())));
+                    }
+                    continue;
+                }
+                if let Some(a) = assembly.take() {
+                    ensure!(
+                        serial > a.serial && payload.is_some(),
+                        "Incomplete generation"
+                    );
+                }
+                previous = serial;
+                if timing.session != 0 {
+                    timing.epoch = worker.connectivity.borrow().network.epoch;
+                    timing.serial = serial;
+                    timing.base = u64::from_be_bytes(bytes[8..16].try_into()?);
+                    if timing.base == 0 {
+                        timing.generation += 1;
+                    }
+                    timing.since(Stage::Receive, receipt, bytes.len());
+                }
+                let decode_start = start();
+                if delta_v1 {
+                    if avc && bytes[16..].starts_with(hybrid::MAGIC) {
+                        reference = None;
+                        retired = None;
+                        let prior = prediction.take();
+                        let presented = async {
+                            let (width, height, key) = hybrid::parse(&bytes, prior)?;
+                            let (uploaded, rx) = oneshot::channel();
+                            worker.frames.send_replace(None);
+                            worker
+                                .video
+                                .send(crate::VideoUpdate {
+                                    timing,
+                                    width,
+                                    height,
+                                    key,
+                                    bytes: bytes[24..].to_vec(),
+                                    uploaded,
+                                })
+                                .await
+                                .map_err(|_| anyhow!("Video sink closed"))?;
+                            ensure!(rx.await?, "Video rejected");
+                            received_picture();
+                            Ok::<_, anyhow::Error>((serial, width, height))
+                        };
+                        prediction = tokio::time::timeout(Duration::from_millis(1200), presented)
+                            .await
+                            .ok()
+                            .and_then(Result::ok);
+                        timing.since(Stage::Sink, decode_start, bytes.len());
+                        decoded.send_replace((serial, prediction.is_none()));
+                        continue;
+                    }
+                    prediction = None;
+                    let prior = reference.take();
+                    let spare = retired.take();
+                    match tokio::task::spawn_blocking(move || {
+                        delta::decode_reusing(&bytes, prior, spare)
+                    })
+                    .await?
+                    {
+                        Ok(frame) => {
+                            timing.since(Stage::Decode, decode_start, 0);
+                            let commit = start();
+                            let frame = Arc::new(frame);
+                            reference = Some((serial, frame.clone()));
+                            retired = worker.frames.send_replace(Some(frame));
+                            received_picture();
+                            decoded.send_replace((serial, false));
+                            timing.since(Stage::Commit, commit, 0);
+                        }
+                        Err(_) => {
+                            decoded.send_replace((serial, true));
+                        }
+                    }
+                    continue;
+                }
+                let valid = payload.is_some();
+                packets.send_replace(Some((serial, valid.then(|| Arc::new(bytes)))));
+            } else {
+                let frame = tokio::task::spawn_blocking(move || Frame::decode(&bytes)).await??;
+                worker.frames.send_replace(Some(Arc::new(frame)));
+                received_picture();
             }
         }
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())
     };
     let result = tokio::select! {
-        _ = monitor_route(connection, &worker.connectivity, &screen_transfer) => Ok(()),
+        _ = monitor_route(connection, &worker.connectivity, &screen_transfer,None,None) => Ok(()),
         result = read_control => result,
         result = write_input => result,
         result = read_frames => result,
+        result = decode_latest, if pipeline_v1 && !delta_v1 => result,
         result = read_audio => result,
         _ = connection.closed() => Ok(()),
     };
@@ -1943,7 +2331,7 @@ mod relay_tests {
             let (publish, screens) = watch::channel(None);
             let (started, _) = watch::channel(None);
             let frame = Arc::new(vec![42; 4 * 1024 * 1024]);
-            publish.send_replace(Some(Arc::new(Screen::Encoded((*frame).clone()))));
+            publish.send_replace(Some(frame.clone()));
             tokio::select! {
                 result = send_screens(&sender, screens, started) => {
                     bail!("Screen sender ended before retry: {result:?}");
@@ -2015,22 +2403,38 @@ mod relay_tests {
     #[tokio::test]
     #[ignore = "contacts public n0 relays; run explicitly"]
     async fn public_relay_carries_a_frame_without_direct_ip_transport() -> Result<()> {
+        use iroh::defaults::prod;
+        // QA only. Neither the production relay map nor saved preferences change.
+        let region = std::env::var("ORAX_QA_RELAY").unwrap_or_default();
+        let mode = || -> Result<RelayMode> {
+            let relay = match region.as_str() {
+                "" => return Ok(RelayMode::Default),
+                "eu" => prod::default_eu_relay(),
+                "ap" => prod::default_ap_relay(),
+                "east" => prod::default_na_east_relay(),
+                "west" => prod::default_na_west_relay(),
+                _ => anyhow::bail!("Unknown QA relay region"),
+            };
+            Ok(RelayMode::Custom(iroh::RelayMap::from_iter([relay])))
+        };
         tokio::time::timeout(Duration::from_secs(45), async {
+            let start = std::time::Instant::now();
             let host = Endpoint::builder(presets::Minimal)
-                .relay_mode(RelayMode::Default)
+                .relay_mode(mode()?)
                 .clear_ip_transports()
                 .alpns(vec![wire::ALPN.to_vec()])
                 .bind()
                 .await?;
             let _host_guard = EndpointGuard(host.clone());
             let viewer = Endpoint::builder(presets::Minimal)
-                .relay_mode(RelayMode::Default)
+                .relay_mode(mode()?)
                 .clear_ip_transports()
                 .bind()
                 .await?;
             let _viewer_guard = EndpointGuard(viewer.clone());
             host.online().await;
             viewer.online().await;
+            let ready = start.elapsed();
             let address = host.addr();
             ensure!(
                 address.ip_addrs().next().is_none(),
@@ -2054,13 +2458,12 @@ mod relay_tests {
             let _sender_guard = Close(sender.clone());
             let _receiver_guard = Close(receiver.clone());
             let expected = Frame {
-                captured_ms: None,
                 width: 2,
                 height: 1,
                 rgba: vec![12, 34, 56, 255, 7, 8, 9, 255],
             };
             let encoded = expected.encode()?;
-            let ((), frame) = tokio::try_join!(
+            let ((), (frame, decoded)) = tokio::try_join!(
                 async {
                     let mut stream = sender.open_uni().await?;
                     stream.write_all(&encoded).await?;
@@ -2070,13 +2473,18 @@ mod relay_tests {
                 },
                 async {
                     let mut stream = receiver.accept_uni().await?;
-                    Frame::decode(&stream.read_to_end(wire::MAX_FRAME).await?)
+                    let frame = Frame::decode(&stream.read_to_end(wire::MAX_FRAME).await?)?;
+                    Ok::<_, anyhow::Error>((frame, start.elapsed()))
                 },
             )?;
             ensure!(frame.rgba == expected.rgba, "Relay corrupted the screen");
             ensure!(
                 route_snapshot(&sender).0 == Route::Relay,
                 "Expected observed relay route"
+            );
+            println!(
+                "region={} setup_ms={} ready_to_decode_ms={} total_ms={}",
+                region, ready.as_millis(), (decoded - ready).as_millis(), decoded.as_millis()
             );
             Ok::<(), anyhow::Error>(())
         })

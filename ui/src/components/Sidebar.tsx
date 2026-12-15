@@ -1,8 +1,11 @@
 /** Library left sidebar: Nearby / All Hosts / Favorites / Recents / Groups. */
-import { useState, type ReactNode } from "react";
+import { useState, useEffect, useMemo, type ReactNode } from "react";
+import { hasBoolPref, readBoolPref, writeBoolPref } from "../lib/prefs";
+import { indexGroups } from "../lib/sidebarGroups";
 import type { HostGroup, HostProfile } from "../lib/types";
 import { useI18n } from "../lib/i18n";
 import { useSettings } from "../state/SettingsContext";
+import { useLibraryLabels } from "../lib/supportLibrary";
 import { classNames } from "../lib/util";
 import {
   IconChevronDown,
@@ -15,11 +18,17 @@ import {
   IconZap,
   IconGear,
   IconPlus,
+  IconGrid,
+  IconActivity,
+  IconTabs,
 } from "./icons";
 
 import { RunbooksDialog } from "./RunbooksDialog";
 
 export type SidebarSelection =
+  | { kind: "dashboard" }
+  | { kind: "active" }
+  | { kind: "history" }
   | { kind: "all" }
   | { kind: "nearby" }
   | { kind: "favorites" }
@@ -28,6 +37,7 @@ export type SidebarSelection =
   | { kind: "tags" };
 
 export function Sidebar({
+  sessionCount,
   hosts,
   groups,
   nearbyCount,
@@ -41,6 +51,7 @@ export function Sidebar({
   actions,
   footer,
 }: {
+  sessionCount: number;
   hosts: HostProfile[];
   groups: HostGroup[];
   nearbyCount: number;
@@ -74,22 +85,24 @@ export function Sidebar({
   footer?: ReactNode;
 }): ReactNode {
   const { t: translate } = useI18n();
-  const groupCount = (gid: string): number => {
-    const childIds = groups.filter((g) => g.parentId === gid).map((g) => g.id);
-    return hosts.filter((h) => h.groupId === gid || (h.groupId !== null && childIds.includes(h.groupId))).length;
-  };
-
-  const rootGroups = groups.filter((g) => g.parentId === null).sort((a, b) => a.sort - b.sort);
-
-  /**
-   * The connect modal is owned here rather than plumbed down from the shell.
-   *
-   * It is opened from one button, it closes itself, and nothing else in the
-   * application needs to know it is open, so a prop through the Library would
-   * be three files carrying a boolean between two lines that are next to each
-   * other. Preferences is plumbed that way because the native menu opens it
-   * too; this has no second way in.
-   */
+  const l = useLibraryLabels();
+  const [narrow, setNarrow] = useState(() => window.matchMedia?.("(max-width: 940px)")?.matches ?? false);
+  useEffect(() => {
+    const query = window.matchMedia?.("(max-width: 940px)");
+    if (!query) return;
+    const sync = () => setNarrow(query.matches);
+    query.addEventListener("change", sync);
+    return () => query.removeEventListener("change", sync);
+  }, []);
+  // Keep the automatic narrow layout independent of desktop preferences.
+  const size = narrow ? "sidebarCompactSmall" : "sidebarCompactLarge";
+  const [choices, setChoices] = useState(() => {
+    const read = (key: string) => hasBoolPref(key) ? readBoolPref(key, false) : null;
+    return { sidebarCompactSmall: read("sidebarCompactSmall"), sidebarCompactLarge: read("sidebarCompactLarge") };
+  });
+  const compact = choices[size];
+  const index = useMemo(() => indexGroups(groups, hosts), [groups, hosts]);
+  const rootGroups = index.children.get(null) ?? [];
 
   /**
    * Runbooks, owned here for the same reason as the connect modal above: one
@@ -102,25 +115,26 @@ export function Sidebar({
 
   return (
     <>
-    <div className="flex min-h-0 w-[clamp(8rem,40vw,14rem)] shrink-0 flex-col border-e border-subtle bg-surface/60">
+    <div className="support-sidebar flex min-h-0 w-56 shrink-0 flex-col border-e border-subtle bg-surface/60" data-compact={compact ?? "auto"}>
     <nav
-      className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto px-2.5 py-3 [&>button:first-child]:min-h-11 [&>button:first-child]:shrink-0"
+      className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto px-2.5 py-3"
       aria-label={translate("common.librarySections")}
     >
-      {(settings.showNearby || nearbyCount > 0) && (
-        <SidebarRow
-          icon={<IconZap size={16} />}
-          label={translate("common.nearby")}
-          count={nearbyCount}
-          active={selection.kind === "nearby"}
-          onClick={() => onSelect({ kind: "nearby" })}
-        />
-      )}
+      <SidebarRow icon={<IconGrid size={16} />} label={l.dashboard}
+        active={selection.kind === "dashboard"}
+        expanded={selection.kind === "dashboard" ? !(compact ?? narrow) : undefined}
+        hint={selection.kind === "dashboard" ? ((compact ?? narrow) ? l.expand : l.collapse) : undefined}
+        onClick={() => {
+          if (selection.kind !== "dashboard") return onSelect({ kind: "dashboard" });
+          const next = !(compact ?? narrow);
+          setChoices(previous => ({ ...previous, [size]: next }));
+          writeBoolPref(size, next);
+        }} />
       {/* Also the "take these out of their group" target: dropping a
           selection on the unfiltered list is the natural way to say it. */}
       <SidebarRow
         icon={<IconMonitor size={16} />}
-        label={translate("common.allHosts")}
+        label={l.devices}
         count={hosts.length}
         active={selection.kind === "all"}
         onClick={() => onSelect({ kind: "all" })}
@@ -131,17 +145,25 @@ export function Sidebar({
       <SidebarRow
         icon={<IconStar size={16} />}
         label={translate("common.favorites")}
-        count={hosts.filter((h) => h.favorite).length}
+        count={index.favorites}
         active={selection.kind === "favorites"}
         onClick={() => onSelect({ kind: "favorites" })}
       />
+      <SidebarRow icon={<IconActivity size={16} />} label={l.active} count={sessionCount}
+        active={selection.kind === "active"} onClick={() => onSelect({ kind: "active" })} />
+      <SidebarRow icon={<IconClock size={16} />} label={l.history}
+        active={selection.kind === "history"} onClick={() => onSelect({ kind: "history" })} />
+      <div className="my-1.5 border-t border-subtle" />
+      <SidebarRow icon={<IconZap size={16} />} label={translate("common.nearby")} count={nearbyCount}
+        active={selection.kind === "nearby"} onClick={() => onSelect({ kind: "nearby" })} />
       <SidebarRow
-        icon={<IconClock size={16} />}
+        icon={<IconTabs size={16} />}
         label={translate("common.recents")}
         active={selection.kind === "recents"}
         onClick={() => onSelect({ kind: "recents" })}
       />
 
+      <div className="support-groups shrink-0">
       <Section title={translate("common.groups")} onAdd={onNewGroup} addLabel={translate("common.newGroup")}>
         {rootGroups.length === 0 ? (
           <p className="px-2 py-1 text-xs text-tertiary">
@@ -154,8 +176,7 @@ export function Sidebar({
               group={g}
               onContextMenu={onGroupContextMenu}
               depth={0}
-              groups={groups}
-              count={groupCount}
+              index={index}
               selection={selection}
               onSelect={onSelect}
               dragging={dragging}
@@ -164,10 +185,11 @@ export function Sidebar({
           ))
         )}
       </Section>
+      </div>
 
     </nav>
     {/* Keep settings and support reachable when the groups take more room than the window. */}
-    <div className="shrink-0 border-t border-subtle">
+    <div className="support-sidebar-tools shrink-0 border-t border-subtle">
       <div className="space-y-1 px-2.5 py-2">
         {settings.showRunbooks && <SidebarRow
           icon={<IconTerminal size={16} />}
@@ -184,7 +206,7 @@ export function Sidebar({
         {actions ? <div className="mt-1 flex items-center gap-2 px-2">{actions}</div> : null}
       </div>
     {footer ? (
-      <div className="flex flex-col gap-2 border-t border-subtle px-2.5 py-2 [&>button]:w-full [&>button]:justify-center">
+      <div className="support-help flex flex-col gap-2 border-t border-subtle px-2.5 py-2 [&>button]:w-full [&>button]:justify-center">
         {footer}
       </div>
     ) : null}
@@ -196,6 +218,7 @@ export function Sidebar({
 }
 
 function SidebarRow({
+  hint, expanded,
   icon,
   label,
   count,
@@ -205,6 +228,8 @@ function SidebarRow({
   dropActive,
   dropHint,
 }: {
+  hint?: string;
+  expanded?: boolean;
   icon: ReactNode;
   label: string;
   count?: number;
@@ -219,18 +244,19 @@ function SidebarRow({
       type="button"
       aria-current={active ? "true" : undefined}
       data-drop={dropKey}
-      title={dropHint}
+      aria-expanded={expanded}
+      title={dropHint ?? hint ?? label}
       className={classNames(
-        "flex w-full items-center gap-2.5 rounded-sm px-2 py-1.5 text-sm",
+        "support-nav-row flex w-full shrink-0 items-center gap-2.5 rounded-md px-2 py-2 text-sm",
         active ? "bg-accent/15 font-medium text-primary" : "text-secondary hover:bg-inset hover:text-primary",
         dropActive && "ring-2 ring-accent",
       )}
       onClick={onClick}
     >
-      <span className={active ? "text-accent" : "text-tertiary"}>{icon}</span>
+      <span className={active ? "text-primary" : "text-tertiary"}>{icon}</span>
       <span className="min-w-0 flex-1 truncate text-start">{label}</span>
       {count !== undefined && count > 0 ? (
-        <span className="text-xs text-tertiary">{count}</span>
+        <span className="text-xs text-tertiary"> {count}</span>
       ) : null}
     </button>
   );
@@ -252,15 +278,17 @@ function Section({
   const [open, setOpen] = useState(true);
   return (
     <div className="mt-3">
-      <div className="flex items-center gap-1 px-2">
+      <div className="support-group-heading flex items-center gap-1 px-2">
         <button
           type="button"
+          aria-label={title}
+          title={title}
           className="flex flex-1 items-center gap-1 text-2xs font-semibold uppercase tracking-wider text-tertiary hover:text-secondary"
           aria-expanded={open}
           onClick={() => setOpen((o) => !o)}
         >
           {open ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />}
-          {title}
+          <span>{title}</span>
         </button>
         {extra}
         {onAdd ? (
@@ -283,8 +311,7 @@ function Section({
 function GroupRow({
   group,
   depth,
-  groups,
-  count,
+  index,
   selection,
   onSelect,
   onContextMenu,
@@ -293,26 +320,31 @@ function GroupRow({
 }: {
   group: HostGroup;
   depth: number;
-  groups: HostGroup[];
-  count: (gid: string) => number;
+  index: ReturnType<typeof indexGroups>;
   selection: SidebarSelection;
   onSelect: (s: SidebarSelection) => void;
   onContextMenu?: (group: HostGroup, x: number, y: number) => void;
   dragging?: boolean;
   dropOverKey?: string | null;
 }): ReactNode {
-  const children = groups.filter((g) => g.parentId === group.id).sort((a, b) => a.sort - b.sort);
+  const children = index.children.get(group.id) ?? [];
   const active = selection.kind === "group" && selection.id === group.id;
   const over = dropOverKey === `group:${group.id}`;
+  const { lang } = useI18n();
+  const name = group.name.trim();
+  const groupSize = index.counts.get(group.id) ?? 0;
+  const shortName = name.match(/\p{N}{1,2}$/u)?.[0] ?? Array.from(name).slice(0, 2).join("");
   return (
     <div>
       <button
         type="button"
         aria-current={active ? "true" : undefined}
         data-drop={`group:${group.id}`}
-        title={dragging ? `Drop here to move these hosts into ${group.name}` : undefined}
+        title={dragging
+          ? lang === "ar" ? `أفلت هنا لنقل الأجهزة إلى ${group.name}` : `Drop here to move these devices into ${group.name}`
+          : group.name}
         className={classNames(
-          "flex w-full items-center gap-2 rounded-sm py-1.5 pe-2 text-sm",
+          "support-group-row flex w-full items-center gap-2 rounded-sm py-1.5 pe-2 text-sm",
           active ? "bg-accent/15 font-medium text-primary" : "text-secondary hover:bg-inset hover:text-primary",
           over && "ring-2 ring-accent",
         )}
@@ -325,16 +357,16 @@ function GroupRow({
         }}
       >
         <IconFolder size={15} className={active ? "text-accent" : "text-tertiary"} />
+        <bdi aria-hidden="true" className="support-group-initials hidden">{shortName}</bdi>
         <span className="min-w-0 flex-1 truncate text-start">{group.name}</span>
-        <span className="text-xs text-tertiary">{count(group.id) || ""}</span>
+        {groupSize > 0 && <span className="text-xs text-tertiary"> {groupSize}</span>}
       </button>
       {children.map((c) => (
         <GroupRow
           key={c.id}
           group={c}
           depth={depth + 1}
-          groups={groups}
-          count={count}
+          index={index}
           selection={selection}
           onSelect={onSelect}
           onContextMenu={onContextMenu}

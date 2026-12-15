@@ -210,6 +210,27 @@ fn the_main_window_is_granted_every_command() {
 /// A session window is a viewer for one machine. It must not be able to
 /// register this computer with the registry, mint a code, or read the machine
 /// key, so those grants stay in the main window's capability.
+/// Only the Library may open the receiving channel. A session window publishes
+/// its own machine's frame, but must not be able to read every other tile's
+/// frames by subscribing to the Library lane.
+#[test]
+fn the_session_window_never_subscribes_to_live_previews() {
+    let session = read("capabilities/session.json");
+    assert!(
+        !session.contains("\"allow-subscribe-live-previews\""),
+        "a session window must not receive the Library's preview channel"
+    );
+    assert!(
+        session.contains("\"allow-publish-live-preview\""),
+        "a session window needs to publish its own machine's frame"
+    );
+    let main = read("capabilities/default.json");
+    assert!(
+        main.contains("\"allow-subscribe-live-previews\""),
+        "the Library window needs the receiving channel"
+    );
+}
+
 #[test]
 fn the_session_window_is_not_granted_the_registry() {
     let session = read("capabilities/session.json");

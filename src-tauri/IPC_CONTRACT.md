@@ -58,9 +58,6 @@ commit.**
 | `add_tag_to_hosts` | `invoke("add_tag_to_hosts", { hostIds, tagId })` | `void` |
 | `remove_tag_from_hosts` | `invoke("remove_tag_from_hosts", { hostIds, tagId })` | `void` |
 | `list_history` | `invoke("list_history", { hostId? limit? })` | `HistoryEntry[]` (newest first, `limit` defaults to 100) |
-| `rename_host` | `invoke("rename_host", { hostId, name })` | `null` |
-| `edit_recent_connection` | `invoke("edit_recent_connection", { recentId, name })` | `null` (pass `name: null` to remove) |
-| `save_recent_connection` | `invoke("save_recent_connection", { recentId })` | `HostProfile` (existing or newly saved profile) |
 | `get_thumbnail` | `invoke("get_thumbnail", { hostId })` | `ArrayBuffer`, raw PNG bytes, **empty** when there is no thumbnail |
 
 `set_hosts_group`, `add_tag_to_hosts` and `remove_tag_from_hosts` are the
@@ -570,6 +567,20 @@ so a session window can only ever write its own host's thumbnail.
 On a successful write the shell broadcasts
 [`library://thumbnail`](#librarythumbnail--app-wide-json).
 
+### Viewer ownership and flow control
+
+These commands use the invoking webview as the caller. State and window
+handles are supplied by Tauri. A successful unit result resolves to null.
+
+| Command | Webview arguments | Contract |
+| --- | --- | --- |
+| `set_session_menu_visible` | `{visible: boolean}` | Request native menu visibility for this window. Fullscreen keeps it hidden. |
+| `undock_session` | `{sessionId: string, title: string}` | Request a new viewer from the main window. The tab keeps ownership until attachment succeeds. |
+| `attach_session_view` | `{sessionId: string, onEvent: Channel<ArrayBuffer>}` | The matching destination webview attaches its binary channel to the existing session. Returns SessionConnectOutcome. |
+| `submit_terminal_checkpoint` | `{sessionId: string, checkpointId: string, cols: u16, rows: u16, content: string}` | The source viewer submits the requested terminal checkpoint. Its content is private session data. Exclude it from logs and diagnostic reports. |
+| `ack_session_pty` | `{sessionId: string, bytes: usize}` | The current viewer returns flow-control credit for terminal bytes consumed. |
+| `ack_boundary_video` | `{sessionId: string, token: u32, ok: boolean}` | The current viewer reports completion of the corresponding pending Boundary video upload. |
+
 ### `list_active_sessions`
 
 Every session currently registered **and still live**, entries that are
@@ -578,7 +589,7 @@ moments later). Returns `ActiveSession[]` (**camelCase**):
 
 ```ts
 { sessionId: string; profileId: string | null; address: string; port: number;
-  protocol: "vnc" | "rdp" }
+  protocol: "vnc" | "rdp" | "ssh" | "boundary"; state: string | null; elapsedS: number }
 ```
 
 `profileId` is `null` for an ad-hoc connect. This is the seed for the
@@ -740,8 +751,9 @@ discriminator, top-level keys **camelCase**:
 |---|---|
 | `{ type: "started", sessionId, profileId, address, port, protocol }` | `connect_session` registered the session (`profileId` is `null` for ad-hoc) |
 | `{ type: "host-adopted", sessionId, profileId, address, port, protocol }` | an ad-hoc session that asked to be remembered just gained a host profile; the Library re-reads its host list on it |
-| `{ type: "state", sessionId, state }` | every state change; `state` is **only the kebab-case tag** (`"connecting"`, `"connected"`, `"reconnecting"`, `"disconnected"`, …), never the full `SessionState` object |
-| `{ type: "ended", sessionId }` | the session task is fully gone and its registry entry removed |
+| `{ type: "state", sessionId, state, failed }` | Lifecycle tag only. The failure flag indicates a terminal disconnection preceded by a driver error. No error message crosses this channel. |
+| `{ type: "route", sessionId, route }` | Boundary reports a change to direct, relay or unknown. The next sample after reconnecting also emits a route. |
+| `{ type: "ended", sessionId, durationS }` | Retirement. Duration and seed elapsedS measure registration time in whole seconds, including negotiation. |
 
 Seed initial state with [`list_active_sessions`](#list_active_sessions), anything broadcast before the listener registered is lost.
 
@@ -1570,17 +1582,17 @@ now.
 | Command | JS call | Returns |
 |---|---|---|
 | `machine_identity` | `invoke("machine_identity")` | `MachineIdentity` |
-| `registry_origin` | `invoke("registry_origin")` | `string` |
+| `registry_origin` | `invoke("registry_origin", { prepareConnection? })` | `string` |
 | `registry_set_origin` | `invoke("registry_set_origin", { url })` | `void` |
 | `registry_auto_register` | `invoke("registry_auto_register")` | `boolean` |
 | `registry_set_auto_register` | `invoke("registry_set_auto_register", { enabled })` | `void` |
 | `registry_health` | `invoke("registry_health", { url })` | `Health` |
 | `registry_create_code` | `invoke("registry_create_code", { url, invitation, ttlSeconds? })` | `SignalCode` |
 | `registry_resolve_code` | `invoke("registry_resolve_code", { url, code })` | `string` (invitation) |
-| `registry_check_receiver` | `invoke("registry_check_receiver", { url, number })` | `boolean` |
-| `registry_lookup_number` | `invoke("registry_lookup_number", { url, number })` | `DeviceRecord` |
+| `registry_lookup_number` | `invoke("registry_lookup_number", { url, number, prepareConnection? })` | `DeviceRecord`. Set `prepareConnection` only on explicit connect. The native resolver can consume one matching route within 3 seconds. No address, grant or secret is returned to the webview. |
 | `registry_revoke_code` | `invoke("registry_revoke_code", { url, revokeToken })` | `void` |
 | `registry_register_device` | `invoke("registry_register_device", { url })` | `DeviceRecord` |
+| `registry_change_number` | `invoke("registry_change_number", { current })` after confirmation in main settings | New nine-digit string from the signed request. Keeps identity and pairings. |
 | `registry_register_helper` | `invoke("registry_register_helper", { url })` | `DeviceRecord` |
 
 Client side of the Cloudflare registry + signal-code API. `machine_identity`
@@ -1593,7 +1605,6 @@ lookup key, not a secret, and is rate limited server side.
 | Command | JS call | Returns |
 |---|---|---|
 | `trace_enabled` | `invoke("trace_enabled")` | `boolean` |
-| `boundary_frame_presented` | `invoke("boundary_frame_presented", { sessionId, token })` | `void` |
 | `trace_marks` | `invoke("trace_marks", { marks })` | `void` |
 | `set_always_refresh` | `invoke("set_always_refresh", { sessionId, enabled })` | `void` |
 | `set_prefer_scancodes` | `invoke("set_prefer_scancodes", { sessionId, prefer })` | `void` |
@@ -1602,10 +1613,6 @@ lookup key, not a secret, and is rate limited server side.
 | `read_local_clipboard` | `invoke("read_local_clipboard")` | `string` |
 | `pending_credential_request` | `invoke("pending_credential_request", { sessionId })` | `CredentialRequest \| null` |
 | `boundary_permission` | `invoke("boundary_permission", { sessionId })` | `object \| null` |
-| `undock_session` | `invoke("undock_session", { sessionId, title })` | `void` |
-| `attach_session_view` | `invoke("attach_session_view", { sessionId, onEvent })` | `SessionConnectOutcome` |
-| `submit_terminal_checkpoint` | `invoke("submit_terminal_checkpoint", { sessionId, checkpointId, cols, rows, content })` | `void` |
-| `set_session_menu_visible` | `invoke("set_session_menu_visible", { visible })` | `boolean`, the requested visibility after applying the fullscreen rule |
 | `release_session_claim` | `invoke("release_session_claim", { sessionId })` | `void` |
 | `forget_certificate` | `invoke("forget_certificate", { host, port })` | `void` |
 
@@ -1615,16 +1622,12 @@ whose damage tracking cannot be trusted. `set_prefer_scancodes` is the wire
 half of "Match my local keyboard layout". `pending_credential_request` lets a
 late-subscribing window pick up a prompt the shell parked in
 `AppState::pending_prompts`. `forget_certificate` drops a stored TOFU pin.
-`release_session_claim` gives up the claim a window holds on a session id. The undock and attach
-commands transfer the view of an existing live session. The terminal checkpoint
-is accepted from the current owner during handoff. The menu command changes the
-invoking window's native menu visibility outside fullscreen.
+`release_session_claim` gives up the claim a window holds on a session id.
 
 ## Support app, `commands/support.rs`
 
 | Command | JS call | Returns |
 |---|---|---|
-| `support_received_files` | `invoke("support_received_files", { copy })` | `void` |
 | `support_state` | `invoke("support_state")` | `View` |
 | `support_refresh_displays` | `invoke("support_refresh_displays")` | `void` |
 | `support_set_display` | `invoke("support_set_display", { id })` | `void` |
@@ -1637,7 +1640,6 @@ invoking window's native menu visibility outside fullscreen.
 | `support_set_control` | `invoke("support_set_control", { allowed })` | `void` |
 | `support_set_tools` | `invoke("support_set_tools", { allowed })` | `void` |
 | `support_pair` | `invoke("support_pair")` | `void` |
-| `support_set_receive_requests` | `invoke("support_set_receive_requests", { enabled })` | `void` |
 | `support_set_unattended` | `invoke("support_set_unattended", { enabled })` | `void` |
 | `support_end_unattended` | `invoke("support_end_unattended", { id })` | `void` |
 | `support_stop_unattended_tools` | `invoke("support_stop_unattended_tools", { id })` | `void` |

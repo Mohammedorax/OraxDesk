@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Dialog } from "./primitives";
+import { IconRefresh } from "./icons";
+import "../styles/supportTools.css";
 import {
   inboxAdd,
   inboxList,
@@ -269,9 +271,9 @@ export function InboxDialog({ embedded = false }: { embedded?: boolean } = {}): 
   };
 
   const body = (
-            <div className="flex flex-col gap-4">
-              <div className="flex flex-wrap items-start justify-between gap-2">
-                <p className="-mt-1 max-w-md flex-1 text-sm text-secondary">{t("inbox.intro")}</p>
+            <div className="support-tools flex min-w-0 flex-col gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <p className="min-w-[min(100%,18rem)] flex-1 text-sm text-secondary">{t("inbox.intro")}</p>
                 {/*
                   The ONE place the registry is asked. It is a button and not a
                   timer because the Worker's free plan has a daily request
@@ -281,15 +283,16 @@ export function InboxDialog({ embedded = false }: { embedded?: boolean } = {}): 
                 */}
                 <button
                   type="button"
-                  className="btn-secondary shrink-0"
+                  className="btn-secondary inline-flex shrink-0 items-center gap-2"
                   disabled={refreshing}
                   onClick={() => void refresh()}
                 >
+                  <IconRefresh size={15} className={refreshing ? "motion-safe:animate-spin" : undefined} />
                   {refreshing ? t("inbox.refreshing") : t("inbox.refresh")}
                 </button>
               </div>
               <form
-                className="flex flex-col gap-2 rounded-lg border border-subtle bg-surface p-3"
+                className="flex flex-col gap-3 rounded-md border border-subtle bg-inset/50 p-3"
                 onSubmit={(event) => {
                   event.preventDefault();
                   void add();
@@ -303,12 +306,12 @@ export function InboxDialog({ embedded = false }: { embedded?: boolean } = {}): 
                     part of the name the screen reader reads out.
                   */}
                   <div className="min-w-40 flex-1 text-sm">
-                    <label htmlFor="inbox-number" className="block">
+                    <label htmlFor="inbox-number" className="block text-xs font-medium text-secondary">
                       {t("inbox.number")}
                     </label>
                     <input
                       id="inbox-number"
-                      className="field mt-1"
+                      className="field mono mt-1"
                       value={number}
                       onChange={(event) => onNumber(event.target.value)}
                       placeholder={t("inbox.numberPlaceholder")}
@@ -325,11 +328,12 @@ export function InboxDialog({ embedded = false }: { embedded?: boolean } = {}): 
                       </p>
                     ) : null}
                   </div>
-                  <label className="min-w-40 flex-1 text-sm">
+                  <label className="min-w-40 flex-[2] text-xs font-medium text-secondary">
                     {t("inbox.note")}
                     <input
                       className="field mt-1"
                       value={note}
+                      dir="auto"
                       onChange={(event) => setNote(event.target.value)}
                       placeholder={t("inbox.notePlaceholder")}
                       autoComplete="off"
@@ -349,7 +353,7 @@ export function InboxDialog({ embedded = false }: { embedded?: boolean } = {}): 
                   {error}
                 </p>
               ) : null}
-              {notice ? <p className="text-sm text-secondary">{notice}</p> : null}
+              {notice ? <p role="status" className="text-sm text-secondary">{notice}</p> : null}
               {loadFailed ? (
                 /*
                   A list that could not be read. It is drawn in the danger
@@ -365,7 +369,7 @@ export function InboxDialog({ embedded = false }: { embedded?: boolean } = {}): 
                   </button>
                 </div>
               ) : entries.length === 0 ? (
-                <div className="rounded-lg border border-subtle p-6 text-center">
+                <div className="py-3 text-center">
                   <p className="text-sm text-secondary">{t("inbox.empty")}</p>
                   <p className="mt-1 text-xs text-tertiary">{t("inbox.emptyHint")}</p>
                 </div>
@@ -518,7 +522,7 @@ function Row({
   const work = state?.work ?? null;
   const error = state?.error ?? null;
   return (
-    <li className="flex flex-col gap-1 rounded-lg border border-subtle p-3">
+    <li className="flex min-w-0 flex-col gap-1.5 rounded-md border border-subtle p-3 [overflow-wrap:anywhere]">
       <div className="flex flex-wrap items-center gap-2">
         {/*
           The digits are a bidi-neutral run: in an Arabic line "250 739 098"
@@ -549,7 +553,7 @@ function Row({
           {checked === null ? t("inbox.neverChecked") : t("inbox.checkedAt", { when: checked })}
         </span>
       </div>
-      {entry.note ? <p className="text-sm text-secondary">{entry.note}</p> : null}
+      {entry.note ? <p className="text-sm text-secondary"><bdi>{entry.note}</bdi></p> : null}
       <p className="text-xs text-secondary">{t(look.detailKey)}</p>
       {/*
         The shell's own sentence is shown only when it carries something our

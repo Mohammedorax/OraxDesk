@@ -253,7 +253,17 @@ async fn write_frame<T: Serialize>(send: &mut SendStream, header: &T, body: &[u8
     send.write_all(&(header.len() as u32).to_be_bytes()).await?;
     send.write_all(&header).await?;
     send.write_all(&(body.len() as u32).to_be_bytes()).await?;
-    send.write_all(body).await?;
+    // Keep the default QUIC priority alongside screen streams. A large
+    // transfer should neither monopolize a poll nor starve behind video.
+    // Yield between batches even when the transport can buffer the entire
+    // body immediately. Framing, ordering and the permission checks stay intact.
+    const BATCH: usize = 256 * 1024;
+    for (i, part) in body.chunks(BATCH).enumerate() {
+        if i != 0 {
+            tokio::task::yield_now().await;
+        }
+        send.write_all(part).await?;
+    }
     Ok(())
 }
 async fn read_length(recv: &mut RecvStream, max: usize) -> Result<usize> {
@@ -359,10 +369,8 @@ pub(crate) async fn serve(
     separate_grants: bool,
     resumable: Option<Arc<ResumableUploads>>,
     told: impl Fn(String) + Send + Sync + 'static,
-    received: impl Fn(String) + Send + Sync + 'static,
 ) -> Result<()> {
     let told = Arc::new(told);
-    let received = Arc::new(received);
     let uploads = Arc::new(Uploads::default());
     let slots = Arc::new(tokio::sync::Semaphore::new(CONCURRENT));
     let peer = connection.remote_id();
@@ -371,7 +379,6 @@ pub(crate) async fn serve(
         let permit = slots.clone().acquire_owned().await?;
         let allowed = allowed.clone();
         let told = told.clone();
-        let received = received.clone();
         let uploads = uploads.clone();
         let resumable = resumable.clone();
         tokio::spawn(async move {
@@ -393,10 +400,6 @@ pub(crate) async fn serve(
                 grants.legacy_allowed()
             };
             let is_run = matches!(&request, Request::Run { .. });
-            let publishes_file = matches!(
-                &request,
-                Request::PublishUpload { .. } | Request::FinishUploadResume { .. }
-            );
             let (reply, out) = if permitted {
                 told(request.summary());
                 if request.is_resumable_upload() {
@@ -428,9 +431,6 @@ pub(crate) async fn serve(
                     Vec::new(),
                 )
             };
-            if publishes_file && let Reply::Path(path) = &reply {
-                received(path.clone());
-            }
             if write_frame(&mut send, &reply, &out).await.is_ok() {
                 let _ = send.finish();
                 let _ = send.stopped().await;

@@ -56,12 +56,14 @@ import {
   portWasTouched,
   vncTakesUsername,
 } from "../lib/hostDraft";
-import { addressErrorText, parseConnectTarget } from "../lib/address";
+import { addressErrorText } from "../lib/address";
+import { canonicalAddress, entryCopy, embeddedPassword, parseDeviceEntry } from "../lib/deviceEntry";
 import { Dialog, Select } from "./primitives";
 import { IconChevronDown, IconChevronRight } from "./icons";
 import { classNames } from "../lib/util";
 import { radioMove } from "../lib/radioGroup";
 import { useLang, useT, type MessageKey, type Translate } from "../lib/i18n";
+import "../styles/hostEntry.css";
 
 export interface HostDraft {
   id?: string;
@@ -294,7 +296,6 @@ export function HostDialog({
   existingHosts,
   onSave,
   onClose,
-  withinHelpCenter = false,
 }: {
   draft: HostDraft;
   groups: HostGroup[];
@@ -302,11 +303,20 @@ export function HostDialog({
   existingHosts: HostProfile[];
   onSave: (draft: HostDraft) => void | Promise<void>;
   onClose: () => void;
-  withinHelpCenter?: boolean;
 }): ReactNode {
   const t = useT();
   const lang = useLang();
   const [d, setD] = useState<HostDraft>(initial);
+  const [portText, setPortText] = useState<string | null>(null);
+  const copy = entryCopy[lang];
+  const [access, setAccess] = useState(false);
+  const endpointOnly = d.isNew && !access;
+  const accessHeading = useRef<HTMLHeadingElement>(null);
+  const addressInput = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (access) accessHeading.current?.focus();
+    else if (initial.isNew) addressInput.current?.focus();
+  }, [access, initial.isNew]);
   /**
    * A save is in flight.
    *
@@ -331,9 +341,7 @@ export function HostDialog({
   // remember it exists.
   const [security, setSecurity] = useState(() => securityIsOn(initial));
   const [touched, setTouched] = useState(false);
-  const [allowDuplicate, setAllowDuplicate] = useState(false);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
-  useEffect(() => setAllowDuplicate(false), [d.id, d.protocol, d.address, d.port]);
   useEffect(() => {
     if (!initial.id || initial.isNew) return;
     let cancelled = false;
@@ -421,6 +429,10 @@ export function HostDialog({
   const ssh = d.ssh ?? blankSshSettings();
   const setSsh = (patch: Partial<SshSettings>): void => set({ ssh: { ...ssh, ...patch } });
 
+  const changeAuth = (auth: SshAuthKind) => {
+    if (ssh.auth !== auth) set({ ssh: { ...ssh, auth }, password: "" });
+  };
+
   /**
    * Switching protocol reorganises the form, so it also has to move the port,
    * but only when the port is still the outgoing protocol's default and the
@@ -429,9 +441,13 @@ export function HostDialog({
    */
   const changeProtocol = (to: ProtocolKind): void => {
     if (to === d.protocol) return;
+    if (to === "boundary" || d.protocol === "boundary") setPortText(null);
     set({
       protocol: to,
-      port: portOnProtocolChange(d.protocol, to, d.port, d.portTouched === true),
+      password: "",
+      port: to === "boundary" ? 0 : d.protocol === "boundary" ? DEFAULT_PORT[to]
+        : portOnProtocolChange(d.protocol, to, d.port, d.portTouched === true),
+      portTouched: to === "boundary" || d.protocol === "boundary" ? false : d.portTouched,
       rdp: to === "rdp" ? (d.rdp ?? newRdpSettings()) : d.rdp,
       ssh: to === "ssh" ? (d.ssh ?? newSshSettings()) : d.ssh,
       // Prefilled, not forced: xrdp on Linux exists, and so does a Mac with
@@ -445,13 +461,35 @@ export function HostDialog({
   // told which protocol to parse as, so `box:1` in an RDP host's address field
   // reads as port 1 rather than as display 1.
   const parsed = useMemo(
-    () => parseConnectTarget(d.address, d.protocol),
+    () => parseDeviceEntry(d.address, d.protocol),
     [d.address, d.protocol],
   );
 
   // The parser answers with a catalogue key, so it is translated here: the
   // sentence the person reads is the one in THEIR language.
-  const addressError = touched && !parsed.ok ? addressErrorText(parsed, t) : null;
+  const addressError = !touched ? null
+    : embeddedPassword(d.address) ? copy.credentials
+    : /^sftp:\/\//i.test(d.address.trim()) ? copy.sftp
+    : !parsed.ok ? addressErrorText(parsed, t)
+    : parsed.target.protocol && parsed.target.protocol !== d.protocol ? copy.protocol : null;
+  const protocolMismatch = parsed.ok && parsed.target.protocol && parsed.target.protocol !== d.protocol;
+  const nameError = /[\x00-\x1f\x7f\u202a-\u202e]/.test(d.friendlyName) || embeddedPassword(d.friendlyName)
+    ? copy.invalidName : null;
+  const port = isBoundary ? 0 : parsed.ok && parsed.target.explicitPort ? parsed.target.port : d.port;
+  const editPort = (raw: string): void => {
+    // Native number controls can render a different numeral system than the
+    // adjacent address. Keep the whole edit, including invalid pasted text.
+    const digits = raw.replace(/[\u0660-\u0669\u06f0-\u06f9]/g, digit => String(digit.charCodeAt(0) & 15));
+    setPortText(digits);
+    set({
+      ...(parsed.ok && parsed.target.explicitPort && !protocolMismatch ? { address: parsed.target.address } : {}),
+      port: /^\d{1,5}$/.test(digits) ? Number(digits) : NaN,
+      portTouched: true,
+    });
+  };
+  const missingKey = isSsh
+    ? ssh.auth === "key-file" && !ssh.keyPath?.trim()
+    : d.sshTunnel?.enabled && d.sshTunnel.auth === "key-file" && !d.sshTunnel.keyPath?.trim();
 
   /**
    * The port has to be a number the backend can hold. It is a `u16` there,
@@ -459,7 +497,7 @@ export function HostDialog({
    * save fails with a message that says nothing about the port.
    */
   const portError =
-    !isBoundary && (!Number.isInteger(d.port) || d.port < 1 || d.port > 65535)
+    !isBoundary && (!Number.isInteger(port) || port < 1 || port > 65535)
       ? t("host.portRange")
       : null;
 
@@ -493,15 +531,20 @@ export function HostDialog({
   const macError = macAddressError(d.wolMac, t);
 
   const duplicate = useMemo(() => {
-    const address = parsed.ok ? parsed.target.address : d.address.trim();
+    if (!parsed.ok) return;
+    const address = canonicalAddress(parsed.target.address);
+    // Legacy duplicate profiles remain editable at their original endpoint.
+    // A new profile, or a change of target, must never create another copy.
+    if (!initial.isNew && initial.id && d.protocol === initial.protocol &&
+        port === initial.port && address === canonicalAddress(initial.address)) return;
     return existingHosts.find(
       (host) =>
         host.id !== d.id &&
         hostProtocol(host) === d.protocol &&
-        host.port === d.port &&
-        host.address.trim().toLowerCase() === address.toLowerCase(),
+        host.port === port &&
+        canonicalAddress(host.address) === address,
     );
-  }, [d.address, d.id, d.port, d.protocol, existingHosts, parsed]);
+  }, [initial, d.id, port, d.protocol, existingHosts, parsed]);
 
   /**
    * Everything that would refuse the save, in one place.
@@ -517,30 +560,37 @@ export function HostDialog({
   // repeated in the summary once that field has been left or the save has
   // been attempted. Before that, an empty address is not a mistake, it is
   // just an empty form.
-  if (touched && !parsed.ok) blockers.push(addressErrorText(parsed, t));
+  if (addressError) blockers.push(addressError);
+  if (nameError) blockers.push(nameError);
+  if (!endpointOnly && missingKey) blockers.push(copy.key);
   if (portError) blockers.push(portError);
-  if (sshError) blockers.push(sshError);
-  if (macError) blockers.push(macError);
-  if (duplicate && !allowDuplicate) blockers.push(t("host.duplicateWarning", { name: duplicate.friendlyName }));
+  if (!endpointOnly && sshError) blockers.push(sshError);
+  if (!endpointOnly && macError) blockers.push(macError);
+  if (duplicate) blockers.push(t("host.duplicateWarning", { name: duplicate.friendlyName }));
 
   const submit = (): void => {
     if (saving) return;
     setTouched(true);
-    if (!parsed.ok) return;
-    // The other checks too, not only the address. The button is no longer
-    // disabled for them (that is what made the reason invisible), so this is
-    // the one place that refuses the save.
-    if (portError || sshError || macError) return;
-    if (duplicate && !allowDuplicate) return;
+    if (duplicate) {
+      if (access) setAccess(false);
+      else addressInput.current?.focus();
+      return;
+    }
+    if (!parsed.ok || protocolMismatch || nameError || portError) return;
+    if (endpointOnly) {
+      setPortText(null);
+      set({ address: parsed.target.address, port, portTouched: parsed.target.explicitPort || d.portTouched });
+      setAccess(true);
+      return;
+    }
+    if (sshError || macError || missingKey) return;
     // Saving straight from the keyboard skips the blur that normalizes the
     // address, so it is normalized here too rather than only on the way out
     // of the field.
     const address = parsed.target.address;
-    // Same reason as the address: the name reaches a native window title and
-    // a menu row, so a control character in it is cleaned here rather than
-    // refused by the store after the whole form has been filled in.
+    // Normalize whitespace and default an optional device name to its address.
     const name = cleanDisplayName(d.friendlyName, address);
-    const result = onSave({ ...d, address, friendlyName: name });
+    const result = onSave({ ...d, address, port, friendlyName: name });
     if (result instanceof Promise) {
       setSaving(true);
       void result.finally(() => setSaving(false));
@@ -549,30 +599,31 @@ export function HostDialog({
 
   return (
     <Dialog
-      title={t(withinHelpCenter ? "helpCenter.title" : d.isNew ? "host.new" : "host.edit")}
+      title={d.isNew ? t("host.new") : t("host.edit")}
       onClose={() => {
         if (!saving) onClose();
       }}
-      width={540}
+      width={560}
+      headerContent={d.isNew ? (
+        <ol className="flex flex-wrap items-center justify-end gap-2 text-xs">
+          {[copy.endpoint, copy.access].map((label, i) => (
+            <li key={label} aria-current={i === Number(access) ? "step" : undefined}
+              className={classNames("flex items-center gap-1.5", i === Number(access) ? "font-semibold text-accent" : "text-secondary")}>
+              <span className={classNames("grid size-5 place-items-center rounded-full", i === Number(access) ? "bg-accent text-accent-fg" : "bg-inset")}>{i+1}</span>
+              {label}
+            </li>
+          ))}
+        </ol>
+      ) : undefined}
     >
       <form
-        className="space-y-4"
+        className="host-entry space-y-4"
         onSubmit={(e) => {
           e.preventDefault();
           submit();
         }}
       >
-        {withinHelpCenter && <h3 className="text-sm font-semibold text-primary">{t("library.addManually")}</h3>}
-        {duplicate ? (
-          <div className="rounded-md border border-warning/40 bg-warning-subtle p-3 text-xs text-warning" role="status">
-            <p>{t("host.duplicateWarning", { name: duplicate.friendlyName })}</p>
-            <Check
-              checked={allowDuplicate}
-              onChange={setAllowDuplicate}
-              label={t("host.saveDuplicate")}
-            />
-          </div>
-        ) : null}
+        {!access ? (<>
         {initial.importWarnings && initial.importWarnings.length > 0 ? (
           <div className="rounded-md border border-warning/40 bg-warning-subtle p-3 text-xs text-warning" role="status">
             <p className="font-medium">{t("host.importWarnings")}</p>
@@ -587,9 +638,11 @@ export function HostDialog({
           label={t("host.name")}
           optional
           hint={t("host.nameHint")}
+          error={nameError}
         >
           <input
             className="field"
+            dir="auto"
             value={d.friendlyName}
             placeholder={t("host.namePlaceholder")}
             onChange={(e) => set({ friendlyName: e.target.value })}
@@ -618,7 +671,7 @@ export function HostDialog({
                 tabIndex={d.protocol === p ? 0 : -1}
                 title={t(PROTOCOL_NAME_KEYS[p])}
                 className={classNames(
-                  "flex-1 rounded-sm px-3 py-1.5 text-sm",
+                  "flex-1 rounded-sm px-1 py-2 text-sm",
                   d.protocol === p
                     ? "bg-accent/12 font-medium text-accent"
                     : "text-secondary hover:text-primary",
@@ -635,6 +688,7 @@ export function HostDialog({
                 }
               >
                 {t(PROTOCOL_SHORT_NAME_KEYS[p])}
+                {p !== "boundary" && <bdi className="block text-xs">{p.toUpperCase()}</bdi>}
               </button>
             ))}
           </div>
@@ -645,10 +699,12 @@ export function HostDialog({
             label={isBoundary ? t("host.computerId") : t("host.address")}
             required
             error={addressError}
-            hint={isBoundary ? t("host.computerIdHint") : t("host.addressHint")}
+            hint={isBoundary ? t("host.computerIdHint") : d.protocol === "vnc" ? t("host.addressHint") : copy.address}
           >
             <input
               className="field mono"
+              ref={addressInput}
+              autoComplete="off"
               value={d.address}
               placeholder={isBoundary ? t("host.computerIdPlaceholder") : t("host.addressPlaceholder")}
               spellCheck={false}
@@ -656,63 +712,58 @@ export function HostDialog({
               aria-invalid={addressError !== null}
               onBlur={() => {
                 setTouched(true);
-                // Store what would actually be dialled, not what was typed:
-                // `  office  ` and `[::1]` are accepted above but would be
-                // saved verbatim and then never resolve, and an address that
-                // does not match the canonical form cannot be recognised as
-                // a saved host when it is typed into QuickConnect later.
-                if (parsed.ok) set({ address: parsed.target.address });
+                // Keep a partially typed port editable until blur or submit.
+                if (parsed.ok && !protocolMismatch) {
+                  if (parsed.target.explicitPort) setPortText(null);
+                  set({ address: parsed.target.address, port, portTouched: parsed.target.explicitPort || d.portTouched });
+                }
               }}
-              onChange={(e) => {
-                const typed = parseConnectTarget(e.target.value, d.protocol);
-                // Only a port the user actually typed moves into the Port
-                // field; a bare hostname leaves this profile's saved port
-                // alone. Anything else stays as typed so the field stays
-                // editable while it is still half-written.
-                //
-                // A port that arrived this way counts as deliberately set,
-                // so a later protocol switch leaves it where it is.
-                set(
-                  typed.ok && typed.target.explicitPort
-                    ? {
-                        address: typed.target.address,
-                        port: typed.target.port,
-                        portTouched: true,
-                      }
-                    : { address: e.target.value },
-                );
-              }}
+              onChange={(e) => set({ address: e.target.value })}
             />
           </Field>
           {isBoundary ? null : (
             <Field label={t("host.port")} error={portError}>
               <input
                 className="field mono"
-                type="number"
-                min={1}
-                max={65535}
-                value={d.port}
-                onChange={(e) => {
-                  // The port is a `u16` on the Rust side, so anything outside
-                  // 1..65535 is refused by the deserializer and the save
-                  // fails with "invalid args". The `min` and `max` attributes
-                  // only produce a browser bubble on submit, so the value is
-                  // clamped here and the problem is said out loud.
-                  const typed = Number.parseInt(e.target.value, 10);
-                  if (Number.isNaN(typed)) {
-                    set({ port: DEFAULT_PORT[d.protocol], portTouched: true });
-                    return;
+                type="text"
+                inputMode="numeric"
+                autoComplete="off"
+                spellCheck={false}
+                dir="ltr"
+                lang="en"
+                value={parsed.ok && parsed.target.explicitPort ? String(port) : portText ?? String(port)}
+                onChange={(e) => editPort(e.target.value)}
+                onPaste={(e) => {
+                  // A single-line text control silently joins pasted lines.
+                  const pasted = e.clipboardData.getData("text");
+                  if (/[\r\n]/.test(pasted)) {
+                    e.preventDefault();
+                    editPort(pasted.replace(/[\r\n]+/g, " "));
                   }
-                  set({
-                    port: Math.min(65535, Math.max(1, typed)),
-                    portTouched: true,
-                  });
+                }}
+                onKeyDown={(e) => {
+                  if (portError || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
+                  e.preventDefault();
+                  const next = port + (e.key === "ArrowUp" ? 1 : -1);
+                  if (next >= 1 && next <= 65535) editPort(String(next));
                 }}
               />
             </Field>
           )}
         </div>
 
+        {isBoundary ? null : <p className="text-xs text-secondary">{copy.sftp}</p>}
+        </>) : (
+          <div className="flex flex-wrap items-center gap-2 rounded-md bg-inset px-3 py-2">
+            <h3 className="min-w-0 flex-1 truncate font-medium text-primary" tabIndex={-1} ref={accessHeading}>
+              <bdi>{d.friendlyName.trim() || d.address}</bdi>
+            </h3>
+            <bdi className="mono text-xs text-secondary">{isBoundary ? t("host.protocolBoundary") : d.protocol.toUpperCase() + " · " + port}</bdi>
+            <button className="rounded-sm px-2 py-1 text-sm font-medium text-accent hover:bg-surface" type="button"
+              disabled={saving} onClick={() => setAccess(false)}>{copy.back}</button>
+          </div>
+        )}
+        {!endpointOnly && <>
         {/*
           The logon fields are driven by capability, not by protocol name:
           RDP needs a user name and, for a directory account, a domain; SSH
@@ -845,13 +896,13 @@ export function HostDialog({
                       ? "bg-accent/12 font-medium text-accent"
                       : "text-secondary hover:text-primary",
                   )}
-                  onClick={() => setSsh({ auth: kind })}
+                  onClick={() => changeAuth(kind)}
                   onKeyDown={(e) =>
                     onRadioKey(
                       e,
                       i,
                       SSH_AUTH_CHOICES.length,
-                      (next) => setSsh({ auth: SSH_AUTH_CHOICES[next][0] }),
+                      (next) => changeAuth(SSH_AUTH_CHOICES[next][0]),
                       sshAuthRefs,
                     )
                   }
@@ -1134,7 +1185,10 @@ export function HostDialog({
                 <SshTunnelSection
                   tunnel={d.sshTunnel}
                   passphrase={d.sshPassphrase}
-                  onChange={(sshTunnel) => set({ sshTunnel })}
+                  onChange={(sshTunnel) => set({
+                    sshTunnel,
+                    sshPassphrase: sshTunnel.enabled && sshTunnel.auth === d.sshTunnel?.auth ? d.sshPassphrase : "",
+                  })}
                   onPassphrase={(sshPassphrase) => set({ sshPassphrase })}
                 />
               ) : null}
@@ -1152,7 +1206,7 @@ export function HostDialog({
                 <li key={entry.id} className="flex flex-wrap justify-between gap-2">
                   <span>{new Date(entry.connectedAt * 1000).toLocaleString(lang === "ar" ? "ar" : "en")}</span>
                   <span className="tabular-nums">
-                    {entry.protocol.toUpperCase()} · {t("host.historyDuration", { seconds: entry.durationS ?? 0 })}
+                    {entry.protocol.toUpperCase()} · {entry.durationS === null ? "—" : t("host.historyDuration", { seconds: entry.durationS })}
                   </span>
                 </li>
               ))}
@@ -1160,10 +1214,8 @@ export function HostDialog({
           </details>
         ) : null}
 
-        <div className={classNames(
-          "flex justify-end gap-2.5",
-          withinHelpCenter ? "sticky bottom-0 z-10 -mx-5 -mb-5 flex-wrap border-t border-subtle bg-surface px-5 py-3" : "pt-1",
-        )}>
+        </>}
+        <div className="sticky bottom-0 flex flex-wrap justify-end gap-2.5 border-t border-subtle bg-surface py-3">
           {/*
             What is wrong, in words, when there is something wrong. The
             button used to be grey with no reason at all, and the reasons that
@@ -1176,10 +1228,10 @@ export function HostDialog({
             </p>
           ) : null}
           <button type="button" className="btn-secondary" onClick={onClose} disabled={saving}>
-            {t(withinHelpCenter ? "helpCenter.back" : "host.cancel")}
+            {t("host.cancel")}
           </button>
           <button type="submit" className="btn-primary" disabled={saving}>
-            {t(saving ? "host.saving" : withinHelpCenter ? "helpCenter.add" : d.isNew ? "host.add" : "host.saveChanges")}
+            {saving ? t("host.saving") : access && duplicate ? copy.back : endpointOnly ? copy.next : d.isNew ? t("host.add") : t("host.saveChanges")}
           </button>
         </div>
       </form>
@@ -1861,6 +1913,8 @@ function SshTunnelSection({
                 type="number"
                 min={1}
                 max={65535}
+                dir="ltr"
+                lang="en"
                 value={settings.port}
                 onChange={(e) => {
                   // Clamped, like the main port field and for the same

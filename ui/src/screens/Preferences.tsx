@@ -1,7 +1,10 @@
 /** Preferences: sidebar-tabbed, every setting with a one-line description (PRD/11 §3.4). */
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { LanguageSwitch } from "../components/LanguageSwitch";
-import { IconSearch } from "../components/icons";
+import {
+  IconActivity, IconAgent, IconClipboard, IconEye, IconGear, IconKeyboard, IconLock,
+  IconMonitor, IconMore, IconSearch, IconZap,
+} from "../components/icons";
 import { UnlockVaultPrompt } from "../components/UnlockVaultPrompt";
 import { credentialBackendKey } from "../lib/credentials";
 import { AgentSettings } from "../components/AgentConnect";
@@ -44,16 +47,21 @@ import {
   RDP_DEFAULT_KEYS,
   setRdpDefault,
 } from "../lib/rdpDefaults";
-import { classNames, describeError, isWindows } from "../lib/util";
+import { classNames, describeError } from "../lib/util";
 import { radioMove } from "../lib/radioGroup";
 import { Dialog, Select } from "../components/primitives";
 import { useToasts } from "../state/ToastContext";
 import { findPreferences } from "../lib/preferencesSearch";
 
 const TABS = [
-  "Appearance", "Connections", "Network", "Session", "Input", "Clipboard", "Security", "Agents", "Other",
+  "General", "Appearance", "Connections", "Network", "Session", "Input", "Clipboard", "Security", "Agents", "Other",
 ] as const;
 type Tab = (typeof TABS)[number];
+const TAB_ICONS = {
+  General: IconGear, Appearance: IconEye, Connections: IconZap, Network: IconActivity,
+  Session: IconMonitor, Input: IconKeyboard, Clipboard: IconClipboard, Security: IconLock,
+  Agents: IconAgent, Other: IconMore,
+} satisfies Record<Tab, typeof IconGear>;
 
 /**
  * The name of each tab, in the app's language.
@@ -63,6 +71,7 @@ type Tab = (typeof TABS)[number];
  * Arabic app and in English in an English one.
  */
 const TAB_LABELS: Record<Tab, MessageKey> = {
+  General: "prefs.tabGeneral",
   Appearance: "prefs.tabAppearance",
   Connections: "prefs.tabConnections",
   Session: "prefs.tabSession",
@@ -200,7 +209,7 @@ export function Preferences({
   /** Opens the About dialog. App.tsx owns it, and closes this window first: two modals at once would both answer one Escape. */
   onOpenAbout: () => void;
 }): ReactNode {
-  const [tab, setTab] = useState<Tab>("Appearance");
+  const [tab, setTab] = useState<Tab>("General");
   const [query, setQuery] = useState("");
   const [destination, setDestination] = useState<string | null>(null);
   const panel = useRef<HTMLDivElement>(null);
@@ -264,7 +273,7 @@ export function Preferences({
   const t = useT();
   const tabs = tabsFor();
   const receiving = useSupport()?.unattended;
-  const windowsStartup = inTauri() && isWindows &&
+  const windowsStartup = inTauri() && /Windows/i.test(navigator.userAgent) &&
     receiving?.autostartAvailable !== false;
   const results = query.trim() ? findPreferences(query, t, windowsStartup) : [];
 
@@ -317,7 +326,7 @@ export function Preferences({
           </label>
         )}>
         {query.trim() ? (
-          <div className="max-h-[50dvh] space-y-2 overflow-y-auto">
+          <div className="settings-results space-y-2 overflow-y-auto">
             <p role="status" className="text-xs text-secondary">
               {results.length ? t("prefs.searchResults", { count: results.length }) : t("prefs.searchEmpty")}
             </p>
@@ -336,8 +345,8 @@ export function Preferences({
             )}
           </div>
         ) : (
-        <div className="flex min-h-0 flex-col gap-3 min-[640px]:flex-row">
-        <nav className="shrink-0 min-[640px]:w-40 min-[640px]:self-start" aria-label={t("prefs.sectionsAria")}>
+        <div className="settings-layout">
+        <nav className="settings-nav" aria-label={t("prefs.sectionsAria")}>
           <div className="min-[480px]:hidden">
             <Select aria-label={t("prefs.sectionsAria")} value={tab} onChange={(event) => {
               const next = tabs.find((id) => id === event.target.value);
@@ -346,26 +355,75 @@ export function Preferences({
               {tabs.map((id) => <option key={id} value={id}>{t(TAB_LABELS[id])}</option>)}
             </Select>
           </div>
-          <div className="hidden flex-wrap gap-1 rounded-lg border border-subtle bg-inset p-1.5 min-[480px]:flex min-[640px]:flex-col">
-          {tabs.map((id) => (
+          <div className="settings-sections hidden gap-1 min-[480px]:flex">
+          {tabs.map((id) => {
+            const Icon = TAB_ICONS[id];
+            return (
             <button
               key={id}
               type="button"
               aria-current={tab === id ? "true" : undefined}
               className={classNames(
-                "min-h-8 rounded-md border px-2.5 py-1.5 text-start text-sm",
-                tab === id ? "border-accent/30 bg-accent/10 font-medium text-primary" : "border-transparent text-secondary hover:bg-surface",
+                "flex items-center gap-2.5 rounded-md px-2.5 py-2 text-start text-sm",
+                tab === id ? "bg-accent/10 font-semibold text-primary" : "text-secondary hover:bg-inset",
               )}
               onClick={() => { setTab(id); setDestination(null); }}
             >
+              <Icon size={16} className="shrink-0" />
               {t(TAB_LABELS[id])}
             </button>
-          ))}
+            );
+          })}
           </div>
         </nav>
         <div ref={panel} tabIndex={-1} role="region" aria-label={t(TAB_LABELS[tab])}
-          className="max-h-[50dvh] min-w-0 flex-1 space-y-3 overflow-y-auto p-2 outline-none">
-            <h3 className="text-base font-semibold">{t(TAB_LABELS[tab])}</h3>
+          className="settings-panel min-w-0 space-y-3 overflow-y-auto outline-none">
+            <h3 className="text-lg font-semibold">{t(TAB_LABELS[tab])}</h3>
+            {tab === "General" ? (
+              <>
+                {/*
+                  The brand and the About entry point, which used to lead the
+                  library's top bar. The label is the same sentence the old
+                  button carried, so nothing is reworded on the way in, and
+                  the About dialog itself is opened by App.tsx, unchanged.
+                */}
+                <div data-pref-label={t("library.aboutAndHelp")} className="settings-about flex flex-wrap items-center gap-3 rounded-md border border-subtle p-3">
+                  <img
+                    src="/brand/icon-64.png"
+                    alt=""
+                    aria-hidden="true"
+                    className="size-10 rounded-md"
+                  />
+                  <div className="min-w-0">
+                    <p role="img" aria-label="OraxDesk" dir="ltr" className="text-xl font-medium text-primary">
+                      <Wordmark />
+                    </p>
+                    <p className="text-xs text-tertiary">{t("brand.tagline")}</p>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-secondary ms-auto shrink-0"
+                    onClick={onOpenAbout}
+                  >
+                    {t("library.aboutAndHelp")}
+                  </button>
+                </div>
+                <dl className="settings-summary">
+                  <div>
+                    <dt>{t("prefs.theme")}</dt>
+                    <dd>{t(settings.theme === "system" ? "prefs.themeSystem" : settings.theme === "light" ? "prefs.themeLight" : "prefs.themeDark")}</dd>
+                  </div>
+                  <div>
+                    <dt>{t("library.viewMode")}</dt>
+                    <dd>{t(settings.libraryView === "list" ? "library.listView" : "library.gridView")}</dd>
+                  </div>
+                  <div>
+                    <dt>{t("prefs.quickConnectShortcut")}</dt>
+                    <dd><kbd dir="ltr">{quickConnectShortcutLabel(settings.quickConnectShortcut)}</kbd></dd>
+                  </div>
+                </dl>
+              </>
+            ) : null}
             {tab === "Appearance" ? (
               <>
                 <Choice<ThemeChoice>
@@ -376,6 +434,12 @@ export function Preferences({
                   onChange={(theme) => update({ theme })}
                 />
                 <LanguageSwitch />
+                {inTauri() && <PersonalNumberSettings />}
+              <label className="block text-sm text-primary">
+                {t("prefs.deviceName")}
+                <input dir="auto" maxLength={40} className="mt-1 block w-full rounded-md border border-subtle bg-raised px-3 py-2"
+                  value={settings.deviceName ?? ""} onChange={(e) => update({ deviceName: e.currentTarget.value })} />
+              </label>
                 <Toggle
                   label={t("prefs.compactDensity")}
                   description={t("prefs.compactDensityHint")}
@@ -671,24 +735,6 @@ export function Preferences({
             {tab === "Network" ? (
               <>
                 <Toggle
-                  label={t("prefs.showNearby")}
-                  description={t("prefs.showNearbyHint")}
-                  value={settings.showNearby}
-                  onChange={(showNearby) => update({ showNearby })}
-                />
-                <Toggle
-                  label={t("prefs.discoverNearby")}
-                  description={t("prefs.discoverNearbyHint")}
-                  value={settings.discoverNearby}
-                  onChange={(discoverNearby) => update({ discoverNearby })}
-                />
-                <Toggle
-                  label={t("prefs.wakeBeforeConnect")}
-                  description={t("prefs.wakeBeforeConnectHint")}
-                  value={settings.wakeBeforeConnect === true}
-                  onChange={(wakeBeforeConnect) => update({ wakeBeforeConnect })}
-                />
-                <Toggle
                   label={t("prefs.deepNames")}
                   description={t("prefs.deepNamesHint")}
                   value={deepNames}
@@ -736,33 +782,12 @@ export function Preferences({
                   value={settings.showRunbooks}
                   onChange={(showRunbooks) => update({ showRunbooks })}
                 />
-                {!isWindows && <Toggle
+                <Toggle
                   label={t("prefs.showSessionMenu")}
                   description={t("prefs.showSessionMenuHint")}
                   value={settings.showSessionMenu}
                   onChange={(showSessionMenu) => update({ showSessionMenu })}
-                />}
-                <div data-pref-label={t("library.aboutAndHelp")} className="flex flex-wrap items-center gap-3 rounded-md border border-subtle p-3">
-                  <img
-                    src="/brand/icon-64.png"
-                    alt=""
-                    aria-hidden="true"
-                    className="size-8 rounded-md"
-                  />
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium text-primary">
-                      <Wordmark />
-                    </p>
-                    <p className="text-xs text-tertiary">{t("brand.tagline")}</p>
-                  </div>
-                  <button
-                    type="button"
-                    className="btn-secondary ms-auto shrink-0"
-                    onClick={onOpenAbout}
-                  >
-                    {t("library.aboutAndHelp")}
-                  </button>
-                </div>
+                />
               </>
             )}
             {tab === "Agents" ? (
@@ -871,7 +896,7 @@ function Choice<T extends string>({
 function SectionHeading({ children }: { children: ReactNode }): ReactNode {
   return (
     <p data-pref-label={typeof children === "string" ? children : undefined}
-      className="border-t border-subtle pt-4 text-2xs font-semibold uppercase tracking-wider text-tertiary">
+      className="border-t border-subtle pt-4 text-sm font-semibold text-secondary">
       {children}
     </p>
   );
@@ -948,4 +973,54 @@ function Toggle({
       </button>
     </label>
   );
+}
+
+function PersonalNumberSettings() {
+  const ar = useLang() === "ar";
+  const [number, setNumber] = useState("");
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const lock = useRef(false);
+  useEffect(() => {
+    let active = true;
+    void safeInvoke<{number: string} | null>("machine_identity", {}, null).then(value => {
+      if (active && value) setNumber(value.number);
+    });
+    return () => { active = false; };
+  }, []);
+  async function change() {
+    if (lock.current || !number) return;
+    lock.current = true;
+    setBusy(true);
+    setMessage("");
+    try {
+      const next = await mustInvoke<string>("registry_change_number", { current: number });
+      setNumber(next);
+      window.dispatchEvent(new CustomEvent("oraxdesk:registry-number", { detail: next }));
+      setMessage(ar ? "تم تغيير الرقم. شارك الرقم الجديد مع من تثق به." : "Number changed. Share the new number with trusted contacts.");
+    } catch {
+      setMessage(ar ? "تعذّر تأكيد تغيير الرقم. تحقّق من التسجيل والاتصال قبل المحاولة مجددًا." : "Could not confirm the change. Check registration and connectivity before retrying.");
+    } finally {
+      lock.current = false;
+      setBusy(false);
+      setConfirming(false);
+    }
+  }
+  return <section className="rounded-lg border border-subtle p-3">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <span>{ar ? "رقم الجهاز الشخصي" : "Personal device number"}</span>
+      <bdi dir="ltr" className="font-mono text-lg font-semibold">{number.match(/.{1,3}/g)?.join(" ") ?? "—"}</bdi>
+      {!confirming && <button type="button" className="btn-secondary" disabled={!number}
+        onClick={() => { setConfirming(true); setMessage(""); }}>{ar ? "تغيير الرقم" : "Change number"}</button>}
+    </div>
+    {confirming && <>
+      <p className="my-2 text-sm">{ar ? "سيُخصّص لك رقم جديد ويتوقف الرقم القديم عن الوصول إلى جهازك. ستبقى الأجهزة المقترنة وصلاحياتها. هل تريد المتابعة؟" : "A new number will replace this one. Paired devices and their permissions stay unchanged. Continue?"}</p>
+      <div className="flex flex-wrap gap-2">
+        <button type="button" className="btn-secondary" disabled={busy} onClick={() => setConfirming(false)}>{ar ? "إلغاء" : "Cancel"}</button>
+        <button type="button" className="btn-primary" disabled={busy} onClick={() => void change()}>{busy ? "…" : ar ? "تأكيد تغيير الرقم" : "Confirm number change"}</button>
+      </div>
+    </>}
+    {message && <p className="mt-2 text-sm" role="status">{message}</p>}
+  </section>;
 }

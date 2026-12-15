@@ -1,19 +1,11 @@
 import { inTauri, mustInvoke } from "./tauri";
+import { check, type Update } from "@tauri-apps/plugin-updater";
+import { relaunch } from "@tauri-apps/plugin-process";
 
 const DAY = 24 * 60 * 60 * 1000;
-export const UPDATE_RETRY_MS = 5 * 60 * 1000;
 const LAST_SUCCESS = "deskvnc.update-check.v1";
-const LAST_FAILURE = "deskvnc.update-check-failure.v1";
+let retryAt = 0;
 let checkedAt = 0;
-let failedAt = 0;
-
-function getTimestamp(key: string): number {
-  try { return Number(localStorage.getItem(key)); } catch { return 0; }
-}
-
-function saveTimestamp(key: string, time: number): void {
-  try { localStorage.setItem(key, String(time)); } catch { /* in-memory fallback */ }
-}
 let pending: Promise<string | null> | null = null;
 
 export function updateCheckDue(now: number, previous: number): boolean {
@@ -30,15 +22,13 @@ export function canCheckUpdates(): boolean {
 export function checkForUpdate(): Promise<string | null> {
   if (!canCheckUpdates()) return Promise.resolve(null);
   if (pending) return pending;
-  pending = mustInvoke<string | null>("check_latest_release").then((version) => {
+  pending = mustInvoke<string | null>("check_latest_release").then(version => {
+    retryAt = 0;
     checkedAt = Date.now();
-    failedAt = 0;
-    saveTimestamp(LAST_SUCCESS, checkedAt);
-    saveTimestamp(LAST_FAILURE, 0);
+    try { localStorage.setItem(LAST_SUCCESS, String(checkedAt)); } catch { /* in-memory fallback */ }
     return version;
-  }, (error: unknown) => {
-    failedAt = Date.now();
-    saveTimestamp(LAST_FAILURE, failedAt);
+  }, error => {
+    retryAt = Date.now() + 300_000;
     throw error;
   }).finally(() => { pending = null; });
   return pending;
@@ -47,8 +37,63 @@ export function checkForUpdate(): Promise<string | null> {
 export async function checkDailyUpdate(): Promise<string | null> {
   if (!canCheckUpdates() || pending) return null;
   const now = Date.now();
-  if (!updateCheckDue(now, checkedAt) || !updateCheckDue(now, getTimestamp(LAST_SUCCESS))) return null;
-  const failure = Math.max(failedAt, getTimestamp(LAST_FAILURE) || 0);
-  if (failure > 0 && failure <= now && now - failure < UPDATE_RETRY_MS) return null;
+  let stored = 0;
+  if (retryAt > now && retryAt - now <= 300_000) return null;
+  try { stored = Number(localStorage.getItem(LAST_SUCCESS)); } catch { /* in-memory fallback */ }
+  if (!updateCheckDue(now, checkedAt) || !updateCheckDue(now, stored)) return null;
   return checkForUpdate();
+}
+
+// Only the main packaged webview has updater permissions. Tauri verifies the
+// signature and signed version before exposing the downloaded package.
+let ready: Update | undefined;
+let download: Promise<boolean> | undefined;
+let installing = false;
+
+export async function prepareUpdate(version: string): Promise<boolean> {
+  if (!canCheckUpdates() || !/^\d+\.\d+\.\d+$/.test(version)) return false;
+  if (ready?.version === version) return true;
+  if (installing) return false;
+  if (download) {
+    await download;
+    return ready?.version === version;
+  }
+  download = (async () => {
+    let candidate: Update | null = null;
+    try {
+      candidate = await check({ timeout: 15000 });
+      if (!candidate || candidate.version !== version) return false;
+      await candidate.download(undefined, { timeout: 180000 });
+      await ready?.close();
+      ready = candidate;
+      candidate = null;
+      return true;
+    } catch {
+      return false;
+    } finally {
+      await candidate?.close().catch(() => {});
+    }
+  })().finally(() => { download = undefined; });
+  return download;
+}
+
+export async function installPreparedUpdate(version: string, confirmText: string) {
+  if (installing || download || !ready || ready.version !== version || !canCheckUpdates()) return "busy";
+  installing = true;
+  try {
+    if (!window.confirm(confirmText)) return "cancelled";
+    const active = await mustInvoke<unknown[]>("list_active_sessions");
+    if (!Array.isArray(active) || active.length) return "sessions";
+    await ready.install();
+    ready = undefined;
+    // The Windows installer exits the process itself. Unix installers return.
+    if (!navigator.userAgent.includes("Windows NT")) {
+      try { await relaunch(); } catch { return "restart"; }
+    }
+    return "installed";
+  } catch {
+    return "failed";
+  } finally {
+    installing = false;
+  }
 }

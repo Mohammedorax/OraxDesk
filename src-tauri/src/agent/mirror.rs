@@ -168,6 +168,11 @@ pub fn negotiation(allow_h264: bool, server_supports_h264: bool) -> Option<[Clie
 /// black (`03 §9 A3`).
 pub fn priming_order(kind: ProtocolKind) -> Vec<ClientCommand> {
     match kind {
+        // The Boundary mirror consumes reconstructed pixels. High requests
+        // independent image mode and detach restores the prior preset.
+        ProtocolKind::Boundary if std::env::var("ORAXDESK_HYBRID").is_ok_and(|v| v == "1") => {
+            vec![ClientCommand::SetQuality(QualityPreset::High), ClientCommand::Refresh]
+        }
         ProtocolKind::Vnc => negotiation(true, true)
             .map(|steps| steps.to_vec())
             .unwrap_or_else(|| vec![ClientCommand::Refresh]),
@@ -1037,10 +1042,10 @@ mod tests {
         assert!(order[1].starts_with("refresh"), "{}", order[1]);
     }
 
-    /// Only VNC pays for the preset change, and every protocol pays for the
+    /// VNC and opt-in Boundary video request image mode. All protocols need the
     /// refresh, because a mirror that is never refreshed is opaque black.
     #[test]
-    fn only_vnc_gets_the_preset_change_and_everything_gets_the_refresh() {
+    fn vnc_gets_the_preset_change_and_everything_gets_the_refresh() {
         let vnc = priming_order(ProtocolKind::Vnc);
         assert_eq!(vnc.len(), 2);
         assert!(matches!(

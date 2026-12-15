@@ -28,7 +28,7 @@ use crate::state::AppState;
 
 /// The setting the registry origin is stored under.
 const REGISTRY_ORIGIN_KEY: &str = "registry_origin";
-static REGISTRY_ORIGIN_WRITE: parking_lot::Mutex<()> = parking_lot::const_mutex(());
+static REGISTRY_ORIGIN_WRITE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// The registry this build talks to when the person has not chosen another
 /// one and the environment has not fixed one for the deployment.
@@ -180,7 +180,26 @@ async fn stored_origin(state: &AppState) -> Result<Option<String>, String> {
 pub(super) fn initialize_helper_directory(state: &AppState) {
     let _write = REGISTRY_ORIGIN_WRITE.lock();
     match read_origin(&state.store) {
-        Ok(url) => state.protocols.boundary.set_directory(url),
+        Ok(url) => {
+            let enabled = url.is_some();
+            state.protocols.boundary.set_directory(url);
+            // Bind the outbound endpoint while the WebView starts. Never read
+            // a number or contact a peer here. Respect disabled registration
+            // and leave the existing on-demand path available on any failure.
+            if enabled {
+                let store = state.store.clone();
+                if let Some(dialer) = state.protocols.boundary.outbound() {
+                    tauri::async_runtime::spawn(async move {
+                        let setting = super::blocking(move || store.get_setting(REGISTRY_AUTO_KEY)).await;
+                        if setting.is_ok_and(registration_enabled) {
+                            if let Err(error) = dialer.warm().await {
+                                tracing::debug!(%error, "startup transport unavailable; retry on connect");
+                            }
+                        }
+                    });
+                }
+            }
+        }
         Err(error) => tracing::warn!(%error, "could not initialize the Boundary address directory"),
     }
 }
@@ -262,8 +281,21 @@ pub async fn resolve_code(url: &str, code: &str) -> Result<String, String> {
 /// The origin the app will use, for the UI to show the effective value rather
 /// than an empty field when the default or the environment supplies it.
 #[tauri::command]
-pub async fn registry_origin(state: State<'_, AppState>) -> Result<String, String> {
+pub async fn registry_origin(state: State<'_, AppState>, prepare_connection: Option<bool>) -> Result<String, String> {
+    if prepare_connection == Some(true) {
+        prepare_transport(&state);
+    }
     Ok(stored_origin(&state).await?.unwrap_or_default())
+}
+
+fn prepare_transport(state: &AppState) {
+    if let Some(dialer) = state.protocols.boundary.outbound() {
+        tauri::async_runtime::spawn(async move {
+            if let Err(error) = dialer.warm().await {
+                tracing::debug!(%error, "preparing outbound transport failed, will retry on dial");
+            }
+        });
+    }
 }
 
 async fn auto_register_enabled(state: &AppState) -> Result<bool, String> {
@@ -271,9 +303,13 @@ async fn auto_register_enabled(state: &AppState) -> Result<bool, String> {
     let value = super::blocking(move || store.get_setting(REGISTRY_AUTO_KEY))
         .await
         .map_err(|error| error.to_string())?;
-    Ok(value
+    Ok(registration_enabled(value))
+}
+
+fn registration_enabled(value: Option<String>) -> bool {
+    value
         .map(|value| value.trim().to_ascii_lowercase())
-        .is_none_or(|value| value != "0" && value != "false" && value != "off"))
+        .is_none_or(|value| value != "0" && value != "false" && value != "off")
 }
 
 #[tauri::command]
@@ -326,6 +362,7 @@ async fn register_device_at(
     state: &AppState,
     origin: &str,
 ) -> Result<orax_registry::DeviceRecord, String> {
+    let _guard = NUMBER_WRITE.lock().await;
     let keys = tokio::task::spawn_blocking(machine_keys)
         .await
         .map_err(|error| error.to_string())??;
@@ -353,11 +390,9 @@ const REGISTRY_LAST_OK_KEY: &str = "registry_last_registered";
 
 /// How long a successful registration counts as fresh.
 ///
-/// The registry keeps a device for seven days after the last contact, so a
-/// refresh every two days leaves days of margin. Longer than that and a
-/// machine that is opened briefly would let its record lapse; shorter and a
-/// person who relaunches the app twenty times a day pays twenty registrations
-/// for nothing.
+/// Keep registration traffic bounded across restarts. This also leaves margin
+/// for older registries that expire registrations after seven days. Number
+/// ownership on the current registry is independent of address freshness.
 pub(crate) const REGISTRATION_FRESH_SECONDS: u64 = 48 * 60 * 60;
 
 async fn remember_registration(state: &AppState) {
@@ -446,11 +481,16 @@ pub async fn registry_lookup_number(
     state: State<'_, AppState>,
     url: String,
     number: String,
+    prepare_connection: Option<bool>,
 ) -> Result<orax_registry::DeviceRecord, String> {
-    let record = client(&origin(&state, &url).await?)?
-        .lookup_by_number(&number)
-        .await
-        .map_err(|error| error.to_string())?;
+    let registry = client(&origin(&state, &url).await?)?;
+    let record = if prepare_connection == Some(true) {
+        prepare_transport(&state);
+        registry.lookup_for_connection(&number).await
+    } else {
+        registry.lookup_by_number(&number).await
+    }
+    .map_err(|error| error.to_string())?;
     // A revoked device still has its number in the registry, but nobody may
     // connect to it by that number any more. The inbox path already checked
     // this; the direct lookup (QuickConnect, deep links, the shell) did not.
@@ -458,27 +498,6 @@ pub async fn registry_lookup_number(
         return Err(format!("device {number} has been revoked"));
     }
     Ok(record)
-}
-
-/// Verify an online receiver without creating an approval request.
-#[tauri::command]
-pub async fn registry_check_receiver(
-    state: State<'_, AppState>,
-    url: String,
-    number: String,
-) -> Result<bool, String> {
-    let url = origin(&state, &url).await?;
-    let record = registry_lookup_number(state, url.clone(), number).await?;
-    let options = boundary_session::HostOptions {
-        directory: Some(boundary_session::DirectoryOptions {
-            url,
-            signing_key: None,
-        }),
-        ..Default::default()
-    };
-    boundary_session::unattended::check_receiver(&record.id, options)
-        .await
-        .map_err(|error| error.to_string())
 }
 
 /// Host side: withdraw a code before it is used.
@@ -492,6 +511,29 @@ pub async fn registry_revoke_code(
         .revoke_signal(&revoke_token)
         .await
         .map_err(|error| error.to_string())
+}
+
+// Serialize the signed change and ordinary refresh so a late refresh cannot
+// overwrite the confirmed number in local storage.
+static NUMBER_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[tauri::command]
+pub async fn registry_change_number(
+    state: State<'_, AppState>,
+    current: String,
+) -> Result<String, String> {
+    let _guard = NUMBER_WRITE.lock().await;
+    if current.len() != 9 || !current.bytes().all(|c| c.is_ascii_digit())
+        || registered_number(&state).await.as_deref() != Some(current.as_str())
+    {
+        return Err("Refresh this computer's registration first".into());
+    }
+    let url = origin(&state, "").await?;
+    let keys = tokio::task::spawn_blocking(machine_keys)
+        .await.map_err(|e| e.to_string())??;
+    let new = client(&url)?.change_number(&keys, &current).await.map_err(|e| e.to_string())?;
+    remember_registry_number(&state, &new).await?;
+    Ok(new)
 }
 
 /// Register this computer under its existing key, so the registry knows it.

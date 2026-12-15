@@ -1,7 +1,7 @@
-import { isWindows, normalizeArabicSearch } from "./util";
 import type { MessageKey, Translate } from "./i18n";
 
 const INDEX = {
+  General: ["prefs.tabGeneral", "library.aboutAndHelp"],
   Appearance: ["prefs.tabAppearance", "prefs.theme", "app.language", "prefs.compactDensity", "prefs.sessionImage",
     "host.scaling", "host.quality", "prefs.sharpenOnStop"],
   Connections: ["prefs.tabConnections", "prefs.tabsInOneWindow", "prefs.multipleTabs", "prefs.multipleWindows",
@@ -12,13 +12,14 @@ const INDEX = {
     "prefs.typeLocalPaste", "session.showRemotePointer", "session.myPointer"],
   Clipboard: ["prefs.tabClipboard", "prefs.clipboardSync", "prefs.clipboardOnFocus", "prefs.clipboardOnPaste"],
   Security: ["prefs.tabSecurity", "prefs.credentialStorage"],
-  Network: ["prefs.tabNetwork", "prefs.showNearby", "prefs.discoverNearby", "prefs.wakeBeforeConnect", "prefs.deepNames", "prefs.probeRdp", "prefs.socks5", "prefs.registryCheckTitle"],
+  Network: ["prefs.tabNetwork", "prefs.deepNames", "prefs.probeRdp", "prefs.socks5", "prefs.registryCheckTitle"],
   Agents: ["prefs.tabAgents", "prefs.hideAgentCounts"],
-  Other: ["prefs.tabOther", "prefs.showRunbooks", "prefs.showSessionMenu", "library.aboutAndHelp"],
+  Other: ["prefs.tabOther", "prefs.showRunbooks", "prefs.showSessionMenu"],
 } as const satisfies Record<string, readonly MessageKey[]>;
 
 function normalize(text: string) {
-  return normalizeArabicSearch(text.toLowerCase()).normalize("NFKD").replace(/\p{M}/gu, "");
+  return text.toLowerCase().normalize("NFKD").replace(/\p{M}|ـ/gu, "")
+    .replace(/[أإآٱ]/g, "ا").replace(/ى/g, "ي").replace(/ة/g, "ه");
 }
 
 export function findPreferences(query: string, t: Translate, windowsStartup = false) {
@@ -28,8 +29,7 @@ export function findPreferences(query: string, t: Translate, windowsStartup = fa
     const [heading, ...entries] = INDEX[tab];
     const title = t(heading);
     const keys: readonly MessageKey[] = tab === "Other" && windowsStartup ? [...entries, "prefs.windowsStartup"] : entries;
-    const availableKeys = keys.filter((key) => key !== "prefs.showSessionMenu" || !isWindows);
-    const matches = availableKeys.map((key) => t(key)).filter((label) =>
+    const matches = keys.map((key) => t(key)).filter((label) =>
       words.every((word) => normalize(label).includes(word)),
     );
     return matches.length ? matches.map((label) => ({ tab, label })) :

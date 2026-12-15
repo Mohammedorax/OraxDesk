@@ -1,5 +1,7 @@
+import { markSupportDial } from "../lib/supportTiming";
 /** The Library, home surface (PRD/03 §2, PRD/11 §3.1). */
-import { deviceNumberForEndpoint, normalizeDeviceNumber, registryErrorKind } from "../lib/help";
+import { registryErrorKind } from "../lib/help";
+import { parseDeviceEntry } from "../lib/deviceEntry";
 import {
   useCallback,
   useEffect,
@@ -10,7 +12,8 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
-import { useHosts, type RecentConnection } from "../state/HostsContext";
+import { useHosts } from "../state/HostsContext";
+import { canonicalAddress } from "../lib/deviceEntry";
 import { useDiscovery } from "../state/DiscoveryContext";
 import { useSettings, MAX_QUICK_CONNECT_HISTORY } from "../state/SettingsContext";
 import { useToasts } from "../state/ToastContext";
@@ -39,7 +42,12 @@ import {
   type SessionWindowOutcome,
 } from "../lib/tauri";
 import { seedMockThumbnails, useMockData } from "../lib/mock";
-import { useTileActivity } from "../state/SessionsContext";
+import { SupportDashboard, DeviceFiltersBar, DeviceDetails, deviceNumber } from "../components/SupportDashboard";
+import { SupportActivity } from "../components/SupportActivity";
+import { Wordmark } from "../components/Wordmark";
+import { useFavoriteOrder, useLibraryLabels, defaultFilters, type DeviceFilters, type DeviceStatus } from "../lib/supportLibrary";
+import { writeClipboard } from "../lib/tauri";
+import { useSupportActivity, useTileActivity } from "../state/SessionsContext";
 import { useTabs } from "../state/TabsContext";
 import { gridLayout } from "../lib/layout";
 import {
@@ -49,8 +57,9 @@ import {
   saveGroupLayout,
 } from "../lib/groupLayout";
 import { diagnoseStartFailure } from "../lib/diagnose";
-import { classNames, describeError, formatBps, matchesNormalizedSearch, normalizeArabicSearch, modKeyLabel, timeAgo } from "../lib/util";
+import { classNames, describeError, formatBps, fuzzyMatch, modKeyLabel, timeAgo } from "../lib/util";
 import { quickConnectShortcutLabel } from "../lib/connectionShortcuts";
+import { libraryMatcher, mostRecentProfile } from "../lib/connectionLibrary";
 import type { QuickMode } from "../lib/quickConnect";
 import { radioMove } from "../lib/radioGroup";
 import { useI18n, useLang, useT } from "../lib/i18n";
@@ -61,19 +70,20 @@ import { DeleteHostsDialog } from "../components/DeleteHostsDialog";
 import { UnlockVaultPrompt } from "../components/UnlockVaultPrompt";
 import { deleteSelection } from "../lib/hostDeletion";
 import { useHostDragSelect, type DropTarget } from "../hooks/useHostDragSelect";
+import { useLocalOffline } from "../hooks/useLocalOffline";
 import {
   useMeasuredRowHeight,
   usePinnedFocus,
   useScrollWindow,
 } from "../hooks/useVirtualRows";
 import { gridColumns, rowsHeight, virtualWindow } from "../lib/virtualWindow";
-import { HostTile, DiscoveredTile, HostOptionsButton, HostAddress, LibraryThumbnail, osLabel, type HostMenuPosition } from "../components/HostTile";
+import { HostTile, DiscoveredTile, addressLabel, osLabel, StatusDot } from "../components/HostTile";
 import { CommandPalette, type PaletteAction } from "../components/CommandPalette";
 import { HostDialog, draftFromHost, type HostDraft } from "../components/HostDialog";
 import { loadRdpDefaults } from "../lib/rdpDefaults";
 import { QuickConnect } from "../components/QuickConnect";
-import { HelpCenter, type HelpCenterView } from "../components/HelpCenter";
-import { IPC_CONTRACT_VERSION, importRdpFiles, mustInvoke, writeClipboard } from "../lib/tauri";
+import { HelpCenter } from "../components/HelpCenter";
+import { IPC_CONTRACT_VERSION, importRdpFiles, mustInvoke } from "../lib/tauri";
 import { DeviceIdentityChip } from "../components/DeviceIdentityChip";
 import { registry } from "../lib/support";
 import { ContextMenu, Dialog, EmptyState, Select, TileSkeleton, type MenuItem } from "../components/primitives";
@@ -82,8 +92,10 @@ import {
   IconFile,
   IconGrid,
   IconList,
+  IconPlus,
   IconMonitor,
   IconMore,
+  IconStar,
   IconZap,
 } from "../components/icons";
 import { relaunch } from "@tauri-apps/plugin-process";
@@ -98,15 +110,6 @@ interface CtxMenuState {
   x: number;
   y: number;
   host: HostProfile;
-  forHostButton?: boolean;
-}
-
-type LibraryEdit =
-  | { kind: "rename-host" | "rename-recent"; id: string; name: string }
-  | { kind: "remove-recent"; id: string; name: string };
-
-function historyEndpoint(protocol: string, address: string, port: number): string {
-  return JSON.stringify([protocol, address.trim().replace(/\.+$/, "").toLowerCase(), port]);
 }
 
 /** Secondary click on a group in the sidebar. */
@@ -166,16 +169,12 @@ function gridCap(count: number, compact: boolean): CSSProperties | undefined {
 export function Library({
   onOpenPreferences,
   onOpenAbout,
-  autoAddDiscoveredId = null,
-  onAutoAddHandled,
 }: {
   onOpenPreferences: () => void;
   onOpenAbout: () => void;
-  autoAddDiscoveredId?: string | null;
-  onAutoAddHandled?: () => void;
 }): ReactNode {
-  const { hosts, recentConnections, groups, tags, loading, loadFailed, saveHost, deleteHost, saveGroup, saveTag, setHostsGroup, addTagToHosts, removeTagFromHosts, wakeHost, toggleFavorite, refresh, reload, refreshThumbnail } = useHosts();
-  const { discovered, startScan } = useDiscovery();
+  const { hosts, groups, tags, loading, loadFailed, saveHost, deleteHost, saveGroup, saveTag, setHostsGroup, addTagToHosts, removeTagFromHosts, wakeHost, toggleFavorite, refresh, reload, refreshThumbnail } = useHosts();
+  const { discovered, startBrowse, startScan } = useDiscovery();
   const { settings, update } = useSettings();
   const {
     summaries, open: openTab, select: selectTab, selectSession, has: hasTab,
@@ -183,19 +182,34 @@ export function Library({
   } = useTabs();
   /** Is the library the pane on screen, or is a session tab in front of it? */
   const inFront = activeTabId === null;
-  const { push } = useToasts();
+  const { push, dismiss } = useToasts();
   const { t, lang } = useI18n();
   function connectionError(error: unknown) {
     const { key, args } = diagnoseStartFailure(error);
     return t(key, args);
   }
 
-  const [selection, setSelection] = useState<SidebarSelection>({ kind: "all" });
+  const [selection, setSelection] = useState<SidebarSelection>({ kind: "dashboard" });
+  const localOffline = useLocalOffline();
+  const l = useLibraryLabels();
+  const [detailsId, setDetailsId] = useState<string | null>(null);
+  const [forgetAsk, setForgetAsk] = useState<HostProfile | null>(null);
+  const [filters, setFilters] = useState<DeviceFilters>(defaultFilters);
+  const { live } = useSupportActivity();
+  const statuses = useMemo(() => {
+    const result = new Map<string, DeviceStatus>();
+    for (const session of live) {
+      if (session.profileId && result.get(session.profileId) !== "connected") {
+        result.set(session.profileId, session.state === "connected" ? "connected" : "open");
+      }
+    }
+    return result;
+  }, [live]);
+  const activityPage = selection.kind === "dashboard" || selection.kind === "active" || selection.kind === "history";
   const [search, setSearch] = useState("");
   const [retryingLibrary, setRetryingLibrary] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [hostDialog, setHostDialog] = useState<HostDraft | null>(null);
-  const [helpView, setHelpView] = useState<HelpCenterView>(null);
   const [vaultPrompt, setVaultPrompt] = useState<{ retry: () => Promise<void>; cancel: () => void } | null>(null);
   const [ipcMismatch, setIpcMismatch] = useState<{ webview: number; shell: number } | null>(null);
 
@@ -223,14 +237,12 @@ export function Library({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const [ctxMenu, setCtxMenu] = useState<CtxMenuState | null>(null);
-  const [recentMenu, setRecentMenu] = useState<{ x: number; y: number; entry: RecentConnection } | null>(null);
-  const [libraryEdit, setLibraryEdit] = useState<LibraryEdit | null>(null);
   const [groupMenu, setGroupMenu] = useState<GroupMenuState | null>(null);
   const [namePrompt, setNamePrompt] = useState<"group" | "tag" | null>(null);
   /** The machines the sidebar's trash button is about to delete, if it asked. */
   const [deleteAsk, setDeleteAsk] = useState<HostProfile[] | null>(null);
   const quickConnectRef = useRef<HTMLInputElement>(null);
-  const focusQuickMode = useRef<((mode: QuickMode) => void) | null>(null);
+  const focusQuickMode = useRef<((mode: QuickMode, protocol?: ProtocolKind) => void) | null>(null);
 
   const focusQuickConnect = useCallback((): void => {
     focusQuickMode.current?.("connect");
@@ -239,6 +251,15 @@ export function Library({
   // ------------------------------------------------------------ connect
 
   const tabbed = settings.windowMode === "tabs";
+  const pendingNumber = useRef<{ digits: string; request: AbortController } | null>(null);
+  const [resolving, setResolving] = useState<string | null>(null);
+  const cancelLookup = useCallback(() => {
+    pendingNumber.current?.request.abort();
+    pendingNumber.current = null;
+    setResolving(null);
+  }, []);
+  useEffect(() => () => pendingNumber.current?.request.abort(), []);
+  const opening = useRef(new Set<string>());
   const mountSessionTab = useCallback((outcome: SessionWindowOutcome, background = false) => {
     if (outcome.target !== "tab" || !outcome.params) return;
     openTab(outcome.sessionId, { ...outcome.params, sessionId: outcome.sessionId }, undefined, background);
@@ -254,10 +275,11 @@ export function Library({
    * in its own window before the preference was switched to tabs is still
    * found, and is still raised as a window rather than duplicated into a tab.
    */
-  const openSession = useCallback(
+  const dispatchSession = useCallback(
     async (
       options: OpenSessionOptions,
       label: string,
+      onConnected?: () => void,
       propagateError = false,
     ): Promise<void> => {
       const background = options.background === true;
@@ -307,104 +329,81 @@ export function Library({
         return;
       }
       mountSessionTab(outcome, background);
+      onConnected?.();
     },
     [tabbed, selectSession, mountSessionTab, hasTab, push, t],
   );
 
-  const waking = useRef(new Set<string>());
-  const openSessionWithWake = useCallback(async (
-    options: OpenSessionOptions,
-    label: string,
-    propagateError = false,
-  ): Promise<void> => {
-    if (settings.wakeBeforeConnect !== true) return openSession(options, label, propagateError);
-    const host = hosts.find((host) => options.profileId
-      ? host.id === options.profileId
-      : hostProtocol(host) === options.protocol && host.port === options.port
-        && host.address.toLowerCase() === options.address?.toLowerCase());
-    if (!host?.wolMac) return openSession(options, label, propagateError);
-    if (waking.current.has(host.id)) return;
-    waking.current.add(host.id);
+  // The native window registry handles existing sessions. While a window is
+  // still being created, also guard against repeated gestures in this view.
+  const openSession = useCallback(async (
+    options: OpenSessionOptions, label: string, onConnected?: () => void, propagateError = false,
+  ) => {
+    if (options.background || options.forceNew || propagateError || options.boundaryPassword !== undefined) {
+      return dispatchSession(options, label, onConnected, propagateError);
+    }
+    const key = options.profileId ? "profile:" + options.profileId
+      : JSON.stringify([options.protocol, options.address, options.port]);
+    if (opening.current.has(key)) return;
+    opening.current.add(key);
+    // Avoid a flash for a reused tab while giving slow opens visible feedback.
+    let notice: number | undefined;
+    const timer = window.setTimeout(() => {
+      notice = push("info", options.port
+        ? t("library.connectingToPort", { address: label, port: options.port })
+        : t("library.connectingTo", { address: label }));
+    }, 120);
     try {
-      const active = await safeInvoke<Pick<HostProfile, "address" | "port" | "protocol">[]>(
-        "list_active_sessions", undefined, [],
-      );
-      const alreadyLive = active.some((session) => session.protocol === hostProtocol(host)
-        && session.port === host.port && session.address.toLowerCase() === host.address.toLowerCase());
-      if (!alreadyLive) {
-        let sent = false;
-        try {
-          await wakeHost(host.id);
-          sent = true;
-          push("info", t("library.wakeWaiting", { name: host.friendlyName, seconds: 8 }));
-        } catch (error) {
-          push("warning", t("library.wakeFailed", { name: host.friendlyName, reason: describeError(error) }));
-        }
-        if (sent) {
-          // Send a second packet batch in case the adapter missed the first.
-          // After this bounded grace period, the real session reports readiness.
-          await new Promise((resolve) => window.setTimeout(resolve, 4000));
-          void wakeHost(host.id).catch(() => undefined);
-          await new Promise((resolve) => window.setTimeout(resolve, 4000));
-        }
-      }
-      await openSession(options, label, propagateError);
+      await dispatchSession(options, label, onConnected, propagateError);
     } finally {
-      waking.current.delete(host.id);
+      window.clearTimeout(timer);
+      if (notice !== undefined) dismiss(notice);
+      opening.current.delete(key);
     }
-  }, [settings.wakeBeforeConnect, hosts, openSession, wakeHost, push, t]);
+  }, [dispatchSession, push, dismiss, t]);
 
-  // Tiles keep their click handler when the host has not changed. Read the
-  // current connection policy through a stable handler after a preference changes.
-  const connectHostAction = useRef<(host: HostProfile, forceNew?: boolean) => void>(() => {});
-  connectHostAction.current = (host, forceNew = false) => {
-    const protocol = hostProtocol(host);
-    if (inTauri()) {
-      void openSessionWithWake({ profileId: host.id, forceNew }, host.friendlyName);
-      return;
-    }
-    // Browser dev: no shell to resolve anything, so mount the mock session
-    // directly. `profileId` rides along exactly as the shell would set it,
-    // so the mock session's thumbnail capture attaches to this host.
-    if (tabbed) {
-      const id = devSessionId();
-      openTab(id, {
-        sessionId: id,
-        profileId: host.id,
-        address: host.address,
-        port: host.port,
-        name: host.friendlyName,
-        protocol,
-      });
-      return;
-    }
-    window.location.search =
-      `?sessionId=dev&profileId=${encodeURIComponent(host.id)}` +
-      `&name=${encodeURIComponent(host.friendlyName)}` +
-      (protocol === "vnc" ? "" : `&protocol=${protocol}`);
-  };
   const connectHost = useCallback(
-    (host: HostProfile, forceNew = false) => connectHostAction.current(host, forceNew), [],
+    (host: HostProfile, forceNew = false): void => {
+      cancelLookup();
+      const protocol = hostProtocol(host);
+      if (inTauri()) {
+        void openSession({ profileId: host.id, forceNew }, host.friendlyName, () => {
+          void safeInvoke("touch_connected", { hostId: host.id }, null);
+        });
+        return;
+      }
+      // Browser dev: no shell to resolve anything, so mount the mock session
+      // directly. `profileId` rides along exactly as the shell would set it,
+      // so the mock session's thumbnail capture attaches to this host.
+      if (tabbed) {
+        const id = devSessionId();
+        openTab(id, {
+          sessionId: id,
+          profileId: host.id,
+          address: host.address,
+          port: host.port,
+          name: host.friendlyName,
+          protocol,
+        });
+        return;
+      }
+      window.location.search =
+        `?sessionId=dev&profileId=${encodeURIComponent(host.id)}` +
+        `&name=${encodeURIComponent(host.friendlyName)}` +
+        (protocol === "vnc" ? "" : `&protocol=${protocol}`);
+    },
+    [openSession, tabbed, openTab, cancelLookup],
   );
 
   const connectAdHoc = useCallback(
     (protocol: ProtocolKind, address: string, port: number, title?: string): void => {
       const label = title ?? address;
-      // Say what is being attempted. The session opens in another window or
-      // tab, so without this the address bar goes empty and nothing at all
-      // happens where the person is looking.
-      push(
-        "info",
-        port
-          ? t("library.connectingToPort", { address: label, port })
-          : t("library.connectingTo", { address: label }),
-      );
       if (inTauri()) {
-        void openSessionWithWake({ address, port, protocol, title }, label);
+        void openSession({ address, port, protocol, title }, label);
         return;
       }
       // Endpoint rides along exactly as the shell sets it: an ad-hoc session
-      // is keyed by `discovered:<protocol>:<address>:<port>`, so without it the browser
+      // is keyed by `discovered:<address>:<port>`, so without it the browser
       // dev session has nothing to attach its capture to.
       if (tabbed) {
         const id = devSessionId();
@@ -423,7 +422,7 @@ export function Library({
         `&name=${encodeURIComponent(label)}` +
         (protocol === "vnc" ? "" : `&protocol=${protocol}`);
     },
-    [openSessionWithWake, tabbed, openTab, push, t],
+    [openSession, tabbed, openTab],
   );
 
   // Resolve a nine-digit device number through the app's effective registry,
@@ -437,29 +436,42 @@ export function Library({
   // wrong kind of thing.
   const connectAdHocResolved = useCallback(
     (protocol: ProtocolKind, address: string, port: number): void => {
-      const digits = normalizeDeviceNumber(address);
+      const digits = /^\d{9}$/.test(address) ? address : null;
       if (
         (protocol === "vnc" || protocol === "boundary") &&
         digits !== null &&
         inTauri()
       ) {
-        push("info", t("library.lookingUpNumber", { number: digits }));
+        if (pendingNumber.current?.digits === digits) return;
+        pendingNumber.current?.request.abort();
+        const request = new AbortController();
+        pendingNumber.current = { digits, request };
+        const started = performance.now();
+        setResolving(digits);
+        // Parse the viewer while the fresh registry request is in flight.
+        void import("./Session").catch(() => undefined);
         void (async () => {
           try {
-            const record = await registry.lookupNumber("", digits);
+            const record = await registry.lookupNumber("", digits, true);
+            if (request.signal.aborted) return;
+            markSupportDial(record.id, started);
             connectAdHoc("boundary", record.id, 0, digits);
           } catch (err) {
+            if (request.signal.aborted) return;
             const kind = registryErrorKind(err);
             if (kind === "revoked") push("danger", t("support.numberRevoked"));
             else if (kind === "notFound") push("danger", t("library.numberNotRegistered", { number: digits }));
             else push("danger", t("library.numberLookupFailed", { number: digits, reason: describeError(err) }));
+          } finally {
+            if (!request.signal.aborted) cancelLookup();
           }
         })();
         return;
       }
+      cancelLookup();
       connectAdHoc(protocol, address, port);
     },
-    [connectAdHoc, push, t],
+    [connectAdHoc, push, t, cancelLookup],
   );
 
   /**
@@ -582,6 +594,7 @@ export function Library({
               },
               { tabId, paneId },
             );
+            void safeInvoke("touch_connected", { hostId: host.id }, null);
           })
           .catch((err: unknown) => {
             push(
@@ -696,44 +709,10 @@ export function Library({
     [hosts],
   );
 
-  const searchQuery = normalizeArabicSearch(search).toLowerCase();
-  const librarySearch = useMemo(() => {
-    const tagNames = new Map(tags.map((tag) => [tag.id, tag.name] as const));
-    return new Map(orderedHosts.map((host) => [
-      host.id,
-      normalizeArabicSearch(`${host.friendlyName} ${host.address} ${host.tags.map((id) => tagNames.get(id) ?? "").join(" ")}`).toLowerCase(),
-    ]));
-  }, [orderedHosts, tags]);
-
-  const savedHistoryEndpoints = useMemo(() => new Set(hosts
-    .filter((host) => selection.kind === "all" || host.lastConnected !== null)
-    .map((host) => historyEndpoint(host.protocol, host.address, host.port))), [hosts, selection.kind]);
-  const [recentDeviceNumbers, setRecentDeviceNumbers] = useState<ReadonlyMap<string, string>>(new Map());
-  useEffect(() => {
-    let active = true;
-    void Promise.all(recentConnections
-      .filter((entry) => entry.protocol === "boundary" && entry.address !== null)
-      .map(async (entry) => {
-        const number = await deviceNumberForEndpoint(entry.address).catch(() => null);
-        return [entry.id, number] as const;
-      })).then((pairs) => {
-      if (active) setRecentDeviceNumbers(new Map(pairs.flatMap(([id, number]) => number === null ? [] : [[id, number] as const])));
-    });
-    return () => { active = false; };
-  }, [recentConnections]);
-
-  const menuDeviceNumber = recentMenu ? recentDeviceNumbers.get(recentMenu.entry.id) : undefined;
-  const visibleRecentConnections = selection.kind === "recents" || selection.kind === "all"
-    ? recentConnections.filter((entry) =>
-      (entry.address === null
-        ? selection.kind === "recents"
-        : !savedHistoryEndpoints.has(historyEndpoint(entry.protocol, entry.address, entry.port)))
-      && matchesNormalizedSearch(searchQuery, normalizeArabicSearch(
-        [entry.address === null ? t("library.recentInvitation") : entry.name, entry.address ?? ""].join(" "),
-      ).toLowerCase()))
-    : [];
-
+  const order = useFavoriteOrder(orderedHosts);
+  const matchLibrary = useMemo(() => libraryMatcher(groups, tags), [groups, tags]);
   const visibleHosts = useMemo((): HostProfile[] => {
+    if (activityPage || selection.kind === "nearby") return [];
     let list = orderedHosts;
     switch (selection.kind) {
       case "favorites":
@@ -752,16 +731,26 @@ export function Library({
       default:
         break;
     }
-    if (searchQuery.trim()) {
-      list = list.filter((host) => matchesNormalizedSearch(searchQuery, librarySearch.get(host.id) ?? ""));
+    if (search.trim()) list = list.filter(matchLibrary(search));
+    if (filters.protocol !== "all") list = list.filter(h => h.protocol === filters.protocol);
+    if (filters.status !== "all") list = list.filter(h =>
+      filters.status === "open" ? statuses.has(h.id) : (statuses.get(h.id) ?? "unknown") === filters.status,
+    );
+    switch (filters.sort) {
+      case "order":
+        return [...list].sort((a, b) => (order.index.get(a.id) ?? Infinity) - (order.index.get(b.id) ?? Infinity));
+      case "favorites":
+        return [...list].sort((a, b) => Number(!!b.favorite) - Number(!!a.favorite));
+      case "last":
+        return [...list].sort((a, b) => (b.lastConnected ?? 0) - (a.lastConnected ?? 0));
+      case "status": {
+        const rank = (h: HostProfile) => statuses.get(h.id) === "connected" ? 0 : statuses.has(h.id) ? 1 : 2;
+        return [...list].sort((a, b) => rank(a) - rank(b));
+      }
+      default:
+        return list;
     }
-    // The library is now always ordered by host name. The sort chooser was
-    // removed from the toolbar; "Recents" still means most recently connected
-    // first, which is what that section is for.
-    return selection.kind === "recents"
-      ? [...list].sort((a, b) => (b.lastConnected ?? 0) - (a.lastConnected ?? 0))
-      : list;
-  }, [orderedHosts, groups, selection, searchQuery, librarySearch]);
+  }, [orderedHosts, groups, matchLibrary, selection, search, activityPage, filters, statuses, order]);
 
   /**
    * Badge every tile, or none.
@@ -776,24 +765,19 @@ export function Library({
     [hosts],
   );
 
-  const nearbyDevices = useMemo(
-    () => discovered.filter((d) => d.savedHostId === null && !savedEndpoints.has(`${d.address}:${d.port}`)),
-    [discovered, savedEndpoints],
-  );
   const unsavedDiscovered = useMemo(
-    () => searchQuery.trim()
-      ? nearbyDevices.filter((d) => matchesNormalizedSearch(searchQuery, normalizeArabicSearch(`${d.name} ${d.address}`).toLowerCase()))
-      : nearbyDevices,
-    [nearbyDevices, searchQuery],
+    () =>
+      discovered.filter(
+        (d) =>
+          d.savedHostId === null &&
+          !savedEndpoints.has(`${d.address}:${d.port}`) &&
+          (!search.trim() || fuzzyMatch(search, `${d.name} ${d.address}`)),
+      ),
+    [discovered, savedEndpoints, search],
   );
-  useEffect(() => {
-    if (nearbyDevices.length === 0 && !settings.showNearby) {
-      setSelection((current) => current.kind === "nearby" ? { kind: "all" } : current);
-    }
-  }, [nearbyDevices.length, settings.showNearby]);
 
   const showNearbyBand =
-    (selection.kind === "all" || selection.kind === "nearby") && unsavedDiscovered.length > 0;
+    ((selection.kind === "all" && filters.status === "all" && filters.protocol === "all") || selection.kind === "nearby") && unsavedDiscovered.length > 0;
 
   // --------------------------------------------------- selection and drag
 
@@ -934,6 +918,31 @@ export function Library({
    * deleted (see `lib/hostDeletion.ts`).
    */
   const deletion = useMemo(() => deleteSelection(hosts, selectedIds), [hosts, selectedIds]);
+  const details = detailsId ? hostById.get(detailsId) : undefined;
+  const navigate = useCallback((next: SidebarSelection) => {
+    clearSelection();
+    setSelection(next);
+    setFilters({ ...defaultFilters, sort: next.kind === "favorites" ? "order" : next.kind === "recents" ? "last" : "name" });
+    if (containerRef.current) containerRef.current.scrollTop = 0;
+    if (next.kind === "nearby") startBrowse();
+  }, [clearSelection, containerRef, startBrowse]);
+  const searchDevices = useCallback((value: string) => {
+    // Keep links, invitation query strings and userinfo out of search results
+    // and Add Device drafts. Quick Connect owns validation and dispatch.
+    if (/[?#@\\]/.test(value) || value.includes("://")) {
+      setSearch("");
+      return;
+    }
+    setSearch(value);
+    if (value.trim()) setSelection(current =>
+      current.kind === "dashboard" || current.kind === "active" || current.kind === "history"
+        ? { kind: "all" } : current,
+    );
+  }, []);
+  const copyId = useCallback(async (host: HostProfile) => {
+    const ok = await writeClipboard(deviceNumber(host) ?? host.id);
+    push(ok ? "info" : "danger", t(ok ? "gethelp.copied" : "gethelp.copyFailed"));
+  }, [push, t]);
 
   /**
    * What the Escape / Select-all shortcuts need to know, in a ref.
@@ -945,58 +954,31 @@ export function Library({
   const selectionKeys = useRef({ overlaid: false, hasSelection: false });
   selectionKeys.current = {
     overlaid:
+      details !== undefined ||
+      forgetAsk !== null ||
       hostDialog !== null ||
       vaultPrompt !== null ||
       paletteOpen ||
       namePrompt !== null ||
       ctxMenu !== null ||
-      recentMenu !== null ||
-      libraryEdit !== null ||
       deleteAsk !== null,
     hasSelection: selectedIds.size > 0,
   };
 
   const openCtxMenu = useCallback(
-    (e: HostMenuPosition, host: HostProfile): void => {
+    (e: { clientX: number; clientY: number; type?: string; currentTarget?: EventTarget }, host: HostProfile): void => {
       refreshAllowMultiple();
       // Right-clicking outside the selection is a fresh start, exactly as it
       // is in a file manager; inside it, the selection is kept so the menu can
       // act on all of it.
-      if (!selectedIds.has(host.id)) selectOnly(host.id);
-      setCtxMenu({ x: e.clientX, y: e.clientY, host, forHostButton: e.forHostButton });
+      if (!activityPage && !selectedIds.has(host.id)) selectOnly(host.id);
+      const anchor = e.type === "click" && e.currentTarget instanceof Element ? e.currentTarget.getBoundingClientRect() : null;
+      setCtxMenu({ x: anchor?.left ?? e.clientX, y: anchor?.bottom ?? e.clientY, host });
     },
-    [refreshAllowMultiple, selectedIds, selectOnly],
+    [refreshAllowMultiple, selectedIds, selectOnly, activityPage],
   );
 
   // ------------------------------------------------------------ actions
-
-  const savingRecent = useRef(new Set<string>());
-  async function saveRecent(entry: RecentConnection): Promise<void> {
-    if (savingRecent.current.has(entry.id)) return;
-    savingRecent.current.add(entry.id);
-    try {
-      const host = await mustInvoke<HostProfile>("save_recent_connection", { recentId: entry.id });
-      await refresh();
-      push("success", t("library.added", { name: host.friendlyName }));
-    } catch (error) {
-      push("danger", t("library.saveFailed", { name: entry.name, reason: describeError(error) }));
-    } finally {
-      savingRecent.current.delete(entry.id);
-    }
-  }
-
-  async function applyLibraryEdit(edit: LibraryEdit, name: string): Promise<void> {
-    if (edit.kind === "rename-host") {
-      await mustInvoke("rename_host", { hostId: edit.id, name });
-    } else {
-      await mustInvoke("edit_recent_connection", {
-        recentId: edit.id,
-        name: edit.kind === "remove-recent" ? null : name,
-      });
-    }
-    await refresh();
-    setLibraryEdit(null);
-  }
 
   /**
    * Carry everything discovery learned into the new-host draft.
@@ -1050,9 +1032,10 @@ export function Library({
   const saveDiscovered = useCallback(
     (d: DiscoveredHost): void => {
       const protocol = d.protocol ?? "vnc";
-      const endpoint = `${protocol}|${d.address}|${d.port}`;
+      const address = canonicalAddress(d.address);
+      const endpoint = `${protocol}|${address}|${d.port}`;
       const existing = hostsRef.current.find(
-        (h) => h.protocol === protocol && h.address === d.address && h.port === d.port,
+        (h) => h.protocol === protocol && h.port === d.port && canonicalAddress(h.address) === address,
       );
       if (existing) {
         push("info", t("library.alreadyInLibrary", { name: existing.friendlyName }));
@@ -1158,12 +1141,16 @@ export function Library({
           if (rows.length > 0) push("danger", warnings.join("\n"));
           return;
         }
-        setHostDialog(
-          draftFromHost(chosen.profile, {
+        // Import produces an unsaved template. It must go through the same
+        // duplicate checks as Add device, without reading another host's vault.
+        setHostDialog({
+          ...draftFromHost(chosen.profile, {
             rdpUser: chosen.username ?? "",
-            importWarnings: [...chosen.warnings, ...warnings],
+            importWarnings: warnings,
           }),
-        );
+          id: crypto.randomUUID(),
+          isNew: true,
+        });
       },
       (err: unknown) =>
         push("danger", t("library.importRdpFailed", { reason: describeError(err) })),
@@ -1253,7 +1240,18 @@ export function Library({
   }, [openSession]);
 
   const saveDraft = useCallback(
-    async (draft: HostDraft, close = () => setHostDialog(null)): Promise<void> => {
+    async (draft: HostDraft): Promise<void> => {
+      const endpoint = `${draft.protocol}|${canonicalAddress(draft.address)}|${draft.port}`;
+      if (draft.isNew) {
+        if (savingDiscovered.current.has(endpoint)) return;
+        const existing = hostsRef.current.find(h => hostProtocol(h) === draft.protocol &&
+          h.port === draft.port && canonicalAddress(h.address) === canonicalAddress(draft.address));
+        if (existing) {
+          push("info", t("library.alreadyInLibrary", { name: existing.friendlyName }));
+          return;
+        }
+        savingDiscovered.current.add(endpoint);
+      }
       let saved: HostProfile | null;
       try {
         saved = await saveHost({
@@ -1288,6 +1286,8 @@ export function Library({
           t("library.saveFailed", { name: draft.friendlyName, reason: describeError(err) }),
         );
         return;
+      } finally {
+        if (draft.isNew) savingDiscovered.current.delete(endpoint);
       }
       const id = saved?.id ?? draft.id;
       const finishSave = (): void => {
@@ -1306,22 +1306,6 @@ export function Library({
             },
           },
         );
-        // Two rows for the same machine are easy to create and confusing to
-        // live with (split thumbnails, split credentials), so say so while the
-        // person is still looking at what they saved. A warning, not a block:
-        // a duplicate is occasionally deliberate (the same box on two networks).
-        const duplicate = hostsRef.current.find(
-          (h) =>
-            h.id !== id &&
-            h.address.trim().toLowerCase() === draft.address.trim().toLowerCase() &&
-            h.port === draft.port,
-        );
-        if (duplicate) {
-          push("warning", t("library.duplicateAddress", { other: duplicate.friendlyName }), {
-            label: t("library.openDuplicate"),
-            run: () => connectHost(duplicate),
-          });
-        }
       };
       const creds = hostCredentialPayload(draft);
       if (id && creds && inTauri()) {
@@ -1336,7 +1320,7 @@ export function Library({
           await persist();
         } catch (err) {
           const backend = await safeInvoke<string | null>("credential_backend", undefined, null);
-          close();
+          setHostDialog(null);
           if (backend === "Locked") {
             setVaultPrompt({
               retry: async () => {
@@ -1355,12 +1339,13 @@ export function Library({
           return;
         }
       }
-      close();
+      setHostDialog(null);
       finishSave();
     },
     [saveHost, refresh, push, connectHost, t],
   );
 
+  const lastProfile = useMemo(() => mostRecentProfile(hosts), [hosts]);
   const paletteActions = useMemo((): PaletteAction[] => {
     return [
       // Sessions open in tabs are reachable from here as well as from the
@@ -1373,6 +1358,11 @@ export function Library({
         run: () => selectTab(summary.id),
       })),
       { id: "new-host", label: t("host.new"), hint: "", run: () => setHostDialog(draftFromHost(null)) },
+      ...(lastProfile ? [{
+        id: "reconnect-last",
+        label: (lang === "ar" ? "إعادة الاتصال بآخر جهاز" : "Reconnect to last device") + " · " + lastProfile.friendlyName,
+        hint: modKeyLabel + "⇧Enter", run: () => connectHost(lastProfile),
+      }] : []),
       { id: "quick-connect", label: t("library.paletteConnectAddress"), hint: quickConnectShortcutLabel(settings.quickConnectShortcut), run: focusQuickConnect },
       { id: "scan", label: t("about.scanNetwork"), hint: "", run: () => void startScan().catch((err: unknown) => push("danger", describeError(err))) },
       {
@@ -1385,20 +1375,8 @@ export function Library({
       { id: "help", label: t("library.paletteHelp"), run: onOpenAbout },
       { id: "about", label: t("about.title"), run: onOpenAbout },
     ];
-    }, [summaries, selectTab, settings.libraryView, settings.quickConnectShortcut, update, startScan, focusQuickConnect, onOpenPreferences, onOpenAbout, reload, push, t]);
+    }, [summaries, selectTab, settings.libraryView, settings.quickConnectShortcut, update, startScan, focusQuickConnect, onOpenPreferences, onOpenAbout, reload, push, t, lastProfile, lang, connectHost]);
 
-
-  // Onboarding hand-off: open the add dialog pre-filled from a discovered host.
-  // The pending id is only cleared when the host was actually found: clearing
-  // it while the entry had already vanished (a `lost` event between the two
-  // screens) dismissed the hand-off with no dialog and no message at all.
-  useEffect(() => {
-    if (!autoAddDiscoveredId) return;
-    const d = discovered.find((x) => x.id === autoAddDiscoveredId);
-    if (!d) return;
-    addDiscovered(d);
-    onAutoAddHandled?.();
-  }, [autoAddDiscoveredId, discovered, addDiscovered, onAutoAddHandled]);
 
   /**
    * Restore a deleted host, with the key icon telling the truth.
@@ -1491,6 +1469,12 @@ export function Library({
       // whatever is on top, and selecting every tile behind a modal (then
       // popping the selection bar up underneath it) helps nobody.
       const { overlaid, hasSelection } = selectionKeys.current;
+      if (lastProfile && mod && e.shiftKey && !e.altKey && e.key === "Enter" &&
+          !overlaid && !typing && !el?.isContentEditable && !e.isComposing) {
+        e.preventDefault();
+        if (!e.repeat) connectHost(lastProfile);
+        return;
+      }
       if (mod && e.key.toLowerCase() === "a" && !typing && !overlaid) {
         e.preventDefault();
         selectAll();
@@ -1522,7 +1506,7 @@ export function Library({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [inFront, settings.quickConnectShortcut, focusQuickConnect, selectAll, clearSelection, isGesturing, cancelGesture]);
+  }, [inFront, settings.quickConnectShortcut, focusQuickConnect, selectAll, clearSelection, isGesturing, cancelGesture, lastProfile, connectHost]);
 
   // The library's own Windows/Linux menu items, delivered the same way the
   // session items are. `menu:connect` and `menu:wake` act on the host selected
@@ -1667,138 +1651,113 @@ export function Library({
   );
 
   const menuItemsFor = useCallback(
-    (host: HostProfile): MenuItem[] => [
-      { label: t("quick.connect"), onSelect: () => connectHost(host) },
-      ...(allowMultiple
-        ? [
-            {
-              label: tabbed
-                ? t("library.menuConnectNewTab")
-                : t("library.menuConnectNewWindow"),
-              onSelect: () => connectHost(host, true),
-            },
-          ]
-        : []),
-      {
-        label: t("library.menuEdit"),
-        onSelect: () => editHost(host),
-      },
-      {
-        label: t("library.menuRename"),
-        onSelect: () => setLibraryEdit({ kind: "rename-host", id: host.id, name: host.friendlyName }),
-      },
-      {
-        label: host.favorite
-          ? t("library.menuRemoveFavorite")
-          : t("library.menuAddFavorite"),
-        onSelect: () => toggleFavorite(host.id),
-      },
-      {
-        label: t("library.menuDuplicate"),
-        onSelect: () =>
-          void saveHost({
-            ...host,
-            id: undefined,
-            friendlyName: t("library.copyName", { name: host.friendlyName }),
-            hasPassword: false,
-          }).catch((err: unknown) =>
-            push(
-              "danger",
-              t("library.duplicateFailed", {
-                name: host.friendlyName,
-                reason: describeError(err),
-              }),
-            ),
-          ),
-      },
-      {
-        label: t("library.menuWake"),
-        disabled: !host.wolMac,
-        // A greyed-out row with no reason is a dead end: the person cannot
-        // tell whether the app has forgotten something, whether there is
-        // something to do first, or whether the row is simply broken. This
-        // host has no MAC address, and that is the whole reason.
-        disabledReason: host.wolMac ? undefined : t("library.wakeNeedsMac"),
-        onSelect: () => {
-          // The message waits for the packet to have been sent. The Rust side
-          // refuses when the host has no MAC address stored, and the old code
-          // said "Magic packet sent" whether or not that had happened.
-          void wakeHost(host.id)
-            .then(() => push("info", t("library.magicPacketSent", { name: host.friendlyName })))
-            .catch((err: unknown) =>
-              push(
-                "danger",
-                t("library.wakeFailed", {
-                  name: host.friendlyName,
-                  reason: describeError(err),
-                }),
-              ),
-            );
+    (host: HostProfile): MenuItem[] => {
+      const action = order.actions(host.id);
+      return [
+        { label: t("quick.connect"), onSelect: () => connectHost(host) },
+        { label: l.details, onSelect: () => setDetailsId(host.id) },
+        { label: deviceNumber(host) ? t("device.copyNumber") : l.copy, onSelect: () => void copyId(host) },
+        ...(allowMultiple
+          ? [
+              {
+                label: tabbed
+                  ? t("library.menuConnectNewTab")
+                  : t("library.menuConnectNewWindow"),
+                onSelect: () => connectHost(host, true),
+              },
+            ]
+          : []),
+        {
+          label: t("library.menuEdit"),
+          onSelect: () => editHost(host),
         },
-      },
-      {
-        // Thumbnails are captured by the SESSION window (capture_thumbnail
-        // takes a raw RGBA body, not a host id), so from here we can only
-        // re-read what the store already has.
-        label: t("library.menuReloadThumbnail"),
-        onSelect: () => refreshThumbnail(host.id),
-      },
-      {
-        // A changed server key is a deliberate hard stop that cannot be
-        // clicked through, so without this a legitimately rebuilt machine, // new TLS certificate or new RA2 key, would be permanently
-        // unreachable. Forgetting returns it to first-contact state, where the
-        // usual "Trust this computer" prompt applies.
-        label: t("library.menuForgetKey"),
-        onSelect: () => {
-          // `forgetCertificate` propagates failures now: this button exists to
-          // make a hard-stopped machine reachable again, so a refusal (ACL,
-          // storage) has to be visible or the user is left believing it was
-          // fixed while every connect still stops.
-          void forgetCertificate(host.address, host.port).then(
-            () => push("info", t("library.forgotKey", { name: host.friendlyName })),
-            (error: unknown) =>
-              push(
-                "danger",
-                t("library.forgetKeyFailed", {
-                  name: host.friendlyName,
-                  reason: describeError(error),
-                }),
-              ),
-          );
+        {
+          label: host.favorite
+            ? t("library.menuRemoveFavorite")
+            : t("library.menuAddFavorite"),
+          onSelect: () => toggleFavorite(host.id),
         },
-      },
-      {
-        label: t.plural("library.menuDelete", 1),
-        danger: true,
-        separatorAbove: true,
-        // The same question the sidebar's trash button asks. Deleting from
-        // here used to be a single click plus an Undo that could not restore
-        // the saved password, which is the one part of a host that cannot be
-        // rebuilt from the profile; the confirmation is the last moment where
-        // that is still true.
-        onSelect: () => setDeleteAsk([host]),
-      },
-    ],
-    [allowMultiple, tabbed, connectHost, editHost, saveHost, wakeHost, refreshThumbnail, push, t],
+        ...(action ? [
+          { label: action.isPinned ? l.unpin : l.pin, onSelect: action.toggle },
+          { label: l.previous, disabled: action.first, onSelect: () => action.move(-1) },
+          { label: l.next, disabled: action.last, onSelect: () => action.move(1) },
+        ] : []),
+        {
+          label: t("library.menuDuplicate"),
+          // Reuse display preferences without cloning identity, pin, endpoint
+          // or authentication details. A new target must pass the same checks.
+          onSelect: () => {
+            const source = draftFromHost(host);
+            setHostDialog({
+              ...draftFromHost(null, { protocol: source.protocol, port: source.port }),
+              friendlyName: t("library.copyName", { name: host.friendlyName }),
+              groupId: source.groupId,
+              tagIds: source.tagIds,
+              osHint: source.osHint,
+              qualityPref: source.qualityPref,
+              scalingMode: source.scalingMode,
+              keyboardMode: source.keyboardMode,
+            });
+          },
+        },
+        {
+          label: t("library.menuWake"),
+          disabled: !host.wolMac,
+          // A greyed-out row with no reason is a dead end: the person cannot
+          // tell whether the app has forgotten something, whether there is
+          // something to do first, or whether the row is simply broken. This
+          // host has no MAC address, and that is the whole reason.
+          disabledReason: host.wolMac ? undefined : t("library.wakeNeedsMac"),
+          onSelect: () => {
+            // The message waits for the packet to have been sent. The Rust side
+            // refuses when the host has no MAC address stored, and the old code
+            // said "Magic packet sent" whether or not that had happened.
+            void wakeHost(host.id)
+              .then(() => push("info", t("library.magicPacketSent", { name: host.friendlyName })))
+              .catch((err: unknown) =>
+                push(
+                  "danger",
+                  t("library.wakeFailed", {
+                    name: host.friendlyName,
+                    reason: describeError(err),
+                  }),
+                ),
+              );
+          },
+        },
+        {
+          // Thumbnails are captured by the SESSION window (capture_thumbnail
+          // takes a raw RGBA body, not a host id), so from here we can only
+          // re-read what the store already has.
+          label: t("library.menuReloadThumbnail"),
+          onSelect: () => refreshThumbnail(host.id),
+        },
+        {
+          // A changed server key is a deliberate hard stop that cannot be
+          // clicked through, so without this a legitimately rebuilt machine, // new TLS certificate or new RA2 key, would be permanently
+          // unreachable. Forgetting returns it to first-contact state, where the
+          // usual "Trust this computer" prompt applies.
+          label: t("library.menuForgetKey"),
+          onSelect: () => setForgetAsk(host),
+        },
+        {
+          label: t.plural("library.menuDelete", 1),
+          danger: true,
+          separatorAbove: true,
+          // The same question the sidebar's trash button asks. Deleting from
+          // here used to be a single click plus an Undo that could not restore
+          // the saved password, which is the one part of a host that cannot be
+          // rebuilt from the profile; the confirmation is the last moment where
+          // that is still true.
+          onSelect: () => setDeleteAsk([host]),
+        },
+      ];
+    },
+    [allowMultiple, tabbed, connectHost, editHost, wakeHost, refreshThumbnail, push, t, toggleFavorite, order, l, copyId],
   );
 
   // ------------------------------------------------------------ render
 
-  const nothingSaved = !loading && hosts.length === 0
-    && !recentConnections.some((entry) => entry.address !== null);
-  /**
-   * The window is genuinely empty: nothing saved, nothing discovered, and no
-   * failed read to explain the gap.
-   *
-   * Support lives in one place at a time. This is the empty state that already
-   * offers help and "reach a computer" as full-size buttons, so the sidebar's
-   * copies of the same two actions would be a second set in one window; once
-   * there are tiles to look at, the sidebar is where they belong. A failed
-   * read is not this state: it has no hero buttons, so the sidebar keeps its
-   * own.
-   */
-  const emptyState = selection.kind === "all" && nothingSaved && nearbyDevices.length === 0 && !loadFailed;
-  const gridView = settings.libraryView === "grid";
   const gridClass = classNames("host-grid", settings.compact && "is-compact");
 
   if (ipcMismatch) {
@@ -1827,20 +1786,46 @@ export function Library({
   }
 
   return (
-    <div className="flex h-full flex-col bg-canvas">
-      <header className="shrink-0 border-b border-subtle">
-        <div className="bg-surface/80 px-3 py-3 sm:px-4">
-          <div className="mx-auto grid max-w-4xl grid-cols-[minmax(3rem,1fr)_minmax(0,27rem)_minmax(3rem,1fr)] items-center gap-1 sm:gap-3">
-            <div className="col-start-2 row-start-1 min-w-0">
-              <DeviceIdentityChip prominent />
-            </div>
-            <div className="col-start-3 row-start-1 justify-self-start rtl:col-start-1 rtl:justify-self-end">
-              <span lang="ar" dir="rtl" className="block whitespace-nowrap text-center text-[0.6875rem] font-semibold leading-tight text-primary sm:text-lg">
-                <span className="block">أوراكـــس</span>
-                <span className="block text-accent">ديســـــك</span>
-              </span>
-            </div>
-          </div>
+    <div className="support-workspace flex h-full flex-col bg-canvas">
+      <header className="support-header border-b border-subtle bg-surface" data-dashboard={selection.kind === "dashboard"}>
+        <div className="support-brand" role="img" aria-label={lang === "ar" ? "أوراكس ديســـك" : "OraxDesk"}>
+          <Wordmark />
+        </div>
+        {selection.kind !== "dashboard" && <DeviceIdentityChip toolbar />}
+        <div className="support-search flex min-w-0">
+          <QuickConnect
+            hosts={hosts}
+            discovered={discovered}
+            recents={settings.quickConnectHistory}
+            inputRef={quickConnectRef}
+            focusRef={focusQuickMode}
+            onConnectHost={connectHost}
+            onConnectAddress={connectAdHocResolved}
+            resolving={resolving}
+            cancelLookup={cancelLookup}
+            onRemember={rememberQuickConnect}
+            onSearch={searchDevices}
+            shortcut={quickConnectShortcutLabel(settings.quickConnectShortcut)}
+            embedded
+            showSupport={false}
+          />
+        </div>
+        <div className="support-header-actions flex items-center justify-end gap-2">
+          <button type="button" className="support-add-device btn-primary"
+            onClick={() => setHostDialog(draftFromHost(null))}>
+            <IconPlus size={17} />
+            {l.add}
+          </button>
+          <button
+            type="button"
+            aria-label={t("library.importRdp")}
+            title={t("library.importRdp")}
+            className="support-import-rdp btn-secondary"
+            onClick={importRdp}
+          >
+            <IconFile size={17} />
+            <span>{t("library.importRdp")}</span>
+          </button>
         </div>
       </header>
 
@@ -1850,11 +1835,12 @@ export function Library({
           row. */}
       <div className="relative flex min-h-0 flex-1">
         <Sidebar
+          sessionCount={live.length}
           hosts={hosts}
           groups={groups}
-          nearbyCount={nearbyDevices.length}
+          nearbyCount={unsavedDiscovered.length}
           selection={selection}
-          onSelect={setSelection}
+          onSelect={navigate}
           onNewGroup={() => setNamePrompt("group")}
           onOpenPreferences={onOpenPreferences}
           onGroupContextMenu={(group, x, y) => setGroupMenu({ group, x, y })}
@@ -1866,226 +1852,107 @@ export function Library({
               onAsk={() => setDeleteAsk(deletion.targets)}
             />
           }
-          footer={
-            <HelpCenter
-              mode={helpView}
-              onModeChange={setHelpView}
-              openMachine={(options, title) => openSessionWithWake(options, title, true)}
-              openInvitationTab={tabbed ? mountSessionTab : undefined}
-              groups={groups}
-              tags={tags}
-              existingHosts={hosts}
-              onSaveHost={saveDraft}
-            />
-          }
+          footer={<HelpCenter openMachine={(options, title) => openSession(options, title, undefined, true)}
+            openInvitationTab={tabbed ? mountSessionTab : undefined} />}
         />
 
-        <div className="flex min-w-0 flex-1 flex-col">
-          <div className="relative z-10 shrink-0 border-b border-subtle bg-surface/60 px-3 py-3 sm:px-4">
-            <div className="flex flex-wrap items-start gap-2">
-              <div className="flex min-w-0 flex-[1_1_13rem]">
-                <QuickConnect
-                  hosts={hosts}
-                  discovered={discovered}
-                  recents={settings.quickConnectHistory}
-                  inputRef={quickConnectRef}
-                  focusRef={focusQuickMode}
-                  onConnectHost={connectHost}
-                  onConnectAddress={connectAdHocResolved}
-                  onRemember={rememberQuickConnect}
-                  onSearch={setSearch}
-                  shortcut={quickConnectShortcutLabel(settings.quickConnectShortcut)}
-                  embedded
-                  showSupport={false}
-                />
-              </div>
-              <div className="flex h-11 shrink-0 items-stretch gap-1.5 sm:gap-2">
-                <div className="flex items-center gap-0.5 rounded-md border border-subtle bg-inset p-1" role="group" aria-label={t("library.viewMode")}>
+        <main
+          ref={containerRef}
+          onPointerDown={activityPage ? undefined : onPointerDown}
+          // select-none on the whole pane, not just the tiles: a marquee that
+          // starts on a heading or on the empty-state copy would otherwise
+          // drag a text highlight along with the rectangle.
+          className="support-main min-w-0 flex-1 select-none overflow-y-auto"
+          aria-label={t("library.hosts")}
+          aria-busy={loading || retryingLibrary}
+        >
+          {loading ? (
+            <div className={gridClass} style={gridCap(8, settings.compact)}>
+              {Array.from({ length: 8 }, (_, i) => (
+                <TileSkeleton key={i} />
+              ))}
+            </div>
+          ) : loadFailed && hosts.length === 0 ? (
+            /*
+              A failed read is not an empty library. Showing "How do you want
+              to start?" here told the person their machines were gone when
+              the app had simply not managed to ask the store, and offered
+              them a scan or a new host as if nothing had ever been saved.
+            */
+            <EmptyState
+              icon={<IconAlert size={56} />}
+              title={t("library.loadFailedTitle")}
+              body={t("library.loadFailedBody")}
+              primary={{
+                label: t(retryingLibrary ? "library.loadRetrying" : "library.loadFailedRetry"),
+                onClick: () => void retryLibrary(),
+                disabled: retryingLibrary,
+              }}
+            />
+          ) : (
+            <>
+              {loadFailed && hosts.length > 0 ? (
+                <div className="mb-4 flex flex-wrap items-center gap-3 rounded-md border border-subtle bg-raised p-3 text-sm text-secondary">
+                  <IconAlert size={18} aria-hidden="true" />
+                  <p role="status" className="min-w-0 grow">{t("library.staleList")}</p>
                   <button
                     type="button"
-                    aria-label={t("library.gridView")}
-                    aria-pressed={gridView}
-                    title={t("library.gridView")}
-                    className={classNames("grid size-8 place-items-center rounded-sm sm:w-9", gridView ? "bg-accent text-accent-fg" : "text-secondary hover:bg-raised hover:text-primary")}
-                    onClick={() => update({ libraryView: "grid" })}
+                    className="btn-secondary ms-auto"
+                    disabled={retryingLibrary}
+                    onClick={() => void retryLibrary()}
                   >
-                    <IconGrid size={16} />
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={t("library.listView")}
-                    aria-pressed={!gridView}
-                    title={t("library.listView")}
-                    className={classNames("grid size-8 place-items-center rounded-sm sm:w-9", !gridView ? "bg-accent text-accent-fg" : "text-secondary hover:bg-raised hover:text-primary")}
-                    onClick={() => update({ libraryView: "list" })}
-                  >
-                    <IconList size={16} />
+                    {t(retryingLibrary ? "library.loadRetrying" : "library.loadFailedRetry")}
                   </button>
                 </div>
-                <button
-                  type="button"
-                  aria-label={t("library.importRdp")}
-                  title={t("library.importRdp")}
-                  className="grid w-9 place-items-center rounded-md border border-subtle bg-inset text-secondary hover:bg-raised hover:text-primary sm:w-11"
-                  onClick={importRdp}
-                >
-                  <IconFile size={16} />
-                </button>
-              </div>
-            </div>
-          </div>
-          <main
-            ref={containerRef}
-            onPointerDown={onPointerDown}
-            // select-none on the whole pane, not just the tiles: a marquee that
-            // starts on a heading or on the empty-state copy would otherwise
-            // drag a text highlight along with the rectangle.
-            className="min-h-0 min-w-0 flex-1 select-none overflow-y-auto p-3 sm:p-4"
-            aria-label={t("library.hosts")}
-            aria-busy={loading || retryingLibrary}
-          >
-            {loading ? (
-              <div className={gridClass} style={gridCap(8, settings.compact)}>
-                {Array.from({ length: 8 }, (_, i) => (
-                  <TileSkeleton key={i} />
-                ))}
-              </div>
-            ) : loadFailed && hosts.length === 0 ? (
-              /*
-                A failed read is not an empty library. Showing "How do you want
-                to start?" here told the person their machines were gone when
-                the app had simply not managed to ask the store, and offered
-                them a scan or a new host as if nothing had ever been saved.
-              */
-              <EmptyState
-                icon={<IconAlert size={56} />}
-                title={t("library.loadFailedTitle")}
-                body={t("library.loadFailedBody")}
-                primary={{
-                  label: t(retryingLibrary ? "library.loadRetrying" : "library.loadFailedRetry"),
-                  onClick: () => void retryLibrary(),
-                  disabled: retryingLibrary,
-                }}
-              />
-            ) : emptyState ? (
-              <EmptyState
-                icon={<IconMonitor size={56} />}
-                title={t("library.emptyTitle")}
-                body={t("library.emptyBody")}
-                extra={
-                  <div className="flex flex-col items-center gap-3">
-                    <div className="flex flex-wrap items-center justify-center gap-2 text-xs text-secondary">
+              ) : null}
+              {selection.kind === "dashboard" ? (
+                <SupportDashboard order={order} hosts={orderedHosts} groups={groups} statuses={statuses}
+                  onConnect={connectHost} onEdit={editHost} onDetails={h => setDetailsId(h.id)}
+                  onMenu={openCtxMenu}
+                  onFavorite={toggleFavorite} onNavigate={kind => navigate({ kind })}
+                  onQuick={p => focusQuickMode.current?.("connect", p)}>
+                  <SupportActivity mode="dashboard" onConnect={connectHost} onQuickConnect={focusQuickConnect} onNavigate={kind => navigate({ kind })} />
+                </SupportDashboard>
+              ) : selection.kind === "active" || selection.kind === "history" ? (
+                <SupportActivity mode={selection.kind} onConnect={connectHost} onQuickConnect={focusQuickConnect} onNavigate={kind => navigate({ kind })} />
+              ) : selection.kind !== "nearby" ? (
+                <>
+                  <h1 className="mb-4 break-words text-2xl font-semibold text-primary">
+                    {selection.kind === "favorites" ? t("common.favorites") : selection.kind === "recents" ? t("common.recents")
+                      : selection.kind === "group" ? groups.find(g => g.id === selection.id)?.name : l.devices}
+                    <span className="ms-2 text-sm font-normal text-secondary">{visibleHosts.length}</span>
+                  </h1>
+                  <DeviceFiltersBar filters={filters} isFavorites={selection.kind === "favorites"} change={next => {
+                    clearSelection();
+                    setFilters(next);
+                  }}>
+                    <div className="ms-auto flex overflow-hidden rounded-sm border border-subtle" role="group" aria-label={t("library.viewMode")}>
                       <button
                         type="button"
-                        className="underline hover:text-primary"
-                        onClick={() => void startScan().catch((err: unknown) => push("danger", describeError(err)))}
+                        aria-label={t("library.gridView")}
+                        aria-pressed={settings.libraryView === "grid"}
+                        className={classNames("p-2", settings.libraryView === "grid" ? "bg-accent text-accent-fg" : "text-secondary hover:bg-inset")}
+                        onClick={() => update({ libraryView: "grid" })}
                       >
-                        {t("library.findOnNetwork")}
+                        <IconGrid size={16} />
                       </button>
-                      <span aria-hidden="true">·</span>
                       <button
                         type="button"
-                        className="underline hover:text-primary"
-                        onClick={() => setHelpView(draftFromHost(null))}
+                        aria-label={t("library.listView")}
+                        aria-pressed={settings.libraryView === "list"}
+                        className={classNames("p-2", settings.libraryView === "list" ? "bg-accent text-accent-fg" : "text-secondary hover:bg-inset")}
+                        onClick={() => update({ libraryView: "list" })}
                       >
-                        {t("library.addComputerManually")}
+                        <IconList size={16} />
                       </button>
                     </div>
-                  </div>
-                }
-              />
-            ) : (
-              <>
-                {loadFailed && hosts.length > 0 ? (
-                  <div className="mb-4 flex flex-wrap items-center gap-3 rounded-md border border-subtle bg-raised p-3 text-sm text-secondary">
-                    <IconAlert size={18} aria-hidden="true" />
-                    <p role="status" className="min-w-0 grow">{t("library.staleList")}</p>
-                    <button
-                      type="button"
-                      className="btn-secondary ms-auto"
-                      disabled={retryingLibrary}
-                      onClick={() => void retryLibrary()}
-                    >
-                      {t(retryingLibrary ? "library.loadRetrying" : "library.loadFailedRetry")}
-                    </button>
-                  </div>
-                ) : null}
-                {visibleRecentConnections.length > 0 ? (
-                  <ul
-                    role="list"
-                    className={classNames("mb-3", gridView ? gridClass : "divide-y divide-subtle rounded-lg border border-subtle")}
-                    style={gridView ? gridCap(visibleRecentConnections.length, settings.compact) : undefined}
-                  >
-                    {visibleRecentConnections.map((entry) => (
-                      <li
-                        key={entry.id}
-                        className="relative min-w-0"
-                        onContextMenu={(event) => {
-                          event.preventDefault();
-                          setRecentMenu({ x: event.clientX, y: event.clientY, entry });
-                        }}
-                      >
-                        <button
-                          type="button"
-                          className={classNames(
-                            "flex w-full text-start hover:bg-accent/10 focus-visible:outline focus-visible:-outline-offset-2 focus-visible:outline-accent",
-                            gridView
-                              ? "h-full flex-col items-stretch rounded-lg border border-subtle bg-raised"
-                              : "items-center gap-x-3 py-2 ps-3 pe-12",
-                          )}
-                          onClick={() => entry.address === null
-                            ? setHelpView("overview")
-                            : connectAdHoc(entry.protocol, entry.address, entry.port, entry.name)}
-                        >
-                          <LibraryThumbnail host={entry} large={gridView} />
-                          <span className={classNames("min-w-0 flex-1", gridView && "px-3 pt-2.5")}>
-                            <span className="block truncate">
-                              {entry.address === null ? t("library.recentInvitation") : entry.name}
-                            </span>
-                            {recentDeviceNumbers.get(entry.id) && recentDeviceNumbers.get(entry.id) !== entry.name ? (
-                              <bdi dir="ltr" className="block truncate text-xs text-secondary">
-                                {recentDeviceNumbers.get(entry.id)}
-                              </bdi>
-                            ) : entry.address !== null && entry.protocol !== "boundary" && entry.address !== entry.name ? (
-                              <bdi className="block truncate text-xs text-secondary" title={entry.address}>
-                                {entry.address}
-                              </bdi>
-                            ) : null}
-                          </span>
-                          <span className={classNames(
-                            "truncate text-xs text-secondary",
-                            gridView ? "px-3 pb-2.5 pt-1" : "max-w-[38%] shrink-0",
-                          )}>
-                            {timeAgo(entry.connectedAt, t, lang)}
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          aria-haspopup="menu"
-                          aria-expanded={recentMenu?.entry.id === entry.id}
-                          aria-label={t("library.recentActions", {
-                            name: entry.address === null ? t("library.recentInvitation") : entry.name,
-                          })}
-                          className={classNames(
-                            "absolute end-2 grid size-8 place-items-center rounded-sm text-secondary hover:text-primary focus-visible:outline focus-visible:outline-accent",
-                            gridView ? "top-2 border border-subtle bg-raised hover:bg-surface" : "top-1/2 -translate-y-1/2 hover:bg-accent/10",
-                          )}
-                          onClick={(event) => {
-                            const anchor = event.currentTarget.getBoundingClientRect();
-                            setRecentMenu({ x: anchor.left, y: anchor.bottom, entry });
-                          }}
-                        >
-                          <IconMore size={16} aria-hidden="true" />
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                ) : null}
-                {selection.kind !== "nearby" && (visibleHosts.length > 0 || visibleRecentConnections.length === 0) ? (
-                  visibleHosts.length === 0 && search.trim() ? (
+                  </DeviceFiltersBar>
+                  {visibleHosts.length === 0 && (filters.protocol !== "all" || filters.status !== "all") ? (
+                    <EmptyState title={l.noMatches} primary={{label: l.reset, onClick: () => navigate(selection)}} />
+                  ) : visibleHosts.length === 0 && search.trim() ? (
                     <EmptyState
                       title={t("library.noMatch", { search: search.trim() })}
-                      primary={{
+                      primary={!parseDeviceEntry(search).ok ? undefined : {
                         label: t("library.addAsHost", { search: search.trim() }),
                         onClick: () =>
                           setHostDialog(draftFromHost(null, { address: search.trim(), friendlyName: search.trim() })),
@@ -2112,9 +1979,10 @@ export function Library({
                       title={t(selection.kind === "favorites" ? "library.noFavorites" : "library.noRecents")}
                       primary={{ label: t("library.showAllDevices"), onClick: () => setSelection({ kind: "all" }) }}
                     />
-                  ) : gridView ? (
+                  ) : settings.libraryView === "grid" ? (
                     <VirtualHostGrid
                       hosts={visibleHosts}
+                      statuses={statuses}
                       scrollerRef={containerRef}
                       compact={settings.compact}
                       showProtocol={showProtocol}
@@ -2127,59 +1995,59 @@ export function Library({
                   ) : (
                     <HostListView
                       hosts={visibleHosts}
+                      statuses={statuses}
                       groups={groups}
                       tags={tags}
                       selectedIds={selectedIds}
                       showProtocol={showProtocol}
                       scrollerRef={containerRef}
                       onConnect={connectHost}
-                      onContextMenu={openCtxMenu}
+                      onContextMenu={(e, h) => {
+                        e.preventDefault();
+                        openCtxMenu(e, h);
+                      }}
                     />
-                  )
-                ) : null}
+                  )}
+                </>
+              ) : null}
 
-                {showNearbyBand ? (
-                  <section className="mt-6" aria-label={t("library.nearbyHeading")}>
-                    <h2 className="mb-3 text-2xs font-semibold uppercase tracking-wider text-tertiary">
-                      {t("library.nearbyHeading")}
-                    </h2>
-                    <div
-                      className={gridView ? gridClass : "flex flex-col gap-2"}
-                      style={gridView ? gridCap(unsavedDiscovered.length, settings.compact) : undefined}
-                    >
-                      {unsavedDiscovered.map((d) => (
-                        <DiscoveredTile
-                          key={d.id}
-                          host={d}
-                          view={settings.libraryView}
-                          onAdd={() => saveDiscovered(d)}
-                          onEdit={() => addDiscovered(d)}
-                          onConnect={() => {
-                            // The same path a quick connect takes, so the
-                            // address is remembered in the recents list like
-                            // every other ad-hoc connection.
-                            connectAdHocResolved(d.protocol ?? "vnc", d.address, d.port);
-                            rememberQuickConnect(
-                              formatTarget(d.protocol ?? "vnc", d.address, d.port),
-                            );
-                          }}
-                        />
-                      ))}
-                    </div>
-                  </section>
-                ) : selection.kind === "nearby" && unsavedDiscovered.length === 0 ? (
-                  <EmptyState
-                    icon={<IconZap size={48} />}
-                    title={t("library.nothingDiscovered")}
-                    body={t("library.nothingDiscoveredBody")}
-                    primary={{ label: t("library.scanThisNetwork"), onClick: () => void startScan().catch((err: unknown) => push("danger", describeError(err))) }}
-                    secondary={{ label: t("library.addManually"), onClick: () => setHelpView(draftFromHost(null)) }}
-                  />
-                ) : null}
-              </>
-            )}
-          </main>
-        </div>
+              {showNearbyBand ? (
+                <section className="mt-6" aria-label={t("library.nearbyHeading")}>
+                  <h2 className="mb-3 text-2xs font-semibold uppercase tracking-wider text-tertiary">
+                    {t("library.nearbyHeading")}
+                  </h2>
+                  <div className={gridClass} style={gridCap(unsavedDiscovered.length, settings.compact)}>
+                    {unsavedDiscovered.map((d) => (
+                      <DiscoveredTile
+                        key={d.id}
+                        host={d}
+                        onAdd={() => saveDiscovered(d)}
+                        onEdit={() => addDiscovered(d)}
+                        onConnect={() => {
+                          // The same path a quick connect takes, so the
+                          // address is remembered in the recents list like
+                          // every other ad-hoc connection.
+                          connectAdHocResolved(d.protocol ?? "vnc", d.address, d.port);
+                          rememberQuickConnect(
+                            formatTarget(d.protocol ?? "vnc", d.address, d.port),
+                          );
+                        }}
+                      />
+                    ))}
+                  </div>
+                </section>
+              ) : selection.kind === "nearby" && unsavedDiscovered.length === 0 ? (
+                <EmptyState
+                  icon={<IconZap size={48} />}
+                  title={t("library.nothingDiscovered")}
+                  body={t("library.nothingDiscoveredBody")}
+                  primary={{ label: t("library.scanThisNetwork"), onClick: () => void startScan().catch((err: unknown) => push("danger", describeError(err))) }}
+                  secondary={{ label: t("library.addManually"), onClick: () => setHostDialog(draftFromHost(null)) }}
+                />
+              ) : null}
+            </>
+          )}
+        </main>
 
         {/* Two or more only: with a single host selected the bar is noise, and
             everything on it is already on that host's own tile or its
@@ -2222,53 +2090,47 @@ export function Library({
           {drag.ids.length === 1 ? hostName(drag.ids[0]) : t.plural("library.hostsCount", drag.ids.length)}
         </div>
       ) : null}
+      {localOffline && (
+        <p role="status" className="flex shrink-0 items-center gap-2 border-t border-subtle bg-surface px-4 py-2 text-xs text-secondary">
+          <IconAlert size={16} className="shrink-0 text-warning" />
+          {l.offline}
+        </p>
+      )}
+      {details && (
+        <DeviceDetails host={details} status={statuses.get(details.id)} group={groups.find(g => g.id === details.groupId)?.name}
+          onClose={() => setDetailsId(null)} onCopy={() => void copyId(details)}
+          onEdit={() => { setDetailsId(null); editHost(details); }}
+          onConnect={() => { setDetailsId(null); connectHost(details); }} />
+      )}
+      {forgetAsk && (
+        <Dialog title={l.confirmation} onClose={() => setForgetAsk(null)} width={440}>
+          <p className="break-words font-medium"><bdi>{forgetAsk.friendlyName}</bdi></p>
+          <p className="mt-2 text-sm text-secondary">{l.confirmBody}</p>
+          <div className="mt-4 flex flex-wrap justify-end gap-2">
+            <button className="btn-secondary" data-autofocus type="button" onClick={() => setForgetAsk(null)}>{t("host.cancel")}</button>
+            <button className="btn-secondary text-danger" type="button" onClick={() => {
+              const host = forgetAsk;
+              setForgetAsk(null);
+              void forgetCertificate(host.address, host.port).then(
+                () => push("info", t("library.forgotKey", { name: host.friendlyName })),
+                (error: unknown) => push("danger", t("library.forgetKeyFailed", {
+                  name: host.friendlyName, reason: describeError(error),
+                })),
+              );
+            }}>{t("library.menuForgetKey")}</button>
+          </div>
+        </Dialog>
+      )}
       {ctxMenu ? (
         <ContextMenu
           x={ctxMenu.x}
           y={ctxMenu.y}
           items={
-            !ctxMenu.forHostButton && selectedIds.size > 1 && selectedIds.has(ctxMenu.host.id)
+            selectedIds.size > 1 && selectedIds.has(ctxMenu.host.id)
               ? multiMenuItems([...selectedIds])
               : menuItemsFor(ctxMenu.host)
           }
           onClose={() => setCtxMenu(null)}
-        />
-      ) : null}
-      {recentMenu ? (
-        <ContextMenu
-          x={recentMenu.x}
-          y={recentMenu.y}
-          items={[
-            ...(menuDeviceNumber ? [{
-              label: t("device.copyNumber"),
-              onSelect: () => void writeClipboard(menuDeviceNumber).then((copied) => {
-                push(copied ? "success" : "danger", t(copied ? "device.copied" : "gethelp.copyFailed"));
-              }),
-            }] : []),
-            ...(recentMenu.entry.address === null ? [] : [
-              {
-                label: t("library.menuRename"),
-                onSelect: () => setLibraryEdit({
-                  kind: "rename-recent", id: recentMenu.entry.id, name: recentMenu.entry.name,
-                }),
-              },
-              {
-                label: t("library.saveRecent"),
-                onSelect: () => void saveRecent(recentMenu.entry),
-              },
-            ]),
-            {
-              label: t("library.removeRecent"),
-              danger: true,
-              separatorAbove: recentMenu.entry.address !== null,
-              onSelect: () => setLibraryEdit({
-                kind: "remove-recent",
-                id: recentMenu.entry.id,
-                name: recentMenu.entry.address === null ? t("library.recentInvitation") : recentMenu.entry.name,
-              }),
-            },
-          ]}
-          onClose={() => setRecentMenu(null)}
         />
       ) : null}
       {groupMenu ? (
@@ -2295,13 +2157,6 @@ export function Library({
           existingHosts={hosts}
           onSave={saveDraft}
           onClose={() => setHostDialog(null)}
-        />
-      ) : null}
-      {libraryEdit ? (
-        <LibraryEditDialog
-          edit={libraryEdit}
-          onClose={() => setLibraryEdit(null)}
-          onSubmit={(name) => applyLibraryEdit(libraryEdit, name)}
         />
       ) : null}
       {namePrompt ? (
@@ -2382,6 +2237,7 @@ export function Library({
  */
 function VirtualHostGrid({
   hosts,
+  statuses,
   scrollerRef,
   compact,
   showProtocol,
@@ -2392,6 +2248,7 @@ function VirtualHostGrid({
   onContextMenu,
 }: {
   hosts: HostProfile[];
+  statuses: Map<string, DeviceStatus>;
   scrollerRef: React.RefObject<HTMLDivElement | null>;
   compact: boolean;
   showProtocol?: boolean;
@@ -2399,7 +2256,7 @@ function VirtualHostGrid({
   onConnect: (h: HostProfile) => void;
   onEdit: (h: HostProfile) => void;
   onWake: (h: HostProfile) => void;
-  onContextMenu: (e: HostMenuPosition, h: HostProfile) => void;
+  onContextMenu: (e: React.MouseEvent, h: HostProfile) => void;
 }): ReactNode {
   const shellRef = useRef<HTMLDivElement | null>(null);
   const gridRef = useRef<HTMLDivElement | null>(null);
@@ -2499,12 +2356,16 @@ function VirtualHostGrid({
         <HostTile
           key={h.id}
           host={h}
+          status={statuses.get(h.id)}
           selected={selectedIds.has(h.id)}
           showProtocol={showProtocol}
           onConnect={() => onConnect(h)}
           onEdit={() => onEdit(h)}
           onWake={() => onWake(h)}
-          onContextMenu={(e) => onContextMenu(e, h)}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            onContextMenu(e, h);
+          }}
         />,
       );
     }
@@ -2642,6 +2503,7 @@ function SelectionBar({
 
 function HostListView({
   hosts,
+  statuses,
   groups,
   tags,
   selectedIds,
@@ -2651,17 +2513,19 @@ function HostListView({
   scrollerRef,
 }: {
   hosts: HostProfile[];
+  statuses: Map<string, DeviceStatus>;
   groups: { id: string; name: string }[];
   tags: { id: string; name: string; color: string }[];
   selectedIds: ReadonlySet<string>;
   onConnect: (h: HostProfile) => void;
-  onContextMenu: (e: HostMenuPosition, h: HostProfile) => void;
+  onContextMenu: (e: React.MouseEvent, h: HostProfile) => void;
   /** The library pane's scroller; windowing follows its scrollTop. */
   scrollerRef: React.RefObject<HTMLDivElement | null>;
   /** The library holds more than one protocol, so the column earns its width. */
   showProtocol?: boolean;
 }): ReactNode {
   const { t } = useI18n();
+  const labels = useLibraryLabels();
   const tbodyRef = useRef<HTMLTableSectionElement | null>(null);
   const rowHeight = useMeasuredRowHeight(tbodyRef, "tr[data-host-id]", 37);
   const viewport = useScrollWindow(scrollerRef, tbodyRef, rowHeight);
@@ -2715,6 +2579,7 @@ function HostListView({
       <HostRow
         key={h.id}
         host={h}
+        status={statuses.get(h.id)}
         groups={groups}
         tags={tags}
         selected={selectedIds.has(h.id)}
@@ -2738,7 +2603,7 @@ function HostListView({
             <th className="px-3 py-2 font-medium">{t("host.tags")}</th>
             {showProtocol ? <th className="px-3 py-2 font-medium">{t("library.colProtocol")}</th> : null}
             <th className="px-3 py-2 font-medium">{t("host.os")}</th>
-            <th className="px-3 py-2 font-medium">{t("library.sortLastConnected")}</th>
+            <th className="px-3 py-2 font-medium">{labels.last}</th>
           </tr>
         </thead>
         {/*
@@ -2770,6 +2635,7 @@ function HostListView({
  */
 function HostRow({
   host: h,
+  status,
   groups,
   tags,
   selected,
@@ -2778,15 +2644,17 @@ function HostRow({
   onContextMenu,
 }: {
   host: HostProfile;
+  status?: DeviceStatus;
   groups: { id: string; name: string }[];
   tags: { id: string; name: string; color: string }[];
   selected: boolean;
   showProtocol?: boolean;
   onConnect: (h: HostProfile) => void;
-  onContextMenu: (e: HostMenuPosition, h: HostProfile) => void;
+  onContextMenu: (e: React.MouseEvent, h: HostProfile) => void;
 }): ReactNode {
   const activity = useTileActivity(h.id);
   const { t, lang } = useI18n();
+  const labels = useLibraryLabels();
   return (
     <tr
       data-host-id={h.id}
@@ -2808,37 +2676,26 @@ function HostRow({
         selected ? "bg-accent/12" : "hover:bg-inset/60",
       )}
       onDoubleClick={() => onConnect(h)}
-      onContextMenu={(e) => {
-        e.preventDefault();
-        onContextMenu(e, h);
-      }}
+      onContextMenu={(e) => onContextMenu(e, h)}
       onKeyDown={(e) => {
-        if (e.key === "Enter" && e.target === e.currentTarget) onConnect(h);
+        if (e.target === e.currentTarget && e.key === "Enter") onConnect(h);
       }}
     >
-      <td className="px-3 py-1">
+      <td className="px-3 py-2">
         <span className="flex items-center gap-2">
-          <LibraryThumbnail host={{
-            address: h.address,
-            port: h.port,
-            protocol: hostProtocol(h),
-            profileId: h.id,
-            thumbnailAt: h.thumbnailAt,
-          }} />
-          {/* The backend never reports reachability, so the row says only what
-              is known: nothing. See `StatusDot` in HostTile for the tile. */}
-          <span
-            className="h-2 w-2 shrink-0 rounded-full bg-tertiary/60"
-            role="img"
-            aria-label={t("common.statusUnknown")}
-          />
-          <span className="flex-1 font-medium text-primary">{h.friendlyName}</span>
+          <StatusDot status={status} />
+          {h.favorite && <IconStar size={14} className="shrink-0 fill-current text-accent" />}
+          <button type="button" className="whitespace-nowrap font-medium text-primary hover:text-accent"
+            aria-label={t("host.connectAria", { name: h.friendlyName })} onClick={() => onConnect(h)}
+            onDoubleClick={e => e.stopPropagation()}><bdi>{h.friendlyName}</bdi></button>
+          <button type="button" className="support-icon ms-auto" title={labels.more} aria-haspopup="menu"
+            aria-label={labels.more + " · " + h.friendlyName} onClick={e => onContextMenu(e, h)}
+            onDoubleClick={e => e.stopPropagation()}><IconMore size={16} /></button>
           {selected ? <span className="sr-only"> {t("library.rowSelected")}</span> : null}
-          <HostOptionsButton name={h.friendlyName} onOpen={(position) => onContextMenu(position, h)} />
         </span>
       </td>
       <td className="mono px-3 py-2 text-secondary">
-        <HostAddress host={h} />
+        <bdi dir="ltr">{addressLabel(h)}</bdi>
         <RowBandwidth bandwidth={activity.bandwidth} />
       </td>
       <td className="px-3 py-2 text-secondary">
@@ -2886,73 +2743,6 @@ function RowBandwidth({
 // ------------------------------------------------------------- name prompt
 
 const TAG_COLORS = ["#e5544b", "#e5a53a", "#34c26b", "#4f8ef7", "#8a63e8", "#e560a8"];
-
-function LibraryEditDialog({
-  edit,
-  onClose,
-  onSubmit,
-}: {
-  edit: LibraryEdit;
-  onClose: () => void;
-  onSubmit: (name: string) => Promise<void>;
-}): ReactNode {
-  const t = useT();
-  const [name, setName] = useState(edit.name);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const remove = edit.kind === "remove-recent";
-  const title = t(remove
-    ? "library.removeRecentTitle"
-    : edit.kind === "rename-recent" ? "library.renameRecentTitle" : "library.renameSavedTitle");
-
-  async function submit() {
-    const value = name.trim();
-    if (busy || (!remove && !value)) return;
-    setBusy(true);
-    setError("");
-    try {
-      await onSubmit(value);
-    } catch (error) {
-      setError(t("library.editRecentFailed", { reason: describeError(error) }));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <Dialog title={title} onClose={() => { if (!busy) onClose(); }} width={420} danger={remove}>
-      <form className="space-y-4" onSubmit={(event) => {
-        event.preventDefault();
-        void submit();
-      }}>
-        {remove ? (
-          <p className="text-sm text-secondary">{t("library.removeRecentBody", { name: edit.name })}</p>
-        ) : (
-          <label className="block space-y-1.5 text-sm">
-            <span>{t("host.name")}</span>
-            <input
-              data-autofocus
-              className="field"
-              value={name}
-              maxLength={256}
-              readOnly={busy}
-              onChange={(event) => setName(event.target.value)}
-            />
-          </label>
-        )}
-        {error ? <p className="text-sm text-danger" role="alert">{error}</p> : null}
-        <div className="flex justify-end gap-2.5">
-          <button type="button" className="btn-secondary" onClick={onClose} disabled={busy} data-autofocus={remove || undefined}>
-            {t("host.cancel")}
-          </button>
-          <button type="submit" className={remove ? "btn-danger" : "btn-primary"} disabled={busy || (!remove && !name.trim())}>
-            {t(remove ? "library.removeRecent" : "host.saveChanges")}
-          </button>
-        </div>
-      </form>
-    </Dialog>
-  );
-}
 
 function NamePromptDialog({
   kind,

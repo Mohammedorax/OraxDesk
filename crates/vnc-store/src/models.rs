@@ -192,21 +192,6 @@ pub struct HistoryEntry {
     pub protocol: String,
 }
 
-/// A successful connection to a device that has no saved profile.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RecentConnection {
-    pub id: String,
-    pub name: String,
-    #[serde(default)]
-    pub custom_name: bool,
-    /// One-time invitations cannot be replayed and do not retain an address.
-    pub address: Option<String>,
-    pub port: u16,
-    pub protocol: remote_core::ProtocolKind,
-    pub connected_at: i64,
-}
-
 /// A TOFU pin for one server key, keyed by `(host, port, scheme)`. Pins are
 /// not secrets and live in SQLite.
 ///

@@ -5,7 +5,9 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 use super::{derr, read_exact_vec, ZlibStream};
 use crate::error::Result;
-use crate::pixel::convert::convert_to_rgba_mapped;
+use crate::pixel::convert::{
+    convert_bgra_to_rgba_in_place, convert_to_rgba_mapped, is_canonical_bgra,
+};
 use crate::pixel::ColourMap;
 use crate::types::{PixelFormat, Rect, RectPayload};
 
@@ -20,15 +22,25 @@ pub(crate) async fn decode<R: AsyncRead + Unpin>(
     let compressed = read_exact_vec(reader, compressed_len, "zlib").await?;
 
     let expected = rect.area() * pf.bytes_per_pixel();
-    let data = stream.decompress(&compressed, expected, expected + 1024, "zlib")?;
-    if data.len() < expected {
+    let actual = stream
+        .decompress(&compressed, expected, expected + 1024, "zlib")?
+        .len();
+    if actual < expected {
         return Err(derr(
             "zlib",
-            format!("short inflate: got {} of {expected} bytes", data.len()),
+            format!("short inflate: got {} of {expected} bytes", actual),
         ));
     }
+    // Hand large canonical frames to the renderer in place. Keep scratch for tiles.
+    if expected >= 1024 * 1024 && is_canonical_bgra(pf) && stream.scratch.capacity() <= expected * 2
+    {
+        let mut data = std::mem::take(&mut stream.scratch);
+        data.truncate(expected);
+        convert_bgra_to_rgba_in_place(&mut data);
+        return Ok(RectPayload::Rgba(data.into()));
+    }
     Ok(RectPayload::Rgba(
-        convert_to_rgba_mapped(&data[..expected], pf, rect.area(), map).into(),
+        convert_to_rgba_mapped(&stream.scratch[..expected], pf, rect.area(), map).into(),
     ))
 }
 
@@ -41,6 +53,35 @@ mod tests {
         let mut out = Vec::with_capacity(data.len() + 64);
         c.compress_vec(data, &mut out, FlushCompress::Sync).unwrap();
         out
+    }
+
+    #[tokio::test]
+    async fn large_frames_reuse_pixels_without_resetting_the_dictionary() {
+        let mut encoder = Compress::new(Compression::fast(), true);
+        let mut stream = ZlibStream::new();
+        for side in [512, 512, 4] {
+            let raw = [7, 11, 19, 0].repeat(side * side);
+            let body = deflate_sync(&mut encoder, &raw);
+            let mut wire = (body.len() as u32).to_be_bytes().to_vec();
+            wire.extend_from_slice(&body);
+            let payload = decode(
+                &mut &wire[..],
+                Rect::new(0, 0, side as u16, side as u16),
+                &PixelFormat::bgra8888(),
+                None,
+                &mut stream,
+            )
+            .await
+            .unwrap();
+            let RectPayload::Rgba(pixels) = payload else {
+                panic!("missing pixels")
+            };
+            assert_eq!(pixels.len(), raw.len());
+            assert!(pixels.chunks_exact(4).all(|p| p == [19, 11, 7, 255]));
+            if side == 512 {
+                assert_eq!(stream.scratch.capacity(), 0);
+            }
+        }
     }
 
     /// Two rects through the SAME persistent stream, the second only

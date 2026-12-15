@@ -29,6 +29,64 @@ use iroh::{
 use n0_future::boxed::BoxStream;
 
 use crate::{Client, DeviceKeys, Error as RegistryError};
+use std::{future::Future, time::Duration};
+use tokio::sync::watch;
+
+// Cloudflare expires the address after 60 minutes. iroh's own pkarr
+// republisher does not refresh other AddressLookup implementations.
+const RENEW_AFTER: Duration = Duration::from_secs(20 * 60);
+const FIRST_RETRY: Duration = Duration::from_secs(5);
+const MAX_RETRY: Duration = Duration::from_secs(5 * 60);
+
+async fn maintain_address<F, Fut>(
+    mut rx: watch::Receiver<EndpointAddr>,
+    mut publish: F,
+    renew_after: Duration,
+    first_retry: Duration,
+) where
+    F: FnMut(EndpointAddr) -> Fut,
+    Fut: Future<Output = Result<(), RegistryError>>,
+{
+    let mut retry = first_retry;
+    loop {
+        if rx.has_changed().is_err() {
+            return;
+        }
+        let address = rx.borrow_and_update().clone();
+        // At most one signed write in flight. A newer address supersedes any
+        // pending renewal, and dropping the publisher stops the timer.
+        let delay = match publish(address).await {
+            Ok(()) => {
+                retry = first_retry;
+                renew_after
+            }
+            Err(error) => {
+                let delay = match error {
+                    RegistryError::Api {
+                        status: 401 | 403, ..
+                    } => renew_after,
+                    RegistryError::Api { status: 429, .. } => MAX_RETRY,
+                    _ => retry,
+                };
+                retry = (retry * 2).min(MAX_RETRY);
+                tracing::warn!(
+                    retry_secs = delay.as_secs(),
+                    "could not publish registry address"
+                );
+                delay
+            }
+        };
+        tokio::select! {
+            changed = rx.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                retry = first_retry;
+            }
+            _ = tokio::time::sleep(delay) => {}
+        }
+    }
+}
 
 /// Where an address came from, in the provenance string iroh records.
 const PROVENANCE: &str = "deskvnc-registry";
@@ -41,6 +99,7 @@ const PROVENANCE: &str = "deskvnc-registry";
 pub struct Directory {
     client: Client,
     keys: Option<DeviceKeys>,
+    updates: std::sync::Mutex<Option<tokio::sync::watch::Sender<EndpointAddr>>>,
 }
 
 impl std::fmt::Debug for Directory {
@@ -54,7 +113,11 @@ impl std::fmt::Debug for Directory {
 impl Directory {
     /// A directory that only reads, for a helper that finds a machine.
     pub fn reader(client: Client) -> Self {
-        Self { client, keys: None }
+        Self {
+            client,
+            keys: None,
+            updates: Default::default(),
+        }
     }
 
     /// A directory that publishes as well, for a machine that wants to be
@@ -63,12 +126,13 @@ impl Directory {
         Self {
             client,
             keys: Some(keys),
+            updates: Default::default(),
         }
     }
 
     /// The address of a device, as the registry has it.
     pub async fn address(&self, id: EndpointId) -> Result<Option<EndpointAddr>, RegistryError> {
-        self.client.lookup_address(&id.to_string()).await
+        self.client.resolve_dial(&id.to_string()).await
     }
 }
 
@@ -86,12 +150,30 @@ impl AddressLookup for Directory {
         let client = self.client.clone();
         let id = EndpointId::from(keys.identity.public());
         let addrs: std::collections::BTreeSet<_> = data.addrs().cloned().collect();
-        tokio::spawn(async move {
-            let address = EndpointAddr { id, addrs };
-            if let Err(error) = client.publish_address(&keys, &address).await {
-                tracing::warn!("could not publish the address to the registry: {error}");
+        let address = EndpointAddr { id, addrs };
+        // Publish immediately on startup. During network churn retain only the
+        // latest pending address, with at most one write in flight per endpoint.
+        let mut updates = self.updates.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = updates.as_ref() {
+            if !tx.is_closed() && *tx.borrow() == address {
+                return;
             }
-        });
+            if tx.send(address.clone()).is_ok() {
+                return;
+            }
+        }
+        let (tx, rx) = watch::channel(address);
+        *updates = Some(tx);
+        tokio::spawn(maintain_address(
+            rx,
+            move |address| {
+                let client = client.clone();
+                let keys = keys.clone();
+                async move { client.publish_address(&keys, &address).await }
+            },
+            RENEW_AFTER,
+            FIRST_RETRY,
+        ));
     }
 
     /// Resolve a device id to the address it published.
@@ -102,7 +184,16 @@ impl AddressLookup for Directory {
     fn resolve(&self, endpoint_id: EndpointId) -> Option<BoxStream<Result<Item, Error>>> {
         let client = self.client.clone();
         let stream = n0_future::stream::once_future(async move {
-            match client.lookup_address(&endpoint_id.to_string()).await {
+            let resolved = client.resolve_dial(&endpoint_id.to_string()).await;
+            if std::env::var("ORAXDESK_DIAL_TRACE").as_deref() == Ok("1") {
+                let state = match &resolved {
+                    Ok(Some(_)) => "present",
+                    Ok(None) => "absent",
+                    Err(_) => "error",
+                };
+                eprintln!("directory_result state={state}");
+            }
+            match resolved {
                 Ok(Some(address)) => {
                     let info: EndpointInfo = address.into();
                     Ok(Item::new(info, PROVENANCE, None))
@@ -121,5 +212,48 @@ impl AddressLookup for Directory {
             }
         });
         Some(Box::pin(stream))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn refreshes_unchanged_address_retries_and_stops_with_endpoint() {
+        let address = EndpointAddr::new(iroh::SecretKey::generate().public());
+        let changed = address
+            .clone()
+            .with_ip_addr("192.0.2.2:7000".parse().unwrap());
+        let (tx, rx) = watch::channel(address.clone());
+        let (writes, mut sent) = tokio::sync::mpsc::unbounded_channel();
+        let mut fail = true;
+        let task = tokio::spawn(maintain_address(
+            rx,
+            move |value| {
+                writes.send(value).unwrap();
+                std::future::ready(if std::mem::take(&mut fail) {
+                    Err(RegistryError::Client("temporary".into()))
+                } else {
+                    Ok(())
+                })
+            },
+            Duration::from_millis(50),
+            Duration::from_millis(5),
+        ));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            // Initial attempt, retry after a transient failure, scheduled renewal.
+            for _ in 0..3 {
+                assert_eq!(sent.recv().await.unwrap(), address);
+            }
+            tx.send(changed.clone()).unwrap();
+            while sent.recv().await.unwrap() != changed {}
+            assert_eq!(sent.recv().await.unwrap(), changed);
+            drop(tx);
+            task.await.unwrap();
+            assert!(sent.recv().await.is_none());
+        })
+        .await
+        .expect("address publisher did not recover or stop");
     }
 }

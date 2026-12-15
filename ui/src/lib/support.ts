@@ -51,7 +51,6 @@ export interface PairedHelper {
 }
 
 export interface SupportView {
-  receivedFiles?: number;
   displays: { id: number; name: string }[];
   display: number | null;
   screenPermission: boolean;
@@ -83,14 +82,12 @@ export interface SupportView {
   networkError: string | null;
   unattended: {
     enabled: boolean;
-    receiveRequests?: boolean;
     reachable: boolean;
     machineId: string;
     autostart: boolean;
     autostartAvailable?: boolean;
     helpers: PairedHelper[];
     hasPassword: boolean;
-    passwordFullAccess?: boolean;
     minPassword: number;
     message: string;
     error: boolean;
@@ -177,13 +174,11 @@ export const support = {
   setControl: (allowed: boolean) => mustInvoke("support_set_control", { allowed }),
   setTools: (allowed: boolean, grants?: BoundaryGrants) => mustInvoke("support_set_tools", { allowed, grants }),
   pair: () => mustInvoke("support_pair"),
-  setReceiveRequests: (enabled: boolean) => mustInvoke("support_set_receive_requests", { enabled }),
   setUnattended: (enabled: boolean) => mustInvoke("support_set_unattended", { enabled }),
   setHelper: (id: string, control: boolean, grants: BoundaryGrants) =>
     mustInvoke("support_set_helper", { id, control, tools: grants.tools, grants }),
   removeHelper: (id: string) => mustInvoke("support_remove_helper", { id }),
-  setPassword: (password: string | null, fullAccess = false) =>
-    mustInvoke("support_set_password", { password, fullAccess }),
+  setPassword: (password: string | null) => mustInvoke("support_set_password", { password }),
   setAutostart: (enabled: boolean) => mustInvoke("support_set_autostart", { enabled }),
   endUnattended: (id: number) => mustInvoke("support_end_unattended", { id }),
   stopUnattendedTools: (id: number, permission?: keyof BoundaryGrants) => mustInvoke("support_stop_unattended_tools", { id, permission }),
@@ -276,8 +271,8 @@ export const registry = {
   resolveCode: (url: string, code: string) =>
     mustInvoke<string>("registry_resolve_code", { url, code }),
   /** The device a nine-digit number belongs to. */
-  lookupNumber: (url: string, number: string) =>
-    mustInvoke<RegistryDevice>("registry_lookup_number", { url, number }),
+  lookupNumber: (url: string, number: string, prepareConnection = false) =>
+    mustInvoke<RegistryDevice>("registry_lookup_number", { url, number, prepareConnection }),
   revokeCode: (url: string, revokeToken: string) =>
     mustInvoke<void>("registry_revoke_code", { url, revokeToken }),
 };

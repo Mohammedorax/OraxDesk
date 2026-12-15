@@ -10,6 +10,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Dialog, Select } from "./primitives";
+import "../styles/supportTools.css";
 import { useI18n } from "../lib/i18n";
 import { writeClipboard } from "../lib/tauri";
 import { classNames } from "../lib/util";
@@ -90,18 +91,18 @@ export function RunbooksDialog({ onClose }: { onClose: () => void }): ReactNode 
     result.ok === false ? refusalText(recipe, result, t, lang === "ar" ? "، " : ", ") : null;
 
   return (
-    <Dialog title={t("runbooks.title")} onClose={onClose} width={680} initialFocusSelector="[data-recipe]">
-      <div className="space-y-4">
+    <Dialog title={t("runbooks.title")} onClose={onClose} width={800} initialFocusSelector="[data-recipe]">
+      <div className="support-tools space-y-4">
         <div className="space-y-1.5">
           <p className="text-sm text-primary">{t("runbooks.intro")}</p>
           <p className="text-xs text-secondary">{t("runbooks.noRunNote")}</p>
         </div>
 
-        <div className="grid gap-4 sm:grid-cols-[11rem_1fr]">
+        <div className="grid gap-5 border-t border-subtle pt-4 sm:grid-cols-[minmax(10rem,28%)_minmax(0,1fr)]">
           {/* The whole list is visible, not folded into a dropdown: choosing a
               recipe is the first thing a person does here, and the names are
               the only thing they have to go on until they read one. */}
-          <nav className="space-y-0.5" aria-label={t("runbooks.recipeList")}>
+          <nav className="space-y-1 sm:border-e sm:border-subtle sm:pe-3" aria-label={t("runbooks.recipeList")}>
             {RUNBOOKS.map((candidate) => {
               const active = candidate.id === recipe.id;
               return (
@@ -111,7 +112,7 @@ export function RunbooksDialog({ onClose }: { onClose: () => void }): ReactNode 
                   data-recipe
                   aria-current={active ? "true" : undefined}
                   className={classNames(
-                    "flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-start text-sm",
+                    "flex min-h-9 w-full items-center gap-2 rounded-md px-2 py-2 text-start text-sm",
                     active
                       ? "bg-accent/15 font-medium text-primary"
                       : "text-secondary hover:bg-inset hover:text-primary",
@@ -129,11 +130,14 @@ export function RunbooksDialog({ onClose }: { onClose: () => void }): ReactNode 
           </nav>
 
           <div className="min-w-0 space-y-4">
-            <p className="text-sm text-secondary">{t(recipe.purposeKey)}</p>
+            <div>
+              <h3 className="mb-1 text-base font-semibold text-primary">{t(recipe.nameKey)}</h3>
+              <p className="text-sm text-secondary">{t(recipe.purposeKey)}</p>
+            </div>
 
             {recipe.params.length > 0 ? (
               <section className="space-y-2.5" aria-label={t("runbooks.parameters")}>
-                <h3 className="text-2xs font-semibold uppercase tracking-wider text-tertiary">
+                <h3 className="text-sm font-semibold text-primary">
                   {t("runbooks.parameters")}
                 </h3>
                 {recipe.params.map((param) => (
@@ -148,7 +152,7 @@ export function RunbooksDialog({ onClose }: { onClose: () => void }): ReactNode 
                       */
                       <span className="flex items-center gap-2 rounded-sm border border-subtle bg-inset px-2 py-1.5 text-sm">
                         <IconLock size={13} className="text-tertiary" />
-                        <code className="mono text-primary">{SECRET_PLACEHOLDER}</code>
+                        <code className="mono text-primary" dir="ltr">{SECRET_PLACEHOLDER}</code>
                         <span className="text-2xs text-tertiary">{t("runbooks.secretValue")}</span>
                       </span>
                     ) : param.kind === "choice" ? (
@@ -214,7 +218,7 @@ export function RunbooksDialog({ onClose }: { onClose: () => void }): ReactNode 
 
             <section className="space-y-1.5" aria-label={t("runbooks.command")}>
               <div className="flex items-center justify-between gap-2">
-                <h3 className="text-2xs font-semibold uppercase tracking-wider text-tertiary">
+                <h3 className="text-sm font-semibold text-primary">
                   {t("runbooks.command")}
                 </h3>
                 {/*
@@ -250,7 +254,8 @@ export function RunbooksDialog({ onClose }: { onClose: () => void }): ReactNode 
               {result.ok ? (
                 <pre
                   dir="ltr"
-                  className="mono max-h-56 overflow-auto whitespace-pre-wrap rounded-md border border-subtle bg-inset p-3 text-2xs text-primary [overflow-wrap:anywhere]"
+                  tabIndex={0}
+                  className="mono max-h-56 overflow-auto whitespace-pre-wrap rounded-md border border-subtle bg-inset p-3 text-xs leading-relaxed text-primary [overflow-wrap:anywhere]"
                 >
                   {result.command}
                 </pre>

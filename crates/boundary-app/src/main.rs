@@ -491,7 +491,6 @@ impl App {
                             self.status = "Clipboard too large to share".into();
                         }
                     }
-                    Event::ReceivedFile(_) => {}
                     Event::Activity(line) => {
                         self.activity.push(line);
                         let excess = self.activity.len().saturating_sub(ACTIVITY_LINES);
@@ -970,7 +969,7 @@ impl App {
             ui.label("Waiting for the first screen");
             return;
         };
-        let size = texture.size_vec2();
+        let size = texture.resolution_vec2();
         let available = ui.available_size();
         let factor = (available.x / size.x)
             .min(available.y / size.y)

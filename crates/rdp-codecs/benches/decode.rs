@@ -180,6 +180,7 @@ fn bench_decode(c: &mut Criterion) {
         let mut scratch = planar::PlanarScratch::with_capacity(w as u16, h as u16);
         for (src, want_alpha, id) in [
             (encode::planar(&three, w, h, true), false, "planar"),
+            (encode::planar(&three, w, h, false), false, "planar_raw"),
             (encode::planar(&four, w, h, true), true, "planar_alpha"),
         ] {
             g.bench_function(BenchmarkId::new(id, label), |b| {

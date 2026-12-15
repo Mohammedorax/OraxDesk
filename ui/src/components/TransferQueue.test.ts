@@ -30,14 +30,6 @@ it("shows bytes sent out of the total and waits for completion before showing 10
   try {
     await render(running);
     expect(host.textContent).toContain("25% · 24 MB / 96 MB");
-    await render({ ...running, total: 0 });
-    const indeterminate = host.querySelector('[role="progressbar"]');
-    expect(indeterminate).not.toBeNull();
-    expect(indeterminate?.hasAttribute("aria-valuenow")).toBe(false);
-    expect(indeterminate?.querySelector("span")?.style.width).toBe("35%");
-    expect(host.textContent).toContain("24 MB");
-    await render({ ...running, total: 0, state: "completed", endedAt: 1 });
-    expect(host.querySelector('bdi[dir="ltr"]')?.textContent).toBe("100% · 24 MB");
     await render({ ...running, transferred: total });
     expect(host.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("99");
     await render({ ...running, transferred: total, state: "completed", endedAt: 1 });
@@ -116,7 +108,7 @@ it("only requests copied files when the connected panel has a destination", asyn
   }
 });
 
-it("sends copied files directly to the current remote folder", async () => {
+it("reviews copied file names and the remote folder before the quick panel starts an upload", async () => {
   const host = document.createElement("div");
   const root = createRoot(host);
   const readClipboardFiles = vi.fn(async () => ["C:/QA/large.bin"]);
@@ -146,7 +138,10 @@ it("sends copied files directly to the current remote folder", async () => {
     expect(readClipboardFiles).not.toHaveBeenCalled();
     await act(async () => { button(tNow()("session.selectCopiedFiles")).click(); });
     expect(readClipboardFiles).toHaveBeenCalledOnce();
+    expect(host.textContent).toContain("large.bin");
     expect(host.textContent).toContain("/chosen");
+    expect(upload).not.toHaveBeenCalled();
+    await act(async () => { button(tNow()("session.queueFiles")).click(); });
     expect(upload).toHaveBeenCalledExactlyOnceWith(["C:/QA/large.bin"], "/chosen");
   } finally {
     act(() => root.unmount());

@@ -28,13 +28,14 @@
 export const MSG_FRAMEBUFFER = 1;
 export const MSG_CURSOR = 2;
 export const MSG_RGBA_HEADER = 5;
+// Ordered Boundary connection marker, followed by a little-endian u32.
+export const MSG_PICTURE_EPOCH = 6;
 
 export const enum RectFormat {
   Rgba = 0,
   Jpeg = 1,
   CopyRect = 2,
   H264 = 3,
-  Png = 4,
 }
 
 /** H.264 `flags`: drop this rect's decoder context. */
@@ -43,8 +44,6 @@ export const H264_RESET_CONTEXT = 1;
 export const H264_RESET_ALL_CONTEXTS = 2;
 
 export interface WireRect {
-  capturedMs?: number;
-  presentationToken?: number;
   x: number;
   y: number;
   w: number;
@@ -75,6 +74,8 @@ export interface FrameMessage {
   damageW: number;
   damageH: number;
   rects: WireRect[];
+  /** Complete IPC allocation retained while any rect is queued. */
+  byteLength?: number;
 }
 
 export interface CursorMessage {
@@ -94,13 +95,10 @@ const CURSOR_HEADER_LEN = 10;
 
 /** Large RGBA frames use an ordered descriptor and a separate pixel buffer. */
 export function bindDetachedRgba(header: ArrayBuffer, pixels: ArrayBuffer): FrameMessage | null {
-  if (header.byteLength < HEADER_LEN + RECT_HEADER_LEN) return null;
+  if (header.byteLength !== HEADER_LEN + RECT_HEADER_LEN) return null;
   const view = new DataView(header);
   if (view.getUint8(0) !== MSG_RGBA_HEADER || view.getUint16(2, true) !== 1 ||
       view.getUint8(20) !== RectFormat.Rgba) return null;
-  const flags=view.getUint8(1);
-  const suffix=(flags & 1 ? 8 : 0)+(flags & 2 ? 4 : 0);
-  if(header.byteLength !== HEADER_LEN+RECT_HEADER_LEN+suffix) return null;
   const w = view.getUint16(16, true);
   const h = view.getUint16(18, true);
   const expected = view.getUint32(22, true);
@@ -110,9 +108,8 @@ export function bindDetachedRgba(header: ArrayBuffer, pixels: ArrayBuffer): Fram
     damageY: view.getUint16(6, true),
     damageW: view.getUint16(8, true),
     damageH: view.getUint16(10, true),
+    byteLength: header.byteLength + pixels.byteLength,
     rects: [{
-      capturedMs: (flags & 1) !== 0 ? Number(view.getBigUint64(26, true)) : undefined,
-      presentationToken: flags & 2 ? view.getUint32(26+(flags & 1 ? 8 : 0),true) : undefined,
       x: view.getUint16(12, true), y: view.getUint16(14, true),
       w, h, format: RectFormat.Rgba, payload: new Uint8Array(pixels), srcX: 0, srcY: 0,
     }],
@@ -158,6 +155,7 @@ export function parseFrameMessage(buffer: ArrayBuffer): FrameMessage | null {
     damageY: dv.getUint16(6, true),
     damageW: dv.getUint16(8, true),
     damageH: dv.getUint16(10, true),
+    byteLength: buffer.byteLength,
     rects: [],
   };
   let off = HEADER_LEN;
@@ -227,11 +225,6 @@ export function parseFrameMessage(buffer: ArrayBuffer): FrameMessage | null {
       h264Key,
     });
     off += payloadLen;
-  }
-  const flags=dv.getUint8(1);
-  if (msg.rects.length) {
-    if (flags & 1 && off+8 <= buffer.byteLength) {msg.rects[0].capturedMs=Number(dv.getBigUint64(off,true));off+=8;}
-    if (flags & 2 && off+4 === buffer.byteLength) msg.rects[0].presentationToken=dv.getUint32(off,true);
   }
   return msg;
 }

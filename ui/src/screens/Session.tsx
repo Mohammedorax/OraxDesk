@@ -1,3 +1,4 @@
+import { supportTiming, clearSupportDial } from "../lib/supportTiming";
 /** Session window: WebGL2 canvas + floating toolbar + reconnect UX (PRD/05). */
 import {
   Component,
@@ -5,6 +6,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -14,7 +16,6 @@ import {
 import { WebGLRenderer } from "../render/WebGLRenderer";
 import { SessionInput } from "../render/input";
 import { KEY_COMBO } from "../render/keysyms";
-import { SmartKeyboard } from "../components/SmartKeyboard";
 import {
   useSession,
   readSessionParams,
@@ -24,9 +25,12 @@ import {
 import { useLivePreview } from "../hooks/useLivePreview";
 import { usePanePainted } from "../components/Pane";
 import { useAgentActivity } from "../state/AgentActivityContext";
-import { useT } from "../lib/i18n";
+import { useLang, useT } from "../lib/i18n";
 import { SessionStatusDetails, SessionToolbar } from "../components/SessionToolbar";
-import { sessionReport } from "../lib/sessionReport";
+import { useDiagnosticsPreview } from "../components/DiagnosticsPreview";
+import { SessionClock } from "../components/SessionClock";
+import { supportHealth } from "../lib/supportHealth";
+import { protocolShortName } from "../lib/types";
 import { useLocalOffline } from "../hooks/useLocalOffline";
 import { CertPrompt } from "../components/CertPrompt";
 import { CredentialPrompt } from "../components/CredentialPrompt";
@@ -297,6 +301,17 @@ function SessionView({
 }: SessionProps): ReactNode {
   const t = useT();
   const params = useMemo(() => paramsProp ?? readSessionParams(), [paramsProp]);
+  const lang = useLang();
+  // Viewer mount to first submitted WebGL picture. Includes time spent in
+  // approval or in a hidden tab. This is neither RTT nor input-to-photon.
+  const [dial] = useState(() => params.protocol === "boundary" ? supportTiming(params.address) : undefined);
+  const dialStart = dial?.start;
+  useEffect(() => {
+    if (dial && params.address) clearSupportDial(params.address, dial);
+  }, [dial, params.address]);
+  const [viewerStart] = useState(() => performance.now());
+  const [firstDrawMs, setFirstDrawMs] = useState<number | null>(null);
+  const [waitingForPicture, setWaitingForPicture] = useState(false);
   const isBoundary = params.protocol === "boundary";
   /**
    * Two questions that used to be one, and are not the same once a tab can be
@@ -313,8 +328,6 @@ function SessionView({
    */
   const painted = !embedded || onScreenProp;
   const owns = !embedded || focusedProp;
-  const ownsKeyboardRef = useRef(owns);
-  ownsKeyboardRef.current = owns;
 
   /**
    * The pane's box, pinned to its numbers rather than to the object carrying
@@ -392,8 +405,6 @@ function SessionView({
   const [alwaysRefresh, setAlwaysRefresh] = useState(stored.alwaysRefresh);
   const [recallSignal, setRecallSignal] = useState(0);
   const [connectionInfoOpen, setConnectionInfoOpen] = useState(false);
-  const [smartKeyboardOpen, setSmartKeyboardOpen] = useState(false);
-  const [docking, setDocking] = useState(false);
   /**
    * The invitation form, open over a session whose code is spent.
    *
@@ -465,9 +476,6 @@ function SessionView({
   const [scrimFading, setScrimFading] = useState(false);
   const [filesOpen, setFilesOpen] = useState(false);
   const [quickFilesOpen, setQuickFilesOpen] = useState(false);
-  const [pendingUploads, setPendingUploads] = useState<string[]>([]);
-  const queueClipboardFiles = useRef<() => Promise<boolean>>(async () => false);
-  const filesConnection = useRef<Promise<void> | null>(null);
   const [endAction, setEndAction] = useState<((keepCheckpoints?: boolean) => void) | null>(null);
   const guardEndRef = useRef((action: () => void) => action());
   const [audioMuted, setAudioMuted] = useState(false);
@@ -500,12 +508,48 @@ function SessionView({
   useEffect(() => () => {
     presentationVisible.current = undefined;
   }, []);
+  const attemptStart = useRef(dialStart ?? viewerStart);
+  const [continuation, setContinuation] = useState(false);
+  const attempt = useRef(0);
+  const [rendererEpoch, setRendererEpoch] = useState(0);
+  const [displayError, setDisplayError] = useState(false);
+  const controlReady = useRef(false);
+  const pictureReady = useRef(false);
+  const [sessionReadyMs, setSessionReadyMs] = useState<number | null>(null);
+  const armPicture = useCallback((renderer: WebGLRenderer) => {
+    const current = attempt.current;
+    renderer.onFirstPictureDrawn = () => {
+      if (current !== attempt.current || rendererRef.current !== renderer) return;
+      pictureReady.current = true;
+      setFirstDrawMs(Math.round(performance.now() - attemptStart.current));
+    };
+  }, []);
+  const resetPicture = useCallback(() => {
+    if (!isBoundary) return;
+    if (pictureReady.current) {
+      attemptStart.current = performance.now();
+      setContinuation(true);
+    }
+    attempt.current++;
+    controlReady.current = false;
+    pictureReady.current = false;
+    inputRef.current?.setViewOnly(true);
+    setFirstDrawMs(null);
+    setSessionReadyMs(null);
+    setWaitingForPicture(false);
+    const renderer = rendererRef.current;
+    if (renderer) {
+      renderer.beginPictureAttempt();
+      armPicture(renderer);
+    }
+  }, [isBoundary, armPicture]);
   const panePainted = usePanePainted();
   const panePaintedRef = useRef(panePainted);
   panePaintedRef.current = panePainted;
 
   const bridge = useMemo(
     (): SessionBridge => ({
+      onTransportReset: resetPicture,
       onFrame: (msg) => {
         const painted = panePaintedRef.current && !document.hidden;
         const now = performance.now();
@@ -516,6 +560,11 @@ function SessionView({
         gate.lastApplied = now;
         frameCountRef.current += 1;
         rendererRef.current?.applyFrame(msg);
+      },
+      onBoundaryVideo: async (rect) => {
+        const ok = await rendererRef.current?.applyBoundaryVideo(rect);
+        if (ok) frameCountRef.current += 1;
+        return ok === true;
       },
       onDesktopResize: (w, h) => {
         rendererRef.current?.setRemoteSize(w, h);
@@ -528,7 +577,7 @@ function SessionView({
       // cursor renderer here never receives msg_type 3.
       onPty: () => undefined,
     }),
-    [],
+    [resetPicture],
   );
 
   const session = useSession(params, bridge, frame, audioMuted);
@@ -536,6 +585,20 @@ function SessionView({
   const sessionTitle = isBoundary ? params.name : session.desktopName;
   const localOffline = useLocalOffline();
   const connected = session.state.state === "connected";
+  useEffect(() => {
+    if (connected && dialStart !== undefined) {
+      const elapsed = Math.round(performance.now() - attemptStart.current);
+      setSessionReadyMs(previous => previous ?? elapsed);
+    }
+  }, [connected, dialStart]);
+  useEffect(() => {
+    if (!connected || firstDrawMs !== null) {
+      setWaitingForPicture(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setWaitingForPicture(true), isBoundary ? 5000 : 500);
+    return () => window.clearTimeout(timer);
+  }, [connected, firstDrawMs, isBoundary]);
   const networkWeak = connected && session.connectionQuality?.weak === true;
   const screenDeliverySlow = session.connectionQuality?.sample.screenSlow === true;
   const warning = localOffline && connected ? "offline" : networkWeak ? "weak" : null;
@@ -585,6 +648,8 @@ function SessionView({
   }, [connected, panePainted, session.setPresentationVisible]);
   const viewOnly = requestedViewOnly || session.boundaryControl === false;
   viewOnlyRef.current = viewOnly;
+  const canControl = connected && !viewOnly && owns && !displayError &&
+    (!isBoundary || (session.boundaryControl === true && firstDrawMs !== null && painted));
   const sessionRef = useRef(session);
   sessionRef.current = session;
 
@@ -614,17 +679,42 @@ function SessionView({
     let renderer: WebGLRenderer;
     try {
       renderer = new WebGLRenderer(canvas);
-      renderer.onPresented = session.acknowledgeFrame;
     } catch (err) {
       console.error(err);
+      setDisplayError(true);
       return;
     }
+    setDisplayError(false);
     rendererRef.current = renderer;
+    armPicture(renderer);
+    const lost = (event: Event) => {
+      event.preventDefault();
+      resetPicture();
+      renderer.stop();
+      setDisplayError(true);
+      setViewReady(false);
+    };
+    const restore = () => setRendererEpoch(epoch => epoch + 1);
+    canvas.addEventListener("webglcontextlost", lost);
+    canvas.addEventListener("webglcontextrestored", restore);
+    if (rendererEpoch > 0) {
+      if (remoteSize) renderer.setRemoteSize(remoteSize.w, remoteSize.h);
+      sessionRef.current.refreshScreen();
+    }
+    renderer.onResyncRequired = () => sessionRef.current.refreshScreen();
+    renderer.onH264ReferenceLoss = () => sessionRef.current.reconnectNow();
     // The pointer preference was read before this renderer existed; see the
     // effect that owns `showRemoteCursorRef`.
     renderer.setCursorVisible(showRemoteCursorRef.current);
-    // Boundary updates are acknowledged after drawing. Hidden views acknowledge
-    // texture uploads, keeping their cached picture and previews current.
+    // Deliberately NOT acking frames back to the shell any more.
+    //
+    // There was a credit scheme here: the shell held frames until the webview
+    // said it had applied one. Measured against a real server it was worse
+    // than no flow control at all, and the ack itself was a full IPC round
+    // trip per frame, competing with the user's own pointer and key events for
+    // the same transport. Staleness is bounded inside the renderer instead,
+    // where the work actually happens and where shedding cannot ask the server
+    // for more data.
     renderer.start();
 
     const input = new SessionInput(canvas, {
@@ -633,7 +723,9 @@ function SessionView({
       // arrow here type-checks silently and quietly drops it, which leaves
       // pointer motion back on the strictly ordered path where a backlog of
       // stale positions builds up behind a slow IPC round trip.
-      send: (pkt, coalesceKey) => sessionRef.current.sendInput(pkt, coalesceKey),
+      send: (pkt, coalesceKey) => {
+        if (!isBoundary || controlReady.current) sessionRef.current.sendInput(pkt, coalesceKey);
+      },
       releaseAllKeys: () => sessionRef.current.releaseAllKeys(),
       // A forwarded Cmd/Ctrl+V pushes the CURRENT local clipboard first, so
       // clipboard-mode dictation (write transcript, synthesize paste) pastes
@@ -641,12 +733,7 @@ function SessionView({
       // both the master sync switch and its own preference: with either off,
       // nothing leaves this machine implicitly.
       onForwardedPaste: async () => {
-        if (isBoundary) {
-          // A copied file can have a text representation as well. Detect
-          // actual file entries before sending text or the paste shortcut.
-          if (sessionRef.current.boundaryFiles && await queueClipboardFiles.current()) return false;
-          if (!sessionRef.current.boundaryClipboard) return true;
-        }
+        if (isBoundary && !sessionRef.current.boundaryClipboard) return true;
         if (
           !readBoolPref(PREF_CLIPBOARD_AUTO, true) ||
           !readBoolPref(PREF_CLIPBOARD_ON_PASTE, true)
@@ -656,18 +743,12 @@ function SessionView({
         // An explicit paste must never be deduped away.
         const outcome = await pushClipboardRef.current(true);
         if (outcome === "unreadable") {
-          if (isBoundary && sessionRef.current.boundaryFiles) {
-            push("info", t("session.clipboardFileHint"), {
-              label: t("session.fileTransfer"),
-              run: () => setFilesOpen(true),
-            });
-          } else {
-            push("warning", t("session.clipboardUnreadable"));
-          }
+          push("warning", t(isBoundary && sessionRef.current.boundaryFiles
+            ? "session.clipboardFileHint"
+            : "session.clipboardUnreadable"));
         }
         return outcome === "sent" || outcome === "unchanged";
       },
-      onLocalFilePaste: () => { void queueClipboardFiles.current(); },
       onPasteSyncTimeout: () => push("warning", t("session.clipboardSendFailed")),
       onAppHotkey: (e) => {
         // Something has already acted on this. Claim it anyway rather than
@@ -696,6 +777,7 @@ function SessionView({
         renderer.setZoom(z);
       },
     });
+    if (isBoundary) input.setViewOnly(true);
     inputRef.current = input;
     // Attaching is NOT done here: `SessionInput` listens on `window` in the
     // capture phase, so with several tabs mounted the background ones would
@@ -765,13 +847,15 @@ function SessionView({
       mq?.removeEventListener("change", onDprChange);
       window.clearTimeout(resizeTimer);
       input.detach();
+      canvas.removeEventListener("webglcontextlost", lost);
+      canvas.removeEventListener("webglcontextrestored", restore);
       renderer.dispose();
       rendererRef.current = null;
       inputRef.current = null;
       setViewReady(false);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [rendererEpoch]);
 
   const modeRef = useRef(scalingMode);
   modeRef.current = scalingMode;
@@ -819,10 +903,13 @@ function SessionView({
 
   // ------------------------------------------------------- derived wiring
 
-  useEffect(() => {
-    inputRef.current?.setViewOnly(viewOnly);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [viewOnly]);
+  useLayoutEffect(() => {
+    // A lost transport must also release locally held keys, mouse buttons
+    // and any buffered paste, without changing the user's control mode.
+    const enabled = canControl && viewReady && (!isBoundary || pictureReady.current);
+    controlReady.current = enabled;
+    inputRef.current?.setViewOnly(!enabled);
+  }, [canControl, viewReady, isBoundary]);
   // The core is told only what the person chose. Whether a Boundary computer
   // allows control is that computer's to enforce, and pushing this window's
   // guess about it down left the session view only when the guess was stale.
@@ -833,7 +920,7 @@ function SessionView({
 
   useEffect(() => {
     inputRef.current?.setPassthrough(passthrough);
-  }, [passthrough]);
+  }, [passthrough, rendererEpoch]);
 
   // Preferences ▸ Input (localStorage-backed, no live cross-window push, same
   // as the clipboard prefs below): read them fresh on mount and whenever the
@@ -931,8 +1018,8 @@ function SessionView({
   useEffect(() => {
     const sid = params.sessionId;
     if (!sid) return;
-    if (session.state.state === "disconnected") void captureStop(sid);
-  }, [session.state.state, params.sessionId, owns]);
+    if (session.state.state === "disconnected" || (isBoundary && !canControl && owns)) void captureStop(sid);
+  }, [session.state.state, params.sessionId, owns, isBoundary, canControl]);
 
   // …and on unmount, belt-and-braces alongside the shell's window hooks.
   useEffect(() => {
@@ -963,7 +1050,7 @@ function SessionView({
       void captureStop(sid).then(setCapture);
     } else if (captureSuspended.current) {
       captureSuspended.current = false;
-      if (passthroughRef.current) void captureStart(sid).then(setCapture);
+      if (passthroughRef.current && controlReady.current) void captureStart(sid).then(setCapture);
     }
   }, [embedded, owns, params.sessionId]);
 
@@ -976,6 +1063,7 @@ function SessionView({
         void captureStop(sid).then(setCapture);
         return;
       }
+      if (!controlReady.current) return;
       void captureStart(sid).then((status) => {
         setCapture(status);
         // Only explain on first refusal, the OS prompt itself comes later,
@@ -998,11 +1086,11 @@ function SessionView({
       r.setScalingMode(scalingMode === "custom" ? "custom" : scalingMode);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scalingMode]);
+  }, [scalingMode, rendererEpoch]);
 
   useEffect(() => {
     rendererRef.current?.setZoom(zoom);
-  }, [zoom]);
+  }, [zoom, rendererEpoch]);
 
   /**
    * Seam detection: when the server sends no layout, look for the column
@@ -1122,7 +1210,7 @@ function SessionView({
         // reapply-on-connect effect arms the grab. When it is not, arm here,
         // quietly, the way that effect would have.
         const sid = params.sessionId;
-        if (connectedRef.current && sid) void captureStart(sid).then(setCapture);
+        if (connectedRef.current && sid && controlReady.current) void captureStart(sid).then(setCapture);
       },
     );
     return () => {
@@ -1298,8 +1386,8 @@ function SessionView({
     // for pass-through, not something to raise on its own on every connect.
     // A refusal leaves the badge and the menu showing what really happened.
     const sid = params.sessionId;
-    if (want.passthrough && sid) void captureStart(sid).then(setCapture);
-  }, [session.state.state, params.sessionId, owns]);
+    if (want.passthrough && sid && canControl) void captureStart(sid).then(setCapture);
+  }, [session.state.state, params.sessionId, owns, canControl]);
 
   // Window title: name + resolution. A tab does not own the window title,
   // the shell sets it from whichever tab is in front.
@@ -1330,16 +1418,23 @@ function SessionView({
   useEffect(() => {
     if (session.state.state === "reconnecting") {
       wasReconnecting.current = true;
-    } else if (session.state.state === "connected" && wasReconnecting.current) {
+    } else if (session.state.state === "disconnected") {
+      wasReconnecting.current = false;
+    } else if (session.state.state === "connected" && wasReconnecting.current && (!isBoundary || firstDrawMs !== null)) {
       wasReconnecting.current = false;
       // fade the scrim out over 150ms, then a brief confirmation toast
-      setScrimFading(true);
-      window.setTimeout(() => setScrimFading(false), 180);
+      if (!isBoundary) setScrimFading(true);
       push("success", t("session.reconnected"));
       session.refreshScreen();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session.state]);
+  }, [session.state, firstDrawMs, isBoundary]);
+
+  useEffect(() => {
+    if (!scrimFading) return;
+    const timer = window.setTimeout(() => setScrimFading(false), 180);
+    return () => window.clearTimeout(timer);
+  }, [scrimFading]);
 
   /**
    * One-time-per-host advisory when the session negotiated a legacy security
@@ -1437,16 +1532,22 @@ function SessionView({
   const warnedAboutClipboardSize = useRef(false);
   const pushClipboard = useCallback(
     async (force: boolean): Promise<"sent" | "unchanged" | "unreadable" | "failed"> => {
-      if (!ownsKeyboardRef.current || sessionRef.current.state.state !== "connected") return "failed";
-      if (isBoundary && !sessionRef.current.boundaryClipboard) {
+      const generation = attempt.current;
+      if (isBoundary && (!pictureReady.current || !session.boundaryClipboard)) {
         warnedAboutClipboardSize.current = false;
         if (force) push("warning", t("session.clipboardNeedsPermission"));
         return force ? "failed" : "unchanged";
       }
       const text = await readClipboard();
-      if (!ownsKeyboardRef.current || sessionRef.current.state.state !== "connected"
-        || (isBoundary && !sessionRef.current.boundaryClipboard)) return "failed";
-      if (text === null || text.length === 0) return force ? "unreadable" : "unchanged";
+      if (isBoundary && (generation !== attempt.current || !pictureReady.current ||
+        !sessionRef.current.boundaryClipboard)) return "failed";
+      if (text === null) return "unreadable";
+      if (force && text.length === 0) {
+        push("warning", t(isBoundary && session.boundaryFiles
+          ? "session.clipboardFileHint"
+          : "session.clipboardNoText"));
+        return "failed";
+      }
       if (isBoundary && (text.length > 8192
         || new TextEncoder().encode(JSON.stringify({ Clipboard: text })).length > 8192)) {
         if (force || !warnedAboutClipboardSize.current) push("warning", t("session.clipboardTooLong"));
@@ -1502,10 +1603,10 @@ function SessionView({
     if (clipboardReady) clipboardEcho.connected();
   }, [clipboardReady, clipboardEcho]);
   useEffect(() => {
-    if (!clipboardReady || !owns || (isBoundary && !session.boundaryClipboard)) return;
+    if (!clipboardReady || !owns || isBoundary) return;
     const sync = (): void => {
       if (!readBoolPref(PREF_CLIPBOARD_AUTO, true)) return;
-      if (!document.hasFocus() || !readBoolPref(PREF_CLIPBOARD_ON_FOCUS, true)) return;
+      if (!readBoolPref(PREF_CLIPBOARD_ON_FOCUS, true)) return;
       void pushClipboardRef.current(false);
     };
     // Connecting, or switching to this tab, counts as arriving: whatever was
@@ -1513,7 +1614,7 @@ function SessionView({
     sync();
     window.addEventListener("focus", sync);
     return () => window.removeEventListener("focus", sync);
-  }, [clipboardReady, owns, isBoundary, session.boundaryClipboard]);
+  }, [clipboardReady, owns, isBoundary]);
 
   // The library can delete the machine under a live session. The window keeps
   // running (it captured the address at connect time), but the person must
@@ -1716,7 +1817,7 @@ function SessionView({
     ? session.state.state === "connected" && session.boundaryFiles
     : sshAvailable;
   const files = useFiles(params.sessionId ?? "", filesAvailable === true, isBoundary, params.profileId ?? null);
-  const endingTransfers = endAction && isBoundary
+  const endingTransfers = endAction && isBoundary && params.profileId
     ? files.transfers.filter((row) => row.state === "queued" || row.state === "running" || row.state === "interrupted")
     : [];
   const endingRecovery = endingTransfers.length ? files.recoveryStatus(endingTransfers) : null;
@@ -1731,7 +1832,7 @@ function SessionView({
         void transfers.disconnect(keepCheckpoints).finally(action);
       } else action();
     };
-    if (files.active.length || files.hasPendingRequest() || reconnectFileQueue) setEndAction(() => finish);
+    if (files.active.length || files.hasPendingRequest() || (params.profileId && reconnectFileQueue)) setEndAction(() => finish);
     else finish();
   };
 
@@ -1758,12 +1859,11 @@ function SessionView({
   }, []);
 
   /** Open the sidecar on demand; safe to call repeatedly. */
-  const ensureFilesConnected = useCallback((): Promise<void> | undefined => {
+  const ensureFilesConnected = useCallback((): void => {
     const api = filesRef.current;
     if (!filesAvailable || !params.address) return;
-    if (filesConnection.current) return filesConnection.current;
     if (api.conn.state !== "idle" && api.conn.state !== "error") return;
-    const connection = api.connect({
+    void api.connect({
       host: params.address,
       port: 22,
       // Empty means "the same user as here"; Rust fills it in and loads any
@@ -1771,11 +1871,7 @@ function SessionView({
       username: "",
       auth: "stored",
       profileId: params.profileId,
-    }).finally(() => {
-      if (filesConnection.current === connection) filesConnection.current = null;
     });
-    filesConnection.current = connection;
-    return connection;
   }, [filesAvailable, params.address, params.profileId]);
 
   useEffect(() => {
@@ -1787,41 +1883,10 @@ function SessionView({
       } else if (filesRef.current.conn.state !== "idle") {
         filesRef.current.suspend();
       }
-    } else if (filesOpen || quickFilesOpen || reconnectFileQueue || pendingUploads.length > 0) {
+    } else if (filesOpen || quickFilesOpen || reconnectFileQueue) {
       ensureFilesConnected();
     }
-  }, [isBoundary, filesAvailable, filesOpen, quickFilesOpen, ensureFilesConnected,
-    session.state.state, reconnectFileQueue, pendingUploads.length]);
-
-  queueClipboardFiles.current = async () => {
-    if (!ownsKeyboardRef.current || sessionRef.current.state.state !== "connected" || !filesAvailable) return false;
-    await ensureFilesConnected();
-    if (!ownsKeyboardRef.current || sessionRef.current.state.state !== "connected"
-      || !sessionRef.current.boundaryFiles) return false;
-    const paths = await filesRef.current.readClipboardFiles();
-    if (!paths?.length || !ownsKeyboardRef.current || sessionRef.current.state.state !== "connected"
-      || !sessionRef.current.boundaryFiles) return false;
-    setPendingUploads((queued) => [...queued, ...paths]);
-    setQuickFilesOpen(true);
-    return true;
-  };
-
-  useEffect(() => {
-    if (!pendingUploads.length) return;
-    if (!filesAvailable || session.state.state !== "connected") {
-      setPendingUploads([]);
-      return;
-    }
-    if (files.conn.state !== "connected") return;
-    const destination = files.remote.path || files.conn.home;
-    if (!destination) return;
-    setPendingUploads([]);
-    void filesRef.current.upload(pendingUploads, destination).then((queued) => {
-      setQuickFilesOpen(true);
-      if (queued) push("info", t("session.sendingFiles", { count: pendingUploads.length, target: destination }));
-      else push("warning", t("session.fileQueueFailed"));
-    });
-  }, [pendingUploads, filesAvailable, session.state.state, files.conn, files.remote.path, push, t]);
+  }, [isBoundary, filesAvailable, filesOpen, quickFilesOpen, ensureFilesConnected, session.state.state, reconnectFileQueue]);
 
   /**
    * Same host, same "same user as here" stored credential as the file
@@ -1890,8 +1955,11 @@ function SessionView({
               setDropCount(null);
               const paths = payload.paths ?? [];
               if (paths.length === 0) return;
-              setPendingUploads((queued) => [...queued, ...paths]);
-              setQuickFilesOpen(true);
+              const target = dropDir();
+              void filesRef.current.upload(paths, target).then((queued) => {
+                if (queued) push("info", t("session.sendingFiles", { count: paths.length, target }));
+                else setQuickFilesOpen(true);
+              });
               break;
             }
             default:
@@ -1909,7 +1977,7 @@ function SessionView({
       cancelled = true;
       unlisten?.();
     };
-  }, [filesAvailable, owns, ensureFilesConnected]);
+  }, [filesAvailable, owns, ensureFilesConnected, dropDir, push]);
 
   // ------------------------------------------------------------- actions
 
@@ -2082,14 +2150,9 @@ function SessionView({
   const clipboardSend = useCallback(async (): Promise<void> => {
     const outcome = await pushClipboard(true);
     if (outcome === "unreadable") {
-      if (isBoundary && session.boundaryFiles) {
-        push("info", t("session.clipboardFileHint"), {
-          label: t("session.fileTransfer"),
-          run: () => setFilesOpen(true),
-        });
-      } else {
-        push("warning", t("session.clipboardUnreadable"));
-      }
+      push("warning", t(isBoundary && session.boundaryFiles
+        ? "session.clipboardFileHint"
+        : "session.clipboardUnreadable"));
       return;
     }
     if (outcome === "sent") push("success", t("session.clipboardSent"));
@@ -2354,26 +2417,17 @@ function SessionView({
   // ------------------------------------------------------------- render
 
   const st = session.state;
-  const lastMeasurements = useRef({
-    quality: session.connectionQuality,
-    stats: session.stats,
-    size: remoteSize,
-  });
-  useEffect(() => {
-    if (connected) {
-      lastMeasurements.current = { quality: session.connectionQuality, stats: session.stats, size: remoteSize };
-    }
-  }, [connected, session.connectionQuality, session.stats, remoteSize]);
-
-  const copyDiagnostics = (): void => {
-    const measurements = connected
-      ? { quality: session.connectionQuality, stats: session.stats, size: remoteSize }
-      : lastMeasurements.current;
-    void writeClipboard(sessionReport({
-      ...measurements, protocol: params.protocol, state: st, localOffline,
-      firstFrameMs: session.firstFrameMs, recoveryFrameMs: session.recoveryFrameMs,
-    })).then((copied) => push(copied ? "success" : "warning",
-      t(copied ? "session.diagnosticsCopied" : "session.diagnosticsCopyFailed")));
+  const diagnostics = useDiagnosticsPreview();
+  const currentData = connected && !localOffline;
+  const health = supportHealth(st, localOffline, session.stats, session.connectionQuality);
+  const reviewDiagnostics = (): void => {
+    setConnectionInfoOpen(false);
+    diagnostics.review({
+      quality: currentData ? session.connectionQuality : null,
+      stats: currentData ? session.stats : null,
+      size: currentData ? remoteSize : null,
+      protocol: params.protocol, state: st, localOffline, sessionId: params.sessionId,
+    });
   };
 
   // Escape dismisses a terminal session window.
@@ -2384,7 +2438,7 @@ function SessionView({
   // left to send it to once the session is over.
   const terminal = st.state === "disconnected";
   useEffect(() => {
-    if (!terminal || !owns) return;
+    if (!terminal || !owns || diagnostics.reviewing || connectionInfoOpen) return;
     const onKey = (e: KeyboardEvent): void => {
       if (e.key !== "Escape") return;
       e.preventDefault();
@@ -2393,9 +2447,10 @@ function SessionView({
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [terminal, owns, dismiss]);
+  }, [terminal, owns, dismiss, diagnostics.reviewing, connectionInfoOpen]);
 
-  const showConnecting =
+  const openingPicture = isBoundary && connected && firstDrawMs === null;
+  const showConnecting = openingPicture ||
     st.state === "resolving" || st.state === "connecting" ||
     st.state === "authenticating" || st.state === "negotiating" || st.state === "idle";
 
@@ -2409,6 +2464,10 @@ function SessionView({
           settings.localCursor === "off" && "local-cursor-hidden",
         )}
         tabIndex={0}
+        data-lookup-ms={dial && !continuation ? Math.round(dial.resolved - dial.start) : undefined}
+        data-confirm-ms={sessionReadyMs ?? undefined}
+        data-first-draw-ms={firstDrawMs ?? undefined}
+        aria-description={firstDrawMs === null ? undefined : (lang === "ar" ? "أول صورة " : "First draw ") + firstDrawMs + " ms"}
         aria-label={t("session.remoteDesktopAria", { name: sessionTitle })}
       />
 
@@ -2429,12 +2488,14 @@ function SessionView({
           frame={frame}
           onSplit={onSplit}
           desktopName={sessionTitle}
+          awaitingPicture={openingPicture}
+          connectedSince={openingPicture ? null : session.connectedSince}
           protocol={params.protocol}
           state={st}
           stats={session.stats}
           connectionQuality={session.connectionQuality}
           localOffline={localOffline}
-          connectionInfoOpen={connectionInfoOpen}
+          connectionInfoOpen={connectionInfoOpen || diagnostics.reviewing}
           onConnectionInfo={() => setConnectionInfoOpen(true)}
           scalingMode={scalingMode}
           zoom={zoom}
@@ -2469,15 +2530,6 @@ function SessionView({
           onPassthrough={togglePassthrough}
           onCapturePermission={() => setShowCaptureHelp(true)}
           onSendCombo={sendCombo}
-          onSmartKeyboard={() => setSmartKeyboardOpen(true)}
-          onDock={!embedded && inTauri() ? () => {
-            if (docking) return;
-            setDocking(true);
-            void mustInvoke("undock_session", { sessionId: params.sessionId, title: sessionTitle })
-              .catch(() => push("warning", t("session.dockTabFailed")))
-              .finally(() => setDocking(false));
-          } : undefined}
-          docking={docking}
           onClipboardSend={() => void clipboardSend()}
           clipboardAvailable={!isBoundary || session.boundaryClipboard}
           boundaryFiles={isBoundary}
@@ -2517,30 +2569,71 @@ function SessionView({
           Info: with the bar hidden the latency reading has nowhere else to
           live, and it is the first thing anyone asks for when a session feels
           slow. */}
-      {connectionInfoOpen ? (
-        <Dialog title={t("session.connectionInfo")} onClose={() => setConnectionInfoOpen(false)} width={360}>
-          <div className="p-4">
+      {diagnostics.preview}
+      {connectionInfoOpen && !diagnostics.reviewing ? (
+        <Dialog title={t("session.connectionInfo")} onClose={() => setConnectionInfoOpen(false)} width={480}>
+          <div className="session-copy session-summary flex flex-wrap items-center gap-2 rounded-md bg-inset px-3 py-2 text-sm">
+            <bdi className="font-semibold text-accent">{protocolShortName(params.protocol, t)}</bdi>
+            <span>{openingPicture ? t("overlay.firstPicture") : connected ? t("ssh.connected") : t(`session.health.${health}`)}</span>
+            <span className="ms-auto text-secondary"><SessionClock since={session.connectedSince} /></span>
+          </div>
+          <dl className="my-3 grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs">
+            {connected && <>
+              <dt className="text-secondary">{t("session.responsiveness")}</dt>
+              <dd className="font-medium text-primary">{t(`session.health.${health}`)}</dd>
+              {dial && !continuation && <>
+                <dt className="text-secondary">{lang === "ar" ? "العثور على الجهاز" : "Number lookup"}</dt>
+                <dd className="tabular-nums"><bdi>{Math.round(dial.resolved - dial.start)} ms</bdi></dd>
+              </>}
+              {sessionReadyMs !== null && !continuation && <>
+                <dt className="text-secondary">{lang === "ar" ? "من الطلب إلى تأكيد الجلسة" : "Request to session confirmation"}</dt>
+                <dd className="tabular-nums"><bdi>{sessionReadyMs} ms</bdi></dd>
+              </>}
+              {firstDrawMs !== null && <>
+                <dt className="text-secondary">{continuation ? (lang === "ar" ? "زمن استعادة الصورة" : "Picture recovery") : dialStart !== undefined ? (lang === "ar" ? "من طلب الاتصال إلى أول صورة" : "Connect to first draw") : lang === "ar" ? "من فتح العارض إلى أول صورة" : "Viewer open to first draw"}</dt>
+                <dd className="tabular-nums"><bdi>{firstDrawMs} ms</bdi></dd>
+              </>}
+              <dt className="text-secondary">{t("session.access")}</dt>
+              <dd>{t(viewOnly ? "session.viewMode" : "session.controlMode")}</dd>
+              <dt className="text-secondary">{t("session.fileTransfer")}</dt>
+              <dd>{isBoundary ? t(session.boundaryFiles ? "session.allowed" : "session.blocked")
+                : files.conn.state === "connected" ? t("session.sftpActive")
+                : t(filesAvailable === null ? "session.checkingSsh"
+                  : filesAvailable ? "session.sftpReachable" : "session.sftpUnavailable")}</dd>
+              {isBoundary && <>
+                <dt className="text-secondary">{t("session.clipboardMode")}</dt>
+                <dd>{t(session.boundaryClipboard ? "session.allowed" : "session.blocked")}</dd>
+              </>}
+              {(!isBoundary || session.boundaryClipboard) && <>
+                <dt className="text-secondary">{t("session.clipboardAutoMode")}</dt>
+                <dd>{t(readBoolPref(PREF_CLIPBOARD_AUTO, true) ? "session.autoEnabled" : "session.blocked")}</dd>
+              </>}
+            </>}
+            {session.lastRecovery !== null && <>
+              <dt className="text-secondary">{t("session.lastRecovery")}</dt>
+              <dd><bdi>{new Date(session.lastRecovery).toLocaleTimeString()}</bdi></dd>
+            </>}
+          </dl>
+          {isBoundary && connected && (
+            <p className="mb-3 text-xs text-secondary">{t("session.permissionNote")}</p>
+          )}
+          <div className="border-t border-subtle pt-3">
             <SessionStatusDetails
-              stats={session.stats}
-              queueStats={rendererRef.current?.getQueueStats() ?? null}
-              connectionQuality={session.connectionQuality}
+              stats={currentData ? session.stats : null}
+              queueStats={currentData ? rendererRef.current?.getQueueStats() ?? null : null}
+              connectionQuality={currentData ? session.connectionQuality : null}
               localOffline={localOffline}
               desktopName={sessionTitle}
-              pictureSize={connected ? remoteSize : null}
+              pictureSize={currentData ? remoteSize : null}
             />
-            <div className="mt-4 flex flex-wrap justify-end gap-2">
-              <button type="button" className="btn-secondary" onClick={copyDiagnostics}>
-                {t("session.copyDiagnostics")}
-              </button>
-              <button
-                type="button"
-                data-autofocus
-                className="btn-primary"
-                onClick={() => setConnectionInfoOpen(false)}
-              >
-                {t("common.done")}
-              </button>
-            </div>
+          </div>
+          <div className="mt-4 flex flex-wrap justify-end gap-2">
+            <button type="button" className="btn-secondary" onClick={reviewDiagnostics}>
+              {t("session.diagnosticsPreview")}
+            </button>
+            <button type="button" data-autofocus className="btn-primary" onClick={() => setConnectionInfoOpen(false)}>
+              {t("common.done")}
+            </button>
           </div>
         </Dialog>
       ) : null}
@@ -2555,7 +2648,23 @@ function SessionView({
         </div>
       ) : null}
 
-      {showConnecting ? <ConnectingOverlay state={st} name={sessionTitle} /> : null}
+      {showConnecting && !displayError ? (
+        <ConnectingOverlay support={isBoundary} delayed={waitingForPicture}
+          recovering={isBoundary && continuation} onDetails={() => setConnectionInfoOpen(true)}
+          onRefresh={session.refreshScreen} state={st} name={sessionTitle}
+          onCancel={() => guardEndRef.current(dismiss)} />
+      ) : null}
+      {displayError && (
+        <div className="absolute inset-0 z-30 grid place-items-center bg-canvas" role="alert">
+          <div className="session-copy rounded-lg border border-subtle bg-surface p-5">
+            <p>{lang === "ar" ? "تعذّر عرض الشاشة. توقّف التحكم مؤقتًا." : "Display unavailable. Control paused."}</p>
+            <div className="mt-3 flex gap-2">
+              <button className="btn-primary" onClick={() => { setViewReady(false); setRendererEpoch(n => n + 1); }}>{lang === "ar" ? "استعادة العرض" : "Restore display"}</button>
+              <button className="btn-secondary" onClick={() => guardEndRef.current(dismiss)}>{t("support.cancel")}</button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {scrimFading && st.state === "connected" ? (
         <div className="scrim-out pointer-events-none absolute inset-0 z-20 bg-scrim" aria-hidden="true" />
@@ -2563,6 +2672,7 @@ function SessionView({
 
       {st.state === "reconnecting" ? (
         <ReconnectOverlay
+          picturePaused={isBoundary && continuation}
           name={sessionTitle}
           attempt={st.attempt}
           nextRetryMs={st.next_retry_ms}
@@ -2570,7 +2680,7 @@ function SessionView({
           symbol={st.symbol}
           onRetryNow={session.reconnectNow}
           onDisconnect={() => guardEndRef.current(session.disconnect)}
-          onCopyDiagnostics={copyDiagnostics}
+          onCopyDiagnostics={reviewDiagnostics}
         />
       ) : null}
 
@@ -2579,7 +2689,6 @@ function SessionView({
           name={sessionTitle}
           reason={st.reason}
           canRetry={st.can_retry}
-          established={session.established}
           symbol={st.symbol}
           profileId={params.profileId}
           onEditSecurity={
@@ -2602,7 +2711,7 @@ function SessionView({
           }}
           onNewInvitation={() => setReinviteOpen(true)}
           onClose={dismiss}
-          onCopyDiagnostics={copyDiagnostics}
+          onCopyDiagnostics={reviewDiagnostics}
         />
       ) : null}
 
@@ -2665,7 +2774,7 @@ function SessionView({
       {endAction && (
         <Dialog title={t("session.endTransferTitle")} width={440} danger onClose={() => setEndAction(null)}
           initialFocusSelector="#keep-file-session">
-          <p className="text-sm text-secondary">{t("session.endTransferHint")}</p>
+          <p className="session-copy text-sm text-secondary">{t("session.endTransferHint")}</p>
           {endingTransfers.length > 0 && (
             <ul tabIndex={0} className="mt-3 max-h-40 space-y-2 overflow-y-auto rounded-md border border-subtle p-2 text-xs"
               aria-label={t("session.endTransferRecovery")}>
@@ -2790,10 +2899,6 @@ function SessionView({
       ) : null}
 
       {/* One shelf per window: in tabbed view the library shell owns it. */}
-      {smartKeyboardOpen && connected && !viewOnly && (
-        <SmartKeyboard onClose={() => setSmartKeyboardOpen(false)}
-          onSend={(modifiers, key) => inputRef.current?.sendVirtualKey(modifiers, key)} />
-      )}
       {embedded ? null : <ToastShelf />}
     </div>
   );
@@ -2930,7 +3035,7 @@ function SessionErrorView({
         <p className="mono mt-3 max-h-24 overflow-auto rounded-md bg-inset p-2.5 text-xs text-tertiary">
           {error.message || String(error)}
         </p>
-        <div className="mt-4 flex justify-end gap-2.5">
+          <div className="mt-4 flex flex-wrap justify-end gap-2.5">
           <button
             type="button"
             className="btn-secondary"

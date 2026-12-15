@@ -61,7 +61,7 @@ pub fn magic_packet(mac: [u8; 6]) -> [u8; 102] {
 /// Sends to the limited broadcast `255.255.255.255`, the subnet-directed
 /// `broadcast` (if given), and the unicast `last_known_ip` (if given), on both
 /// UDP port 9 and 7. Individual send failures are tolerated; the call only
-/// errors if the socket cannot be created or the MAC is invalid.
+/// errors if setup fails, the MAC is invalid or no packet could be sent.
 pub async fn wake_on_lan(
     mac: &str,
     broadcast: Option<Ipv4Addr>,
@@ -73,16 +73,8 @@ pub async fn wake_on_lan(
     let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await?;
     socket.set_broadcast(true)?;
 
-    let mut targets: Vec<Ipv4Addr> = vec![Ipv4Addr::BROADCAST];
-    if let Some(b) = broadcast {
-        targets.push(b);
-    }
-    if let Some(ip) = last_known_ip {
-        targets.push(ip);
-    }
-
     let mut sent_any = false;
-    for ip in targets {
+    for ip in wake_targets(broadcast, last_known_ip) {
         for &port in &WOL_PORTS {
             let dst = SocketAddrV4::new(ip, port);
             match socket.send_to(&packet, dst).await {
@@ -101,6 +93,16 @@ pub async fn wake_on_lan(
     }
 }
 
+fn wake_targets(broadcast: Option<Ipv4Addr>, last_ip: Option<Ipv4Addr>) -> Vec<Ipv4Addr> {
+    let mut targets = vec![Ipv4Addr::BROADCAST];
+    for ip in [broadcast, last_ip].into_iter().flatten() {
+        if !ip.is_unspecified() && !targets.contains(&ip) {
+            targets.push(ip);
+        }
+    }
+    targets
+}
+
 /// Wake `target`'s host, then poll TCP until it answers or `timeout` elapses.
 ///
 /// Derives a `/24` subnet-directed broadcast and unicast last-known IP from the
@@ -117,25 +119,50 @@ pub async fn wake_and_wait(mac: &str, target: SocketAddr, timeout_total: Duratio
     wake_on_lan(mac, broadcast, last_ip).await?;
 
     let deadline = Instant::now() + timeout_total;
-    loop {
-        if let Ok(Ok(_stream)) = timeout(POLL_CONNECT_TIMEOUT, TcpStream::connect(target)).await {
+    let mut next_send = Instant::now() + POLL_INTERVAL;
+    let mut interval = Duration::from_millis(350);
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if let Ok(Ok(_stream)) = timeout(
+            POLL_CONNECT_TIMEOUT.min(remaining),
+            TcpStream::connect(target),
+        )
+        .await
+        {
             return Ok(true);
         }
-        if Instant::now() >= deadline {
-            return Ok(false);
+        // Probe early without sending a second broadcast immediately.
+        if Instant::now() >= next_send && Instant::now() < deadline {
+            let _ = tokio::time::timeout_at(deadline, wake_on_lan(mac, broadcast, last_ip)).await;
+            next_send = Instant::now() + POLL_INTERVAL;
         }
-        // Re-send periodically in case the first packet was missed.
-        let _ = wake_on_lan(mac, broadcast, last_ip).await;
-        tokio::time::sleep(POLL_INTERVAL).await;
-        if Instant::now() >= deadline {
-            return Ok(false);
-        }
+        tokio::time::sleep_until(deadline.min(Instant::now() + interval)).await;
+        interval = (interval * 2).min(POLL_INTERVAL);
     }
+    Ok(false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_and_unspecified_destinations_do_not_duplicate_packets() {
+        let broadcast = Ipv4Addr::BROADCAST;
+        let subnet = Ipv4Addr::new(192, 168, 1, 255);
+        assert_eq!(
+            wake_targets(Some(broadcast), Some(Ipv4Addr::UNSPECIFIED)),
+            vec![broadcast]
+        );
+        assert_eq!(
+            wake_targets(Some(subnet), Some(subnet)),
+            vec![broadcast, subnet]
+        );
+        assert_eq!(
+            wake_targets(Some(subnet), Some(Ipv4Addr::LOCALHOST)),
+            vec![broadcast, subnet, Ipv4Addr::LOCALHOST]
+        );
+    }
 
     #[test]
     fn parses_mac_colon() {

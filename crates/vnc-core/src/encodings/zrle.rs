@@ -21,6 +21,7 @@ pub(crate) async fn decode<R: AsyncRead + Unpin>(
     pf: &PixelFormat,
     map: Option<&ColourMap>,
     zlib: Option<&mut ZlibStream>, // Some = ZRLE, None = TRLE
+    scratch: &mut TileScratch,
 ) -> Result<RectPayload> {
     match zlib {
         Some(stream) => {
@@ -32,10 +33,10 @@ pub(crate) async fn decode<R: AsyncRead + Unpin>(
             let hint = rect.area() * cpixel_size(pf);
             let cap = hint + rect.area() / 1024 + 4096;
             let data = stream.decompress(&compressed, hint, cap, enc)?;
-            let mut cursor: &[u8] = &data;
-            decode_tiles(&mut cursor, rect, pf, map, enc).await
+            let mut cursor: &[u8] = data;
+            decode_tiles(&mut cursor, rect, pf, map, enc, scratch).await
         }
-        None => decode_tiles(reader, rect, pf, map, "trle").await,
+        None => decode_tiles(reader, rect, pf, map, "trle", scratch).await,
     }
 }
 
@@ -45,15 +46,11 @@ async fn decode_tiles<R: AsyncRead + Unpin>(
     pf: &PixelFormat,
     map: Option<&ColourMap>,
     enc: &'static str,
+    scratch: &mut TileScratch,
 ) -> Result<RectPayload> {
     let w = rect.width as usize;
     let h = rect.height as usize;
     let mut out = vec![0u8; w * h * 4];
-
-    // Scratch reused by every tile: the decoded tile, its palette and its raw
-    // wire payload. A 1080p ZRLE rect is ~510 tiles, so this removes ~1500
-    // allocate/free pairs per frame.
-    let mut scratch = TileScratch::default();
 
     let mut ty = 0usize;
     while ty < h {
@@ -61,7 +58,7 @@ async fn decode_tiles<R: AsyncRead + Unpin>(
         let mut tx = 0usize;
         while tx < w {
             let tw = (w - tx).min(64);
-            decode_tile(reader, pf, map, tw, th, enc, &mut scratch).await?;
+            decode_tile(reader, pf, map, tw, th, enc, &mut *scratch).await?;
             let tile = &scratch.tile[..tw * th * 4];
             for row in 0..th {
                 let src = row * tw * 4;
@@ -77,7 +74,7 @@ async fn decode_tiles<R: AsyncRead + Unpin>(
 
 /// Per-rect scratch buffers, grown once and then reused for every tile.
 #[derive(Default)]
-struct TileScratch {
+pub(crate) struct TileScratch {
     tile: Vec<u8>,
     palette: Vec<[u8; 4]>,
     wire: Vec<u8>,
@@ -363,6 +360,7 @@ mod tests {
             &pf(),
             None,
             Some(&mut stream),
+            &mut TileScratch::default(),
         )
         .await
         .unwrap();
@@ -394,6 +392,7 @@ mod tests {
             &pf(),
             None,
             Some(&mut stream),
+            &mut TileScratch::default(),
         )
         .await
         .unwrap();
@@ -426,6 +425,7 @@ mod tests {
             &pf(),
             None,
             Some(&mut stream),
+            &mut TileScratch::default(),
         )
         .await
         .unwrap();
@@ -453,7 +453,8 @@ mod tests {
             Rect::new(0, 0, 2, 1),
             &pf(),
             None,
-            Some(&mut stream)
+            Some(&mut stream),
+            &mut TileScratch::default()
         )
         .await
         .is_err());
@@ -560,6 +561,7 @@ mod tests {
             &pf(),
             None,
             Some(&mut stream),
+            &mut TileScratch::default(),
         )
         .await
         .unwrap();
@@ -574,9 +576,16 @@ mod tests {
         // TRLE: same tile stream, no zlib framing.
         let wire = [1u8, 40, 30, 20];
         let mut r: &[u8] = &wire;
-        let payload = decode(&mut r, Rect::new(0, 0, 3, 3), &pf(), None, None)
-            .await
-            .unwrap();
+        let payload = decode(
+            &mut r,
+            Rect::new(0, 0, 3, 3),
+            &pf(),
+            None,
+            None,
+            &mut TileScratch::default(),
+        )
+        .await
+        .unwrap();
         match payload {
             RectPayload::Rgba(px) => {
                 for p in px.as_chunks::<4>().0.iter() {

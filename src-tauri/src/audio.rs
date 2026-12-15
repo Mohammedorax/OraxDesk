@@ -199,7 +199,7 @@ impl Sink {
         })?;
         let sample_format = supported.sample_format();
         let config: cpal::StreamConfig = supported.into();
-        let rate = config.sample_rate.0;
+        let rate = config.sample_rate;
         let channels = usize::from(config.channels);
         if rate == 0 || channels == 0 {
             return Err("the output device reported a zero rate or channel count".to_string());
@@ -263,14 +263,14 @@ fn build<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     queued: Arc<Mutex<VecDeque<i16>>>,
-    err_fn: impl FnMut(cpal::StreamError) + Send + 'static,
+    err_fn: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<cpal::Stream, String>
 where
     T: cpal::SizedSample + FromI16 + Send + 'static,
 {
     device
         .build_output_stream(
-            config,
+            *config,
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
                 let mut queued = queued.lock();
                 for slot in data.iter_mut() {

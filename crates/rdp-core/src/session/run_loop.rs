@@ -1080,6 +1080,12 @@ impl<R: AsyncRead + Unpin> RunLoop<R> {
                 Ok(None)
             }
             ClientCommand::Refresh => {
+                if !self.activated.server_refresh_rect_support {
+                    // Recovery must not silently become an unsupported PDU.
+                    // Reconnecting rebuilds the desktop from a fresh priming
+                    // exchange, which is the only guaranteed full resync here.
+                    return Err(RdpError::ConnectionClosed);
+                }
                 let bytes = self.encode_refresh()?;
                 self.send(Outbound::Frame(bytes)).await?;
                 Ok(None)

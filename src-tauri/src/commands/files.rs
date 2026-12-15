@@ -1646,6 +1646,21 @@ fn spawn_transfer(
                     if let Some(map) = value.as_object_mut() {
                         map.insert("sessionId".into(), json!(event_session));
                     }
+                    // The main window needs counts across detached viewers.
+                    // Never forward file names, paths, errors or progress.
+                    if window_label != "main"
+                        && (terminal || matches!(event, TransferEvent::Started { .. }))
+                    {
+                        let _ = app.emit_to(
+                            "main",
+                            "files://summary",
+                            json!({
+                                "sessionId": event_session,
+                                "id": event_id,
+                                "type": value["type"],
+                            }),
+                        );
+                    }
                     let _ = app.emit_to(&window_label, "files://event", value);
                 }
                 Err(e) => tracing::warn!("could not serialize transfer event: {e}"),

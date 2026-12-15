@@ -164,9 +164,10 @@ describe("pruneUpdates", () => {
       const pending = Array.from({ length: 8 }, (_, i) => [
         rect(`r${i}`, RectFormat.Jpeg, i * 10, 0, 8, 8),
       ]);
-      const { kept, dropped } = pruneUpdates<TestRect>(pending, true);
+      const { kept, dropped, requiresResync } = pruneUpdates<TestRect>(pending, true);
       expect(survivors(kept)).toEqual(["r7"]);
       expect(dropped).toBe(7);
+      expect(requiresResync).toBe(true);
     });
 
     it("still refuses to drop a CopyRect or an H.264 rect", () => {
@@ -196,6 +197,7 @@ describe("pruneUpdates", () => {
       const { kept, dropped } = pruneUpdates<TestRect>(burst);
       expect(survivors(kept)).toEqual(["f199"]);
       expect(dropped).toBe(199);
+      expect(pruneUpdates<TestRect>(burst).requiresResync).toBe(false);
     });
   });
 });

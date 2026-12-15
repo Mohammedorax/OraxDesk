@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-ack-boundary-video"
+description = "Enables the ack_boundary_video command without any pre-configured scope."
+commands.allow = ["ack_boundary_video"]
+
+[[permission]]
+identifier = "deny-ack-boundary-video"
+description = "Denies the ack_boundary_video command without any pre-configured scope."
+commands.deny = ["ack_boundary_video"]

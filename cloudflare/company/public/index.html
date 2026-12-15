@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="ar" dir="rtl"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>أوراكس ديســـك | إدارة الدعم</title>
+<link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head>
+<body><header><div><strong>أوراكس <span>ديســـك</span></strong> إدارة الدعم</div>
+<button id="auth" disabled>تسجيل الدخول</button></header>
+<main>
+<section id="intro"><h1>مساحة فريق الدعم</h1><p>سجّل الدخول بحساب الفني المعتمد لمراجعة جلسات الدعم وأدائها.</p></section>
+<p role="status" id="status">جارٍ التحقق من الخدمة…</p>
+<div hidden id="workspace">
+<nav><button data-tab="sessions" aria-pressed="true">الجلسات</button><button data-tab="staff">الفريق</button><button data-tab="audit">سجل الإدارة</button><button id="reload">تحديث</button></nav>
+<section id="sessions">
+<div class="line"><h1>نشاط الجلسات</h1><button id="export">تصدير CSV</button></div>
+<div id="stats"></div><p id="coverage"></p><p>آخر 500 جلسة متاحة خلال 90 يومًا. توقيت عدن. تُحسب المدة حتى آخر تحديث للجلسة.</p>
+<details><summary>تقارير كامل الفترة بتوقيت عدن</summary>
+<p><button id="day">تنزيل التقرير اليومي</button> <button id="month">تنزيل التقرير الشهري</button></p>
+</details>
+<div class="table"></div>
+</section>
+<section hidden id="staff"><h1>فريق الدعم</h1>
+<form id="edit" hidden>
+<label>معرّف حساب أوراكس<input dir="ltr" name="id" required maxlength="160" pattern="[A-Za-z0-9_.|:\-]{3,160}"></label>
+<label>اسم الفني<input name="alias" dir="auto" required minlength="3" maxlength="48" placeholder="أحمد علي" pattern="[A-Za-zء-غف-ي][a-zA-Z0-9_. ء-غف-ي٠-٩\-]{2,47}" title="ابدأ بحرف عربي أو إنجليزي. استخدم من 3 إلى 48 حرفًا."></label>
+<label>الدور<select name="role"><option value="technician">فنّي</option><option value="supervisor">مشرف</option></select></label>
+<button type="submit">اعتماد الحساب</button>
+</form><div class="table"></div></section>
+<section id="audit" hidden><h1>آخر إجراءات الإدارة</h1><div class="table"></div></section>
+</div>
+<footer>تقتصر التقارير على بيانات التشغيل. لا تعرض اللوحة شاشات العملاء أو ملفاتهم.</footer>
+</main></body></html>

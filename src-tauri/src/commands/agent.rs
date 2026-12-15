@@ -399,6 +399,9 @@ const APP_PATH_FILE: &str = "app-path";
 /// install on a machine that also had a newer one, so the app that ran last
 /// says where it is instead. A failure is logged and changes nothing else.
 fn record_app_path(app: &AppHandle) {
+    if cfg!(debug_assertions) && std::env::var_os("ORAXDESK_QA_COLD").is_some() {
+        return;
+    }
     use tauri::Manager as _;
     // An AppImage runs from a mount that is gone once it quits, so what to
     // start next time is the AppImage file itself, which its runtime names.

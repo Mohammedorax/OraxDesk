@@ -72,20 +72,6 @@ pub enum Key {
     Meta,
     Space,
     Letter(char),
-    Symbol(char),
-    Insert,
-    F1,
-    F2,
-    F3,
-    F4,
-    F5,
-    F6,
-    F7,
-    F8,
-    F9,
-    F10,
-    F11,
-    F12,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Button {
@@ -120,10 +106,6 @@ impl Input {
                 key: Key::Letter(c),
                 ..
             } => ensure!(c.is_ascii_alphanumeric(), "Invalid shortcut key"),
-            Self::Key {
-                key: Key::Symbol(c),
-                ..
-            } => ensure!("`-=[]\\;',./".contains(*c), "Invalid shortcut symbol"),
             _ => {}
         }
         Ok(())
@@ -176,9 +158,15 @@ pub enum Message {
         #[serde(default)]
         jpeg: bool,
         #[serde(default)]
-        regions: bool,
-        #[serde(default)]
         separate_grants: bool,
+        #[serde(default)]
+        pipeline_v1: bool,
+        #[serde(default)]
+        delta_v1: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        avc_v1: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progressive_v1: Option<bool>,
     },
     Granted {
         control: bool,
@@ -191,16 +179,25 @@ pub enum Message {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         screen_quality: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        extended_keys: Option<bool>,
+        refresh_v1: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         upload_resume: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         file_integrity: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pipeline_v1: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delta_v1: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        avc_v1: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progressive_v1: Option<bool>,
     },
     Denied,
     Pending,
     Control(bool),
     ScreenQuality(ScreenQuality),
+    RequestFullPicture,
     /// The person changed whether commands and files are allowed. Sent only
     /// to a helper that declared `tools`, since an older one ends the session
     /// on a message it does not know.
@@ -209,6 +206,10 @@ pub enum Message {
     Clipboard(String),
     Input(Input),
     Ping,
+    ScreenAck {
+        serial: u64,
+        recover: bool,
+    },
     /// A helper asking an unattended machine to let it in. The helper's
     /// identity is the key it connected with, which the encrypted handshake
     /// has already proved, so a paired helper sends no password at all.
@@ -223,9 +224,15 @@ pub enum Message {
         #[serde(default)]
         jpeg: bool,
         #[serde(default)]
-        regions: bool,
-        #[serde(default)]
         separate_grants: bool,
+        #[serde(default)]
+        pipeline_v1: bool,
+        #[serde(default)]
+        delta_v1: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        avc_v1: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progressive_v1: Option<bool>,
     },
     /// Sent during an attended session when the person being helped chooses
     /// to let this helper connect any time. `machine` is the ID the helper
@@ -272,7 +279,16 @@ pub async fn read<T: DeserializeOwned>(stream: &mut RecvStream) -> Result<T> {
 pub fn validate_hello(
     message: Message,
     invite: &Invitation,
-) -> Result<(String, bool, bool, bool, bool)> {
+) -> Result<(
+    String,
+    bool,
+    bool,
+    bool,
+    bool,
+    Option<bool>,
+    Option<bool>,
+    bool,
+)> {
     use subtle::ConstantTimeEq;
     if let Message::Hello {
         version,
@@ -280,8 +296,11 @@ pub fn validate_hello(
         name,
         tools,
         jpeg,
-        regions,
         separate_grants,
+        pipeline_v1,
+        delta_v1,
+        avc_v1,
+        progressive_v1,
     } = message
     {
         ensure!(
@@ -295,7 +314,16 @@ pub fn validate_hello(
             !name.trim().is_empty() && name.len() <= 80 && !name.chars().any(char::is_control),
             "Invalid helper name"
         );
-        Ok((name, tools, jpeg, regions, separate_grants))
+        Ok((
+            name,
+            tools,
+            jpeg,
+            pipeline_v1,
+            delta_v1,
+            avc_v1,
+            progressive_v1,
+            separate_grants,
+        ))
     } else {
         bail!("Expected session handshake")
     }
@@ -316,7 +344,10 @@ mod tests {
             old,
             Message::Granted {
                 screen_quality: None,
-                extended_keys: None,
+                refresh_v1: None,
+                pipeline_v1: None,
+                delta_v1: None,
+                avc_v1: None,
                 ..
             }
         ));
@@ -325,13 +356,59 @@ mod tests {
             tools: None,
             grants: None,
             screen_quality: Some(true),
-            extended_keys: Some(true),
+            refresh_v1: Some(true),
             upload_resume: Some(true),
             file_integrity: Some(true),
+            pipeline_v1: Some(true),
+            delta_v1: Some(true),
+            avc_v1: Some(true),
+            progressive_v1: Some(true),
         };
         let legacy: LegacyMessage =
             serde_json::from_value(serde_json::to_value(current).unwrap()).unwrap();
         assert!(matches!(legacy, LegacyMessage::Granted { control: true }));
+    }
+    #[test]
+    fn video_requires_both_peers_and_fallback() {
+        for offer in [None, Some(false), Some(true)] {
+            for accept in [None, Some(false), Some(true)] {
+                for delta in [false, true] {
+                    assert_eq!(
+                        crate::AvcV1::negotiate(offer, accept, delta).is_some(),
+                        offer == Some(true) && accept == Some(true) && delta
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn legacy_offers_do_not_enable_pipeline() {
+        let knock: Message =
+            serde_json::from_str(r#"{"Knock":{"version":2,"name":"peer","password":null}}"#)
+                .unwrap();
+        assert!(matches!(
+            knock,
+            Message::Knock {
+                pipeline_v1: false,
+                delta_v1: false,
+                avc_v1: None,
+                ..
+            }
+        ));
+        let hello: Message = serde_json::from_value(
+            serde_json::json!({"Hello":{"version":1,"name":"peer","secret":vec![0u8;32]}}),
+        )
+        .unwrap();
+        assert!(matches!(
+            hello,
+            Message::Hello {
+                progressive_v1: None,
+                pipeline_v1: false,
+                delta_v1: false,
+                avc_v1: None,
+                ..
+            }
+        ));
     }
     #[test]
     fn rejects_unsafe_input() {

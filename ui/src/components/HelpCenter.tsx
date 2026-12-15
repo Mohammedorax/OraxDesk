@@ -1,34 +1,28 @@
-import type { ComponentProps, ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { useI18n } from "../lib/i18n";
 import { useSupport } from "../lib/support";
 import { BoundaryConnect, type BoundaryConnectProps } from "./BoundaryConnect";
 import { DeviceIdentityChip } from "./DeviceIdentityChip";
 import { GetHelpBody } from "./GetHelp";
-import { HostDialog, draftFromHost, type HostDraft } from "./HostDialog";
 import { InboxDialog } from "./InboxDialog";
 import { Dialog } from "./primitives";
+import { IconClipboard, IconHelp, IconMonitor, IconZap } from "./icons";
+import "../styles/supportTools.css";
 
-export type HelpCenterView = "overview" | HostDraft | null;
-
-export function HelpCenter({
-  mode,
-  onModeChange,
-  openMachine,
-  openInvitationTab,
-  groups,
-  tags,
-  existingHosts,
-  onSaveHost,
-}: Pick<BoundaryConnectProps, "openMachine" | "openInvitationTab">
-  & Pick<ComponentProps<typeof HostDialog>, "groups" | "tags" | "existingHosts">
-  & {
-    mode: HelpCenterView;
-    onModeChange: (mode: HelpCenterView) => void;
-    onSaveHost: (draft: HostDraft, close: () => void) => Promise<void>;
-  }): ReactNode {
+/**
+ * One place for the four things that used to be scattered across the Library
+ * header, the sidebar footer and two separate dialogs: this machine's number,
+ * connecting to another machine, receiving help, and the support inbox.
+ *
+ * The entry button lives in the sidebar's support footer, next to Runbooks and
+ * Preferences. The sections are the existing components in their embedded
+ * forms, so the behaviour (registry lookups, consent, approval, rate-limited
+ * checks) stays exactly as it was; only the entry point moved.
+ */
+export function HelpCenter({ openMachine, openInvitationTab }: Pick<BoundaryConnectProps, "openMachine" | "openInvitationTab"> = {}): ReactNode {
   const { t } = useI18n();
   const view = useSupport();
-  const close = () => onModeChange(null);
+  const [open, setOpen] = useState(false);
 
   return (
     <>
@@ -36,56 +30,42 @@ export function HelpCenter({
         type="button"
         className="flex min-h-9 w-full items-center justify-center gap-1.5 rounded-md border border-subtle bg-surface px-3 text-sm font-medium text-primary transition-colors hover:bg-inset"
         aria-haspopup="dialog"
-        aria-expanded={mode !== null}
+        aria-expanded={open}
         title={t("helpCenter.intro")}
-        onClick={() => onModeChange("overview")}
+        onClick={() => setOpen(true)}
       >
-        <span aria-hidden="true">✚</span>
+        <span aria-hidden="true"><IconHelp size={17} /></span>
         {t("helpCenter.button")}
       </button>
-      {mode === "overview" ? (
-        <Dialog title={t("helpCenter.title")} onClose={close} width={900}>
-          <div className="flex flex-col gap-4">
-            <section className="flex flex-col items-center rounded-lg border border-subtle bg-inset/40 p-4 text-center">
-              <h3 className="mb-2 text-sm font-semibold text-secondary">{t("helpCenter.device")}</h3>
+      {open ? (
+        <Dialog title={t("helpCenter.title")} onClose={() => setOpen(false)} width={960}
+          initialFocusSelector="#help-target">
+          <div className="support-tools help-center">
+            <section className="help-identity">
+              <h3 className="text-base font-semibold text-primary">{t("helpCenter.device")}</h3>
               <DeviceIdentityChip />
             </section>
-            <div className="grid gap-4 md:grid-cols-2">
-              <section className="rounded-lg border border-subtle p-4">
-                <h3 className="mb-3 text-sm font-semibold text-secondary">{t("helpCenter.connect")}</h3>
+            <div className="help-directions">
+              <section>
+                <h3><IconZap size={18} />{t("helpCenter.connect")}</h3>
                 <BoundaryConnect embedded openMachine={openMachine} openInvitationTab={openInvitationTab}
-                  onClosed={close} />
-                <div className="mt-4 border-t border-subtle pt-3">
-                  <button type="button" className="btn-secondary" onClick={() => onModeChange(draftFromHost(null))}>
-                    {t("library.addManually")}
-                  </button>
-                </div>
+                  onClosed={() => setOpen(false)} />
               </section>
-              <section className="rounded-lg border border-subtle p-4">
-                <h3 className="mb-3 text-sm font-semibold text-secondary">{t("helpCenter.getHelp")}</h3>
+              <section className="help-receive">
+                <h3><IconMonitor size={18} />{t("helpCenter.getHelp")}</h3>
                 {view ? (
                   <GetHelpBody view={view} showDeviceNumber={false} />
                 ) : (
-                  <p className="py-6 text-center text-sm text-secondary">{t("gethelp.loading")}</p>
+                  <p role="status" className="py-6 text-center text-sm text-secondary">{t("gethelp.loading")}</p>
                 )}
               </section>
             </div>
-            <section className="rounded-lg border border-subtle p-4">
-              <h3 className="mb-3 text-sm font-semibold text-secondary">{t("helpCenter.requests")}</h3>
+            <section className="help-requests">
+              <h3><IconClipboard size={18} />{t("helpCenter.requests")}</h3>
               <InboxDialog embedded />
             </section>
           </div>
         </Dialog>
-      ) : mode ? (
-        <HostDialog
-          draft={mode}
-          groups={groups}
-          tags={tags}
-          existingHosts={existingHosts}
-          onSave={(draft) => onSaveHost(draft, close)}
-          onClose={() => onModeChange("overview")}
-          withinHelpCenter
-        />
       ) : null}
     </>
   );

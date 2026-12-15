@@ -144,7 +144,6 @@ struct Model {
     tools_offered: bool,
     tools: bool,
     activity: Vec<String>,
-    received_files: Vec<PathBuf>,
     clipboard_too_long: bool,
     invitation: String,
     status: String,
@@ -209,7 +208,6 @@ pub struct View {
     audio_available: bool,
     separate_grants: bool,
     activity: Vec<String>,
-    received_files: usize,
     clipboard_too_long: bool,
     route: Option<String>,
     warning: Option<String>,
@@ -241,14 +239,12 @@ struct HelperView {
 #[serde(rename_all = "camelCase")]
 struct UnattendedView {
     enabled: bool,
-    receive_requests: bool,
     reachable: bool,
     machine_id: String,
     autostart: bool,
     autostart_available: bool,
     helpers: Vec<unattended::Helper>,
     has_password: bool,
-    password_full_access: bool,
     min_password: usize,
     message: String,
     error: bool,
@@ -312,7 +308,6 @@ impl Model {
             tools_offered: false,
             tools: false,
             activity: Vec::new(),
-            received_files: Vec::new(),
             clipboard_too_long: false,
             invitation: String::new(),
             status,
@@ -569,10 +564,6 @@ impl Model {
         }
         self.last_start = Some(Instant::now());
         // The primary display: nobody is there to pick another.
-        if self.displays.is_empty() {
-            self.displays = boundary_platform::displays().unwrap_or_default();
-            self.display = self.displays.first().map(|d| d.id);
-        }
         let Some(display) = self.displays.first().map(|d| d.id) else {
             self.fail("No display found to share unattended".into());
             self.failure_reason = Some(UnattendedFailure::NoDisplay);
@@ -608,13 +599,13 @@ impl Model {
             },
             None => boundary_session::HostOptions::default(),
         };
-        self.listener = Some(unattended::listen_with_requests(
+        self.listener = Some(unattended::listen(
             options,
             key,
             self.access_path.clone(),
             move || boundary_platform::open(display),
         ));
-        self.say("Starting the connection receiver");
+        self.say("Starting unattended access");
     }
     fn halt(&mut self) {
         self.listener = None;
@@ -631,11 +622,7 @@ impl Model {
             self.start_listener();
         } else {
             self.halt();
-            if self.access.receives_requests() {
-                self.start_listener();
-            } else {
-                self.say("Unattended access and connection requests are off");
-            }
+            self.say("Unattended access is off. Nobody can connect without your approval");
         }
         Ok(())
     }
@@ -669,7 +656,6 @@ impl Model {
         }
         let mut finished = None;
         let mut invitation = None;
-        let mut received = Vec::new();
         if let Some(session) = self.session.as_mut() {
             while let Ok(event) = session.events.try_recv() {
                 match event {
@@ -707,14 +693,10 @@ impl Model {
                     // On the helper's side only.
                     Event::Tools(_) | Event::Clipboard(_) | Event::Paired { .. } => {}
                     Event::Activity(line) => keep(&mut self.activity, line),
-                    Event::ReceivedFile(path) => received.push(path),
                     Event::ClipboardTooLong(value) => self.clipboard_too_long = value,
                     Event::Finished(result) => finished = Some(result),
                 }
             }
-        }
-        for path in received {
-            self.keep_received_file(path);
         }
         if let Some(ticket) = invitation {
             // With a code service the invitation becomes a short code on its
@@ -752,11 +734,8 @@ impl Model {
                 match notice {
                     Notice::Ready { .. } => {
                         self.reachable = true;
-                        self.message = if self.access.enabled {
-                            "Unattended access is on. Paired helpers can connect any time".into()
-                        } else {
-                            "Ready to receive connection requests".into()
-                        };
+                        self.message =
+                            "Unattended access is on. Paired helpers can connect any time".into();
                         self.message_error = false;
                         self.failure_reason = None;
                     }
@@ -797,9 +776,6 @@ impl Model {
                         separate_grants,
                         answer,
                     } => {
-                        if !self.access.receives_requests() {
-                            continue;
-                        }
                         self.ask = Some(Ask {
                             name,
                             peer,
@@ -822,12 +798,10 @@ impl Model {
             // The helper gave up, or nobody answered in time.
             self.ask = None;
         }
-        let mut received = Vec::new();
         self.active.retain_mut(|active| loop {
             match active.session.events.try_recv() {
                 Ok(Event::Control(control)) => active.control = control,
                 Ok(Event::Activity(line)) => keep(&mut active.activity, line),
-                Ok(Event::ReceivedFile(path)) => received.push(path),
                 Ok(Event::ClipboardTooLong(value)) => active.clipboard_too_long = value,
                 Ok(Event::Finished(_)) | Err(mpsc::error::TryRecvError::Disconnected) => {
                     break false;
@@ -836,32 +810,19 @@ impl Model {
                 Err(mpsc::error::TryRecvError::Empty) => break true,
             }
         });
-        for path in received {
-            self.keep_received_file(path);
-        }
         if let Some(result) = finished {
             self.halt();
             if let Err(error) = result {
                 self.fail(format!("Unattended access stopped: {error:#}"));
             }
         }
-        if (self.access.enabled || self.access.receives_requests())
+        if self.access.enabled
             && self.listener.is_none()
             && self.last_start.is_none_or(|t| t.elapsed() > RETRY)
         {
             self.start_listener();
         }
         arrived
-    }
-
-    fn keep_received_file(&mut self, path: String) {
-        let path = PathBuf::from(path);
-        if path.is_absolute() && !self.received_files.contains(&path) {
-            if self.received_files.len() == 32 {
-                self.received_files.remove(0);
-            }
-            self.received_files.push(path);
-        }
     }
 
     fn view(&self) -> View {
@@ -925,7 +886,6 @@ impl Model {
             audio_available: cfg!(windows),
             separate_grants: self.separate_grants,
             activity: self.activity.clone(),
-            received_files: self.received_files.len(),
             clipboard_too_long: self.clipboard_too_long,
             route,
             warning: connectivity.warning,
@@ -934,14 +894,12 @@ impl Model {
             network_error: self.network_error.clone(),
             unattended: UnattendedView {
                 enabled: self.access.enabled,
-                receive_requests: self.access.receives_requests(),
                 reachable: self.reachable,
                 machine_id: self.machine.clone(),
                 autostart: self.autostart,
                 autostart_available: self.autostart_available,
                 helpers: self.access.helpers.clone(),
                 has_password: self.access.has_password(),
-                password_full_access: self.access.password_full_access(),
                 min_password: MIN_PASSWORD,
                 message: self.message.clone(),
                 error: self.message_error,
@@ -995,26 +953,13 @@ impl Support {
     /// Poll, send the view if it changed, and bring the window forward when
     /// someone needs an answer.
     fn refresh(&self, app: &AppHandle) {
-        let (raise, new_files, view) = {
+        let (raise, view) = {
             let mut model = self.model.lock();
-            let had_files = !model.received_files.is_empty();
             let raise = model.poll();
-            (
-                raise,
-                !had_files && !model.received_files.is_empty(),
-                model.view(),
-            )
+            (raise, model.view())
         };
         if raise {
             show_main(app);
-        } else if new_files {
-            if let Some(window) = app
-                .get_webview_window("main")
-                .filter(|window| window.is_focused().is_ok_and(|focused| !focused))
-            {
-                let _ =
-                    window.request_user_attention(Some(tauri::UserAttentionType::Informational));
-            }
         }
         let Ok(value) = serde_json::to_value(&view) else {
             return;
@@ -1087,35 +1032,6 @@ type Shared<'a> = State<'a, Arc<Support>>;
 pub async fn support_state(support: Shared<'_>) -> Result<View, String> {
     Ok(support.model.lock().view())
 }
-/// Copy only files committed by the receiving session, on a local click.
-#[tauri::command]
-pub async fn support_received_files(
-    app: AppHandle,
-    support: Shared<'_>,
-    copy: bool,
-) -> Result<(), String> {
-    let files = support.model.lock().received_files.clone();
-    if copy {
-        let files = files.clone();
-        super::blocking(move || {
-            let existing: Vec<_> = files
-                .into_iter()
-                .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()))
-                .collect();
-            anyhow::ensure!(
-                !existing.is_empty(),
-                "The received files are no longer available"
-            );
-            boundary_platform::copy_files_to_clipboard(&existing)
-        })
-        .await?;
-    }
-    support.act(&app, |model| {
-        model.received_files.retain(|path| !files.contains(path));
-        Ok(())
-    })
-}
-
 #[tauri::command]
 pub async fn support_refresh_displays(app: AppHandle, support: Shared<'_>) -> Result<(), String> {
     support.act(&app, |m| {
@@ -1307,7 +1223,6 @@ pub async fn support_set_password(
     app: AppHandle,
     support: Shared<'_>,
     password: Option<String>,
-    full_access: Option<bool>,
 ) -> Result<(), String> {
     // Argon2 takes a moment, so it runs off the runtime's worker. Only the
     // DERIVED HASH comes back.
@@ -1320,14 +1235,6 @@ pub async fn support_set_password(
     // persisted it, so the computer kept accepting a helper the person had
     // just taken access away from.
     let removing = password.is_none();
-    let full_access = full_access.unwrap_or(false);
-    if full_access
-        && password
-            .as_deref()
-            .is_some_and(|value| value.chars().count() < 16)
-    {
-        return Err("Use at least 16 characters for a full-access code".into());
-    }
     let stored = match password {
         None => None,
         Some(password) => Some(
@@ -1340,12 +1247,8 @@ pub async fn support_set_password(
         ),
     };
     support.act(&app, |m| {
-        let mut updated = m.access.clone();
-        updated.apply_password_hash(stored, full_access);
-        updated
-            .save(&m.access_path)
-            .map_err(|error| format!("{error:#}"))?;
-        m.access = updated;
+        m.access.apply_password_hash(stored);
+        m.save()?;
         m.say(if removing {
             "Unattended password removed"
         } else {
@@ -1354,27 +1257,6 @@ pub async fn support_set_password(
         Ok(())
     })
 }
-#[tauri::command]
-pub async fn support_set_receive_requests(
-    app: AppHandle,
-    support: Shared<'_>,
-    enabled: bool,
-) -> Result<(), String> {
-    support.act(&app, |m| {
-        m.access.receive_requests = Some(enabled);
-        m.save()?;
-        if enabled {
-            m.start_listener();
-        } else {
-            m.ask = None;
-            if !m.access.enabled {
-                m.halt();
-            }
-        }
-        Ok(())
-    })
-}
-
 #[tauri::command]
 pub async fn support_set_autostart(
     app: AppHandle,
@@ -1451,7 +1333,7 @@ pub async fn support_answer_ask(
         } else {
             Grants::default()
         };
-        let pair = allowed && pair && m.access.enabled;
+        let pair = allowed && pair;
         ask.answer
             .send(unattended::Asked {
                 approval,

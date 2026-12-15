@@ -1,7 +1,6 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { BoundaryPermissions } from "./BoundaryPermissions";
 import { useT } from "../lib/i18n";
-import { mustInvoke } from "../lib/tauri";
 import {
   rememberedCodeService,
   setCodeService,
@@ -9,6 +8,7 @@ import {
   useSupport,
   type SupportView,
   type BoundaryGrants,
+  noBoundaryGrants,
 } from "../lib/support";
 
 /**
@@ -50,11 +50,10 @@ export function SupportOverlay(): ReactNode {
           inputPermission={view.inputPermission}
           audioAvailable={view.audioAvailable}
           note={t("support.noteUnpaired")}
-          pairable={view.unattended.enabled}
+          pairable
           onDecide={(decision, allowTools, pair, grants) => support.answerAsk(decision, allowTools, pair, grants)}
         />
       ) : null}
-      {view.receivedFiles ? <ReceivedFiles count={view.receivedFiles} /> : null}
       {view.sharing && view.connected ? <SharingBanner view={view} /> : null}
       {view.unattended.active.map((active) => (
         <UnattendedBanner key={active.id} active={active} />
@@ -62,38 +61,6 @@ export function SupportOverlay(): ReactNode {
     </>
   );
 }
-
-function ReceivedFiles({ count }: { count: number }) {
-  const t = useT();
-  const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
-  async function finish(copy: boolean) {
-    setBusy(true);
-    setFailed(false);
-    try {
-      await mustInvoke("support_received_files", { copy });
-    } catch {
-      setFailed(true);
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <div className="fixed bottom-4 end-4 z-40 max-w-[calc(100%-2rem)] rounded-lg border border-subtle bg-surface p-3 shadow-lg">
-      <p role="status" className="text-sm">{t("support.receivedFiles", { count })}</p>
-      {failed && <p role="alert" className="mt-1 text-xs text-danger">{t("support.receivedFilesFailed")}</p>}
-      <div className="mt-2 flex flex-wrap gap-2">
-        <button type="button" className="btn-primary" disabled={busy} onClick={() => void finish(true)}>
-          {t("support.receivedFilesCopy")}
-        </button>
-        <button type="button" className="btn-ghost" disabled={busy} onClick={() => void finish(false)}>
-          {t("support.receivedFilesDismiss")}
-        </button>
-      </div>
-    </div>
-  );
-}
-
 
 type Decision = "control" | "view" | "deny";
 
@@ -118,12 +85,8 @@ function Approval({
   onDecide: (decision: Decision, allowTools: boolean, pair: boolean, grants?: BoundaryGrants) => Promise<unknown>;
 }): ReactNode {
   const dialog = useRef<HTMLDialogElement>(null);
-  const titleId = useId();
-  const [control, setControl] = useState(true);
-  const [allowTools, setAllowTools] = useState(true);
-  const [grants, setGrants] = useState<BoundaryGrants>({
-    tools: true, clipboard: true, files: true, audio: true,
-  });
+  const [allowTools, setAllowTools] = useState(false);
+  const [grants, setGrants] = useState(noBoundaryGrants);
   const [pair, setPair] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -139,17 +102,12 @@ function Approval({
     setError("");
     if (busy) return;
     setBusy(true);
-    const selectedGrants = decision === "deny" || !pending.tools ? undefined : {
-      ...grants, audio: audioAvailable && grants.audio,
-    };
-    onDecide(decision, decision !== "deny" && pending.tools && allowTools,
-      decision !== "deny" && pair, pending.separateGrants ? selectedGrants : undefined)
+    onDecide(decision, allowTools, pair, pending.separateGrants ? grants : undefined)
       .catch((err) => setError(String(err))).finally(() => setBusy(false));
   };
   return (
     <dialog
       ref={dialog}
-      aria-labelledby={titleId}
       // Escape is not an answer. The helper waits until the person chooses.
       onCancel={(event) => event.preventDefault()}
       className="m-auto w-full max-w-lg rounded-lg border border-subtle bg-raised p-6 text-primary shadow-lg backdrop:bg-black/50"
@@ -159,7 +117,7 @@ function Approval({
           {initial}
         </div>
         <div>
-          <h2 id={titleId} className="text-lg font-semibold">{t("support.approveTitle")}</h2>
+          <h2 className="text-lg font-semibold">{t("support.approveTitle")}</h2>
           <p className="mt-1 text-base">{t("support.wantsToSee", { name: pending.name })}</p>
         </div>
       </div>
@@ -170,11 +128,6 @@ function Approval({
         <p className="mt-1 text-xs">{t("support.connectionIdentity")}</p>
         <p className="mono break-all text-xs">{pending.peer}</p>
       </details>
-      <label className="mt-4 flex min-h-8 items-center gap-2 text-sm">
-        <input type="checkbox" checked={control && inputPermission}
-          disabled={!inputPermission || busy} onChange={(event) => setControl(event.target.checked)} />
-        {t("support.allowControl")}
-      </label>
       {pending.tools && pending.separateGrants ? (
         <div className="mt-4">
           <BoundaryPermissions grants={grants} audioAvailable={audioAvailable} onChange={setGrants} />
@@ -207,11 +160,14 @@ function Approval({
       <div className="mt-5 flex flex-wrap gap-2">
         <button
           type="button"
-          className="btn-success"
-          disabled={busy}
-          onClick={() => decide(control && inputPermission ? "control" : "view")}
+          className="btn-primary"
+          disabled={busy || !inputPermission}
+          onClick={() => decide("control")}
         >
-          {t("support.acceptRequest")}
+          {t("support.allowControl")}
+        </button>
+        <button type="button" className="btn-secondary" disabled={busy} onClick={() => decide("view")}>
+          {t("support.allowView")}
         </button>
         <button type="button" className="btn-danger" disabled={busy} onClick={() => decide("deny")}>
           {t("support.decline")}
@@ -228,25 +184,29 @@ function Approval({
 }
 
 function Activity({ lines }: { lines: string[] }): ReactNode {
-  const t = useT();
   if (lines.length === 0) return null;
   return (
-    <details className="mt-1">
-      <summary className="cursor-pointer text-xs">{t("support.sessionActivity")}</summary>
+    <div className="mt-1">
       {lines.map((line, index) => (
         <p key={index} className="mono truncate text-2xs opacity-90">
           {line}
         </p>
       ))}
-    </details>
+    </div>
   );
 }
 
-function Banner({ children }: { children: ReactNode }): ReactNode {
+function Banner({ name, status, children }: { name: string; status: string; children: ReactNode }): ReactNode {
   return (
-    <div role="status" className="border-b border-danger bg-danger px-4 py-2 text-sm text-white">
-      {children}
-    </div>
+    <details className="relative mx-auto max-w-full text-sm text-primary">
+      <summary className="cursor-pointer rounded-md px-3 py-1 font-semibold hover:bg-raised focus-visible:outline"
+        title={status} aria-label={status}>
+        <bdi className="inline-block max-w-[65vw] truncate align-middle">{name}</bdi>
+      </summary>
+      <div className="absolute left-1/2 top-full z-50 mt-1 w-max max-w-[95vw] max-h-[75vh] -translate-x-1/2 overflow-auto rounded-lg border border-subtle bg-raised p-3 shadow-lg">
+        {children}
+      </div>
+    </details>
   );
 }
 
@@ -255,7 +215,7 @@ function SharingBanner({ view }: { view: SupportView }): ReactNode {
   const t = useT();
   const name = view.helper?.name || t("support.yourHelper");
   return (
-    <Banner>
+    <Banner name={name} status={t(view.control ? "support.canSeeAndControl" : "support.canSeeScreen", { name })}>
       <div className="flex flex-wrap items-center gap-2">
         <span className="font-semibold">
           {view.control
@@ -294,7 +254,7 @@ function SharingBanner({ view }: { view: SupportView }): ReactNode {
 function UnattendedBanner({ active }: { active: SupportView["unattended"]["active"][number] }): ReactNode {
   const t = useT();
   return (
-    <Banner>
+    <Banner name={active.name || t("support.yourHelper")} status={t(active.control ? "support.isConnectedControl" : "support.isConnectedWatching", { name: active.name })}>
       <div className="flex flex-wrap items-center gap-2">
         <span className="font-semibold">
           {active.control

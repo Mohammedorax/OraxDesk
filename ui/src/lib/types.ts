@@ -34,15 +34,8 @@ export const DEFAULT_PORT: Record<ProtocolKind, number> = { vnc: 5900, rdp: 3389
  * the tile you most need to recognise, an unfamiliar machine, is the one that
  * never gets a picture.
  */
-export function discoveredThumbKey(protocol: ProtocolKind, address: string, port: number): string {
-  return `discovered:${protocol}:${address}:${port}`;
-}
-
-/** Existing endpoint thumbnails are unambiguous only for Boundary machine IDs. */
-export function legacyBoundaryThumbKey(protocol: ProtocolKind, address: string, port: number): string | null {
-  return protocol === "boundary" && port === 0 && /^[0-9a-f]{64}$/.test(address)
-    ? `discovered:${address}:${port}`
-    : null;
+export function discoveredThumbKey(address: string, port: number): string {
+  return `discovered:${address}:${port}`;
 }
 
 /** The three protocols, in the order the UI offers them. */
@@ -668,7 +661,7 @@ export interface BoundaryNetwork {
 export type SessionEvent =
   | { type: "boundary-control"; control: boolean; files: boolean; clipboard: boolean; audio: boolean; screenQuality?: boolean }
   | ({ type: "boundary-network" } & BoundaryNetwork)
-  | { type: "state-changed"; state: SessionState }
+  | { type: "state-changed"; state: SessionState; pictureEpoch?: number }
   | { type: "desktop-resize"; width: number; height: number }
   | { type: "desktop-name"; name: string }
   | { type: "screen-layout"; screens: RemoteScreen[] }

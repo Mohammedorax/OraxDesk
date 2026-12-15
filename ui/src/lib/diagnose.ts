@@ -115,6 +115,7 @@ export function diagnose(reason: unknown, symbol?: string | null): Diagnosis {
   // person being helped may have "cancelled", the link may have been
   // "reset" — and the answer is a new code, not a retry.
   if (symbol === INVITATION_SPENT) return { key: "diagnose.invitationSpent" };
+  if (symbol === "boundary-route-timeout") return { key: "diagnose.boundaryRouteTimeout" };
   if (symbol === "boundary-receiver-off") return { key: "diagnose.boundaryReceiverOff" };
   if (symbol === "boundary-approval-timeout") return { key: "diagnose.boundaryApprovalTimeout" };
   if (symbol === "boundary-declined") return { key: "diagnose.boundaryDeclined" };
@@ -241,6 +242,7 @@ export function diagnoseConnection(
     case "diagnose.noRoute":
     case "diagnose.timedOut":
     case "diagnose.reset":
+    case "diagnose.boundaryRouteTimeout":
     case "diagnose.boundaryUnreachable":
     case "diagnose.boundaryInputStalled":
     case "diagnose.ended":

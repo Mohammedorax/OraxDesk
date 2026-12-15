@@ -19,13 +19,6 @@ export function QuickFilePanel({ files, host, onClose, onManage, paused = false 
   const inFlight = useRef(false);
   const destination = files.conn.state === "connected" ? files.remote.path || files.conn.home : "";
 
-  async function send(selected: string[]) {
-    if (!selected.length || !destination) return;
-    setPaths(selected);
-    if (await files.upload(selected, destination)) setPaths([]);
-    else setError(t("session.fileQueueFailed"));
-  }
-
   async function action(work: () => Promise<void>) {
     if (inFlight.current) return;
     inFlight.current = true;
@@ -45,9 +38,9 @@ export function QuickFilePanel({ files, host, onClose, onManage, paused = false 
 
   return (
     <Dialog title={t("session.sendFile")} width={480} onClose={onClose}>
-      <div className="space-y-3">
-        <div className="rounded-md border border-subtle bg-inset/50 px-3 py-2">
-          <p className="truncate text-sm font-medium">{host}</p>
+      <div className="quick-files session-copy space-y-3">
+        <div className="session-summary rounded-md border border-subtle bg-inset/50 px-3 py-2">
+          <p className="truncate text-sm font-semibold" title={host}><bdi>{host}</bdi></p>
           <p className="text-xs text-secondary">{t("session.fileDestination")}</p>
           {destination ? <p dir="ltr" className="mono break-all text-start text-sm">{destination}</p> :
             files.conn.state === "connecting" ? <p role="status" className="text-xs">{t("files.loading")}</p> : null}
@@ -58,7 +51,7 @@ export function QuickFilePanel({ files, host, onClose, onManage, paused = false 
         ) : null}
         <div className="flex flex-wrap gap-2">
           <button type="button" className="btn-secondary min-h-9" disabled={!destination || busy}
-            onClick={() => void action(async () => { await send(await pickLocalFiles()); })}>
+            onClick={() => void action(async () => { setPaths(await pickLocalFiles()); })}>
             {t("session.selectFiles")}
           </button>
           <button type="button" className="btn-secondary min-h-9" disabled={!destination || busy}
@@ -66,7 +59,7 @@ export function QuickFilePanel({ files, host, onClose, onManage, paused = false 
               const copied = await files.readClipboardFiles();
               if (copied === null) setError(t("session.fileSelectionFailed"));
               else if (copied.length === 0) setError(t("files.clipboardEmpty"));
-              else await send(copied);
+              else setPaths(copied);
             })}>
             {t("session.selectCopiedFiles")}
           </button>
@@ -80,7 +73,10 @@ export function QuickFilePanel({ files, host, onClose, onManage, paused = false 
             </ul>
             <div className="flex flex-wrap gap-2">
               <button type="button" className="btn-primary min-h-9" disabled={!destination || busy}
-                onClick={() => void action(() => send(paths))}>
+                onClick={() => void action(async () => {
+                  if (await files.upload(paths, destination)) setPaths([]);
+                  else setError(t("session.fileQueueFailed"));
+                })}>
                 {t("session.queueFiles")}
               </button>
               <button type="button" className="btn-secondary min-h-9" disabled={busy} onClick={() => setPaths([])}>

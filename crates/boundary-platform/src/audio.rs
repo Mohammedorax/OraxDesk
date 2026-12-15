@@ -32,7 +32,7 @@ fn build<T: SizedSample>(device: &Device, config: &StreamConfig, tx: AudioSender
 where
     i16: FromSample<T>,
 {
-    let sample_rate = config.sample_rate.0;
+    let sample_rate = config.sample_rate;
     let channels = config.channels as u8;
     let started = Instant::now();
     let samples = Audio::MAX_SAMPLES;
@@ -40,7 +40,7 @@ where
     // CPAL selects WASAPI loopback when an input stream is opened on an
     // output endpoint. No microphone is opened.
     Ok(device.build_input_stream(
-        config,
+        *config,
         move |data: &[T], _: &cpal::InputCallbackInfo| {
             for sample in data {
                 pending.push(i16::from_sample_(*sample));

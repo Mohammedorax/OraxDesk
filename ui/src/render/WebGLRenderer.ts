@@ -17,6 +17,7 @@
  * This class is deliberately outside React: no state, no allocation per frame
  * on the hot path.
  */
+import { BoundaryAvc, type Recovery } from "./BoundaryAvc";
 import {
   H264_RESET_ALL_CONTEXTS,
   H264_RESET_CONTEXT,
@@ -206,6 +207,8 @@ export interface PruneResult<T extends PruneRect> {
   kept: T[][];
   /** How many rects were dropped, for the drop counters. */
   dropped: number;
+  /** Emergency shedding removed pixels no newer rect repainted. */
+  requiresResync: boolean;
 }
 
 interface Box {
@@ -355,18 +358,8 @@ export function paintedRegion(rects: readonly PruneRect[]): PaintedRegion {
 export interface DamagedUpdate<T extends PruneRect> {
   rects: readonly T[];
   damage: DamageBox;
-  /**
-   * The region the update painted, exactly where it could be computed.
-   *
-   * Optional so that a caller without it keeps the old behaviour, and so the
-   * tests can drive the coalescer with plain rects.
-   */
+  /** Exact painted coverage; without it no rect is considered superseded. */
   painted?: PaintedRegion;
-}
-
-/** Is `r` wholly inside `b`? */
-function within(r: PruneRect, b: DamageBox): boolean {
-  return r.x >= b.x && r.y >= b.y && r.x + r.w <= b.x + b.w && r.y + r.h <= b.y + b.h;
 }
 
 /**
@@ -415,14 +408,6 @@ export function coalesceByDamage<T extends PruneRect>(
    * A rect inside one of them was repainted, so it is stale and can go.
    */
   const painted: Box[] = [];
-  /**
-   * The bounding boxes of the newer updates whose painted region could NOT be
-   * computed, which is the video case: hundreds of shifting rects whose union
-   * is a long list. The bounding box is the old, lossy cover, and it is
-   * confined to the case where a moving picture repaints the region on the
-   * next frame anyway.
-   */
-  const approximate: Box[] = [];
   let dropped = 0;
   scan: for (let u = newest; u >= 0; u--) {
     const rects = updates[u].rects;
@@ -434,14 +419,13 @@ export function coalesceByDamage<T extends PruneRect>(
     for (let i = 0; i < rects.length; i++) {
       const r = rects[i];
       const droppable =
-        (r.format === RectFormat.Rgba || r.format === RectFormat.Jpeg || r.format === RectFormat.Png) && r.w > 0 && r.h > 0;
+        (r.format === RectFormat.Rgba || r.format === RectFormat.Jpeg) && r.w > 0 && r.h > 0;
       if (!droppable) continue;
       // Wholly inside a region a newer update painted: stale, and safe to go.
       // Inside a newer update's BOUNDING BOX: stale only if the newer update
       // really painted all of it, which the exact cover knows and the
       // approximate one does not.
-      const covered =
-        painted.some((b) => contains(b, r)) || approximate.some((b) => within(r, b));
+      const covered = painted.some((b) => contains(b, r));
       if (covered) {
         keep[u][i] = false;
         dropped++;
@@ -449,8 +433,6 @@ export function coalesceByDamage<T extends PruneRect>(
     }
     if (exact) {
       for (const b of region!.boxes) addCover(painted, b);
-    } else {
-      addCover(approximate, updates[u].damage);
     }
   }
   return {
@@ -506,6 +488,7 @@ export function pruneUpdates<T extends PruneRect>(
   const keep = pending.map((rects) => rects.map(() => true));
   const covers: Box[] = [];
   let dropped = 0;
+  let requiresResync = false;
   scan: for (let u = newest; u >= 0; u--) {
     const rects = pending[u];
     for (let i = rects.length - 1; i >= 0; i--) {
@@ -514,9 +497,11 @@ export function pruneUpdates<T extends PruneRect>(
       // Anything else unknown to the apply switch paints nothing, so it
       // neither covers a rect below it nor is worth dropping.
       const paints =
-        (r.format === RectFormat.Rgba || r.format === RectFormat.Jpeg || r.format === RectFormat.Png) && r.w > 0 && r.h > 0;
+        (r.format === RectFormat.Rgba || r.format === RectFormat.Jpeg) && r.w > 0 && r.h > 0;
       if (!paints) continue;
-      if ((collapse && u !== newest) || isCovered(r, covers)) {
+      const covered = isCovered(r, covers);
+      if ((collapse && u !== newest) || covered) {
+        if (!covered) requiresResync = true;
         keep[u][i] = false;
         dropped++;
         continue;
@@ -527,6 +512,7 @@ export function pruneUpdates<T extends PruneRect>(
   return {
     kept: pending.map((rects, u) => rects.filter((_, i) => keep[u][i])),
     dropped,
+    requiresResync,
   };
 }
 
@@ -592,12 +578,67 @@ export class WebGLRenderer {
 
   private dirty = false;
   private running = false;
-  private rafId = 0;
+  private rafId: number | null = null;
   private disposed = false;
+  private video?: BoundaryAvc;
+  private needFullImage?: (action: Recovery) => void;
+
+  private boundarySerial = 0;
+
+  // The session has validated the wire serial and allows only one outstanding
+  // upload. Never feed a Boundary access unit into the independent RFB contexts.
+  private pendingVideoDraw?: number;
+  async applyBoundaryVideo(rect: WireRect): Promise<boolean> {
+    if (this.disposed || rect.x || rect.y || rect.format !== RectFormat.H264 ||
+        rect.w !== this.fbWidth || rect.h !== this.fbHeight) return false;
+    if (!this.video && !rect.h264Key) return false;
+    const video = this.video ?? this.openBoundaryVideo(() => {
+      this.video?.close();
+      this.video = undefined;
+    });
+    const serial = ++this.boundarySerial;
+    const cookie = (rect.h264Flags ?? 0) >>> 2;
+    traceMark("avc_submit", cookie);
+    return video.submit({
+      cookie,
+      serial, base: rect.h264Key ? null : serial - 1, width: rect.w, height: rect.h,
+      data: rect.payload.buffer instanceof ArrayBuffer
+        ? new Uint8Array(rect.payload.buffer, rect.payload.byteOffset, rect.payload.byteLength)
+        : rect.payload.slice(),
+    });
+  }
+
+  /** Exclusive, negotiated Boundary mode. Reopen after any stream reset. */
+  openBoundaryVideo(recover: (action: Recovery) => void, hint?: HardwareAcceleration): BoundaryAvc {
+    if (this.disposed || this.draining || this.pending.length) throw Error("Renderer busy");
+    this.video?.close();
+    const video = new BoundaryAvc((frame, cookie) => {
+      traceMark("avc_decoded", cookie);
+      const gl = this.gl;
+      if (gl.isContextLost()) throw Error("Context lost");
+      // A validated IDR can resize its own target. External resizes retire it.
+      this.video = undefined;
+      try { this.setRemoteSize(frame.displayWidth, frame.displayHeight); }
+      finally { this.video = video; }
+      gl.bindTexture(gl.TEXTURE_2D, this.frameTex);
+      traceMark("avc_upload", cookie);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+      if (gl.getError() !== gl.NO_ERROR) throw Error("Video upload failed");
+      this.hasPicture = true;
+      this.pendingVideoDraw = cookie;
+      traceMark("avc_uploaded", cookie);
+      this.finishBatch(1);
+    }, recover, hint);
+    this.video = video;
+    this.needFullImage = recover;
+    return video;
+  }
   /** bumped on resize/reconnect so stale async JPEG uploads are dropped */
   private generation = 0;
   /** Updates waiting to be applied, oldest first. See `applyFrame`. */
   private pending: PendingUpdate[] = [];
+  /** Reused only after the previous ordered apply has settled. */
+  private batch: WireRect[] = [];
   /** True while `drain` is running, so only ever one drain loop exists. */
   private draining = false;
   /** Payload bytes the pending queue currently pins. */
@@ -644,8 +685,15 @@ export class WebGLRenderer {
   private h264Failed = false;
 
   onFirstFrame: (() => void) | null = null;
-  onPresented: ((token: number) => void) | null = null;
-  private tokenForDraw?: number;
+  /** One-shot after submitting a remote image, never a clear or cursor-only draw. */
+  onFirstPictureDrawn: (() => void) | null = null;
+  private hasPicture = false;
+  /** Uncovered pixel loss needs a full non-incremental framebuffer update. */
+  onResyncRequired: (() => void) | null = null;
+  /** H.264 reference loss needs fresh protocol and decoder state (an IDR). */
+  onH264ReferenceLoss: (() => void) | null = null;
+  private lastResyncRequest = -Infinity;
+  private lastH264Recovery = -Infinity;
 
 
   /**
@@ -666,7 +714,6 @@ export class WebGLRenderer {
   onNotice: ((message: string) => void) | null = null;
   private notices = new Set<string>();
   private sawFrame = false;
-  private captureForDraw?: number;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -746,15 +793,30 @@ export class WebGLRenderer {
 
   // ------------------------------------------------------------------ sizing
 
+  /** Retain the last texture while invalidating work from the old connection. */
+  beginPictureAttempt(): void {
+    this.generation++;
+    this.pending.length = 0;
+    this.pendingBytes = 0;
+    this.hasPicture = false;
+    this.sawFrame = false;
+    this.pendingVideoDraw = undefined;
+    this.video?.close();
+    this.video = undefined;
+    this.closeAllH264();
+  }
+
   /** Set remote framebuffer size (on connect and DesktopResize). */
   setRemoteSize(width: number, height: number): void {
     if (width === this.fbWidth && height === this.fbHeight) return;
+    this.video?.close();
+    this.video = undefined;
     const gl = this.gl;
     this.fbWidth = width;
     this.fbHeight = height;
     this.generation++;
     this.sawFrame = false;
-    this.tokenForDraw = undefined;
+    this.hasPicture = false;
     // A monitor rect cut from the old geometry means nothing in the new one.
     this.clearViewRect();
     // Every decoder's target geometry just became meaningless.
@@ -786,6 +848,22 @@ export class WebGLRenderer {
 
   // ------------------------------------------------------------------ frames
 
+  private requestResync(): void {
+    const now = performance.now();
+    if (now - this.lastResyncRequest < 500) return;
+    this.lastResyncRequest = now;
+    this.onResyncRequired?.();
+  }
+
+  private recoverH264(id: number | null): void {
+    if (id === null) this.closeAllH264();
+    else this.closeH264(id);
+    const now = performance.now();
+    if (now - this.lastH264Recovery < 2000) return;
+    this.lastH264Recovery = now;
+    this.onH264ReferenceLoss?.();
+  }
+
   /**
    * Queue one parsed channel message for application.
    *
@@ -814,8 +892,35 @@ export class WebGLRenderer {
    */
   applyFrame(msg: FrameMessage): void {
     if (this.disposed) return;
-    let bytes = 0;
-    for (const r of msg.rects) bytes += r.payload.byteLength;
+    this.video?.close();
+    this.video = undefined;
+    // Boundary reconstructs JPEG/PNG in Rust. A partial RGBA update cannot
+    // use the last lossy video texture as its software reference.
+    if (this.needFullImage) {
+      const [first] = msg.rects;
+      if (first?.format !== RectFormat.Rgba || first.x || first.y ||
+          first.w !== this.fbWidth || first.h !== this.fbHeight ||
+          first.payload.byteLength !== this.fbWidth * this.fbHeight * 4) {
+        this.needFullImage("full-image");
+        return;
+      }
+      this.needFullImage = undefined;
+    }
+    // An idle RGBA-only batch has no asynchronous dependencies. Submit it
+    // with one bind and let markDirty coalesce presentation at the next RAF.
+    // Never jump ahead of a queued decode, CopyRect or video reset.
+    if (!this.draining && this.pending.length === 0 && msg.rects.length > 0 &&
+        msg.rects.every((r) => r.format === RectFormat.Rgba)) {
+      const gl = this.gl;
+      gl.bindTexture(gl.TEXTURE_2D, this.frameTex);
+      for (const r of msg.rects) this.uploadRgba(r);
+      this.finishBatch(msg.rects.length);
+      return;
+    }
+    let bytes = msg.byteLength ?? 0;
+    if (msg.byteLength === undefined) {
+      for (const r of msg.rects) bytes += r.payload.byteLength;
+    }
     this.pending.push({
       rects: msg.rects,
       damage: { x: msg.damageX, y: msg.damageY, w: msg.damageW, h: msg.damageH },
@@ -883,8 +988,26 @@ export class WebGLRenderer {
           overCap,
         );
         this.droppedRects += coalesced.dropped + pruned.dropped;
+        if (pruned.requiresResync) this.requestResync();
 
-        const batch: WireRect[] = [];
+        // A dependency chain cannot be trimmed rect by rect. If barriers
+        // defeat both caps, discard the whole batch only with real recovery.
+        const stillOverCap =
+          this.pendingBytes > MAX_PENDING_BYTES || this.pending.length > MAX_PENDING_UPDATES;
+        const hasH264 = this.pending.some((u) => u.rects.some((r) => r.format === RectFormat.H264));
+        const hasBarrier = hasH264 || this.pending.some((u) => u.rects.some((r) => r.format === RectFormat.CopyRect));
+        if (this.pending.length > 1 && stillOverCap && hasBarrier) {
+          this.droppedUpdates += this.pending.length;
+          for (const update of this.pending) this.droppedRects += update.rects.length;
+          this.pending.length = 0;
+          this.pendingBytes = 0;
+          if (hasH264) this.recoverH264(null);
+          else this.requestResync();
+          continue;
+        }
+
+        const batch = this.batch;
+        batch.length = 0;
         const gen = this.generation;
         for (let u = 0; u < this.pending.length; u++) {
           const update = this.pending[u];
@@ -898,7 +1021,7 @@ export class WebGLRenderer {
           }
           for (const r of pruned.kept[u]) batch.push(r);
         }
-        this.pending = [];
+        this.pending.length = 0;
         this.pendingBytes = 0;
         if (batch.length === 0) continue;
 
@@ -906,8 +1029,8 @@ export class WebGLRenderer {
         // ordered apply below awaits them in place so uploads still land in
         // protocol order.
         const decodes: (Promise<ImageBitmap> | null)[] = batch.map((r) => {
-          if (r.format !== RectFormat.Jpeg && r.format !== RectFormat.Png) return null;
-          const d = this.decodeBitmap(r.payload, r.format);
+          if (r.format !== RectFormat.Jpeg) return null;
+          const d = this.decodeJpeg(r.payload);
           // Caught here so a later rect's decode failure is not an unhandled
           // rejection while an earlier one is still being awaited; the await in
           // the apply loop still throws and is handled there.
@@ -924,6 +1047,7 @@ export class WebGLRenderer {
         // next pass, coalesced with the same economy.
       }
     } finally {
+      this.batch.length = 0;
       this.draining = false;
     }
   }
@@ -955,16 +1079,13 @@ export class WebGLRenderer {
     const gl = this.gl;
     for (let i = 0; i < rects.length; i++) {
       const r = rects[i];
-      if (this.disposed) return;
+      if (this.disposed || this.generation !== gen) return;
       switch (r.format) {
         case RectFormat.Rgba:
-          if (r.payload.byteLength >= r.w * r.h * 4) {
-            gl.bindTexture(gl.TEXTURE_2D, this.frameTex);
-            gl.texSubImage2D(gl.TEXTURE_2D, 0, r.x, r.y, r.w, r.h, gl.RGBA, gl.UNSIGNED_BYTE, r.payload);
-          }
+          gl.bindTexture(gl.TEXTURE_2D, this.frameTex);
+          this.uploadRgba(r);
           break;
-        case RectFormat.Jpeg:
-        case RectFormat.Png: {
+        case RectFormat.Jpeg: {
           const p = pending[i];
           if (!p) break;
           let bmp: ImageBitmap | null = null;
@@ -989,6 +1110,7 @@ export class WebGLRenderer {
           }
           gl.bindTexture(gl.TEXTURE_2D, this.frameTex);
           gl.texSubImage2D(gl.TEXTURE_2D, 0, r.x, r.y, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
+          this.hasPicture = true;
           bmp.close();
           break;
         }
@@ -1002,19 +1124,37 @@ export class WebGLRenderer {
           break; // unknown format: skip gracefully
       }
     }
-    this.captureForDraw = rects[0]?.capturedMs;
-    this.tokenForDraw = rects[0]?.presentationToken;
+    this.finishBatch(rects.length);
+  }
+
+  private uploadRgba(r: WireRect): void {
+    if (r.payload.byteLength < r.w * r.h * 4) return;
+    const gl = this.gl;
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, r.x, r.y, r.w, r.h, gl.RGBA, gl.UNSIGNED_BYTE, r.payload);
+    if (r.w && r.h) this.hasPicture = true;
+  }
+
+  private finishBatch(count: number): void {
     if (!this.sawFrame) {
       this.sawFrame = true;
       this.onFirstFrame?.();
     }
-    traceMark("frame_applied", rects.length);
+    traceMark("frame_applied", count);
+    // Submit the first complete image without waiting for a sleeping
+    // compositor to schedule a callback. Keep later bursts frame-paced.
+    if (this.hasPicture && this.onFirstPictureDrawn && this.running && !this.disposed &&
+        this.canvas.width && this.canvas.height && !this.gl.isContextLost()) {
+      if (this.rafId !== null) cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+      this.dirty = false;
+      this.draw();
+      return;
+    }
     this.markDirty();
-    if (!this.running) this.acknowledgePresentation();
   }
 
   /**
-   * Start a PNG or JPEG decode. `bytes` is a view into the IPC buffer (recycled as
+   * Start a JPEG decode. `bytes` is a view into the IPC buffer (recycled as
    * soon as this call returns), but that's safe without an explicit copy:
    * the Blob constructor copies the bytes it's given synchronously, and it
    * respects the view's offset/length rather than the whole backing buffer.
@@ -1023,10 +1163,10 @@ export class WebGLRenderer {
    * default colour management pass, which is both slower and can shift JPEG
    * rect colours slightly versus the untouched RGBA rects next to them.
    */
-  private decodeBitmap(bytes: Uint8Array, format: RectFormat): Promise<ImageBitmap> {
+  private decodeJpeg(bytes: Uint8Array): Promise<ImageBitmap> {
     // The view is always backed by a plain ArrayBuffer (the IPC message
     // buffer); only the TS lib's generic ArrayBufferLike typing needs telling.
-    const blob = new Blob([bytes as Uint8Array<ArrayBuffer>], { type: format === RectFormat.Png ? "image/png" : "image/jpeg" });
+    const blob = new Blob([bytes as Uint8Array<ArrayBuffer>], { type: "image/jpeg" });
     return createImageBitmap(blob, { colorSpaceConversion: "none", premultiplyAlpha: "none" });
   }
 
@@ -1108,13 +1248,18 @@ export class WebGLRenderer {
     let ctx = this.h264.get(id);
     if (r.h264Reset || !ctx) {
       if (ctx) this.closeH264(id);
-      // A decoder can only start on an IDR; anything else is undecodable.
-      if (!isKey) return;
+      // A decoder can only start on an IDR. A delta without its reference
+      // requires fresh protocol state; waiting silently is not resync.
+      if (!isKey) {
+        this.recoverH264(id);
+        return;
+      }
       ctx = this.createH264(r, id) ?? undefined;
       if (!ctx) return;
     }
     if (ctx.decoder.state === "closed") {
       this.h264.delete(id);
+      if (this.generation === ctx.generation) this.recoverH264(id);
       return;
     }
 
@@ -1134,10 +1279,14 @@ export class WebGLRenderer {
       // Decode error, or the decoder was reset/closed (e.g. a resize raced
       // this update). Closing settles the waiter above, so the await below
       // returns immediately rather than sitting out the timeout.
-      this.closeH264(id);
+      if (this.generation === ctx.generation) this.recoverH264(id);
+      else this.closeH264(id);
     }
     const frame = await wait;
-    if (!frame) return;
+    if (!frame) {
+      if (this.generation === ctx.generation) this.recoverH264(id);
+      return;
+    }
     if (this.disposed || ctx.generation !== this.generation) {
       frame.close();
       return;
@@ -1227,7 +1376,8 @@ export class WebGLRenderer {
           this.deliverH264Frame(ctx, frame);
         },
         error: () => {
-          this.closeH264(id);
+          if (this.generation === generation) this.recoverH264(id);
+          else this.closeH264(id);
         },
       });
       ctx.decoder.configure({
@@ -1266,6 +1416,7 @@ export class WebGLRenderer {
         gl.TEXTURE_2D, 0, ctx.x, ctx.y,
         gl.RGBA, gl.UNSIGNED_BYTE, cropped ?? frame,
       );
+      this.hasPicture = true;
       this.markDirty();
     } catch {
       // VideoFrame cropping is not universally supported: fall back to a 2D
@@ -1286,6 +1437,7 @@ export class WebGLRenderer {
       const gl = this.gl;
       gl.bindTexture(gl.TEXTURE_2D, this.frameTex);
       gl.texSubImage2D(gl.TEXTURE_2D, 0, ctx.x, ctx.y, gl.RGBA, gl.UNSIGNED_BYTE, off);
+      this.hasPicture = true;
       this.markDirty();
     } catch {
       this.notice(tNow()("render.h264PresentFailed"));
@@ -1543,31 +1695,26 @@ export class WebGLRenderer {
   start(): void {
     if (this.running || this.disposed) return;
     this.running = true;
-    const loop = (): void => {
-      if (!this.running) return;
-      if (this.dirty) {
-        this.dirty = false;
-        this.draw();
-      }
-      this.rafId = requestAnimationFrame(loop);
-    };
-    this.rafId = requestAnimationFrame(loop);
+    if (this.dirty) this.markDirty();
   }
 
   stop(): void {
     this.running = false;
-    cancelAnimationFrame(this.rafId);
-    this.acknowledgePresentation();
+    if (this.rafId !== null) cancelAnimationFrame(this.rafId);
+    this.rafId = null;
   }
 
   markDirty(): void {
     this.dirty = true;
-  }
-
-  private acknowledgePresentation(): void {
-    const token = this.tokenForDraw;
-    this.tokenForDraw = undefined;
-    if (token !== undefined) this.onPresented?.(token);
+    if (!this.running || this.rafId !== null || this.disposed) return;
+    // Wake only for changed content. Clear the handle before draw so new
+    // invalidations during submission cannot be lost or schedule twice.
+    this.rafId = requestAnimationFrame(() => {
+      this.rafId = null;
+      if (!this.running || this.disposed) return;
+      this.dirty = false;
+      this.draw();
+    });
   }
 
   private draw(): void {
@@ -1600,15 +1747,16 @@ export class WebGLRenderer {
       (v.h * t.scaleY) / H,
     );
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-
-    if (this.captureForDraw !== undefined) {
-      // Epoch clocks must be synchronized for this one-way estimate.
-      const age = performance.timeOrigin + performance.now() - this.captureForDraw;
-      if (age >= 0 && age < 60_000) traceMark("capture_to_draw_ms", Math.round(age));
-      this.captureForDraw = undefined;
+    if (this.hasPicture && this.onFirstPictureDrawn && !gl.isContextLost()) {
+      const report = this.onFirstPictureDrawn;
+      this.onFirstPictureDrawn = null;
+      report();
     }
 
-    this.acknowledgePresentation();
+    if (this.pendingVideoDraw !== undefined) {
+      if (this.video) traceMark("avc_draw", this.pendingVideoDraw);
+      this.pendingVideoDraw = undefined;
+    }
 
     // cursor sprite, scaled with content
     if (this.cursorEnabled && this.cursorHasShape && this.cursorW > 0) {
@@ -1757,6 +1905,8 @@ export class WebGLRenderer {
   }
 
   dispose(): void {
+    this.video?.close();
+    this.needFullImage = undefined;
     this.disposed = true;
     this.stop();
     // Drop the queue before the decoders: an update still holding views into

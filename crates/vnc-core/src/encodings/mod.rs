@@ -36,7 +36,10 @@ pub(crate) const MAX_WIRE_LEN: usize = MAX_RECT_AREA * 4 + 64 * 1024;
 /// Absolute cap on a single rect's decompressed size.
 pub(crate) const MAX_INFLATED_LEN: usize = 256 * 1024 * 1024;
 
-const READ_CHUNK: usize = 64 * 1024;
+/// Large enough that an 8.3 MiB 1080p Raw payload is 32 reads rather than 130,
+/// while still bounding a single read on a hostile length. The cap check above
+/// remains the allocation gate.
+const READ_CHUNK: usize = 256 * 1024;
 
 /// Shorthand for a decode error.
 pub(crate) fn derr(encoding: &'static str, message: impl Into<String>) -> VncError {
@@ -76,15 +79,16 @@ pub(crate) async fn read_exact_into<R: AsyncRead + Unpin>(
             format!("payload length {len} exceeds cap {MAX_WIRE_LEN}"),
         ));
     }
+    // One exact allocation and one initialization pass. The previous loop
+    // resized before every chunk, zero-filling each new region and repeatedly
+    // growing the Vec on the Raw path.
     buf.clear();
-    buf.reserve(len.min(READ_CHUNK));
-    let mut remaining = len;
-    while remaining > 0 {
-        let take = remaining.min(READ_CHUNK);
-        let start = buf.len();
-        buf.resize(start + take, 0);
-        reader.read_exact(&mut buf[start..]).await?;
-        remaining -= take;
+    buf.resize(len, 0);
+    let mut offset = 0usize;
+    while offset < len {
+        let end = (offset + READ_CHUNK).min(len);
+        reader.read_exact(&mut buf[offset..end]).await?;
+        offset = end;
     }
     Ok(())
 }
@@ -97,12 +101,18 @@ pub(crate) async fn read_exact_into<R: AsyncRead + Unpin>(
 /// only when the protocol says so).
 pub(crate) struct ZlibStream {
     d: Decompress,
+    /// Output storage retained across rects. The decompressed bytes are
+    /// copied into a pixel payload only when a conversion needs a second
+    /// layout; the next rect reuses this allocation instead of allocating a
+    /// new multi-megabyte buffer.
+    scratch: Vec<u8>,
 }
 
 impl ZlibStream {
     pub(crate) fn new() -> Self {
         Self {
             d: Decompress::new(true),
+            scratch: Vec::new(),
         }
     }
 
@@ -126,9 +136,13 @@ impl ZlibStream {
         size_hint: usize,
         cap: usize,
         enc: &'static str,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<&[u8]> {
         let cap = cap.min(MAX_INFLATED_LEN);
-        let mut out: Vec<u8> = Vec::with_capacity(size_hint.min(cap));
+        let mut out = std::mem::take(&mut self.scratch);
+        out.clear();
+        // Leave room to consume a sync marker after exactly size_hint bytes.
+        // Otherwise the next pass can double a full screen allocation.
+        out.reserve(size_hint.saturating_add(1).min(cap));
         let mut consumed = 0usize;
         loop {
             if out.len() == out.capacity() {
@@ -165,7 +179,8 @@ impl ZlibStream {
                 }
             }
         }
-        Ok(out)
+        self.scratch = out;
+        Ok(&self.scratch)
     }
 }
 
@@ -185,6 +200,8 @@ pub struct DecoderState {
     zlib_stream: ZlibStream,
     /// Colour map for non-true-colour pixel formats (SetColourMapEntries).
     colour_map: Option<ColourMap>,
+    /// ZRLE/TRLE tile and palette storage, retained across rectangles.
+    zrle_scratch: zrle::TileScratch,
     /// H.264 decoder contexts, keyed by rect geometry (PRD/02 §2.3).
     h264: h264::H264Contexts,
 }
@@ -202,6 +219,7 @@ impl DecoderState {
             zrle_stream: ZlibStream::new(),
             zlib_stream: ZlibStream::new(),
             colour_map: None,
+            zrle_scratch: zrle::TileScratch::default(),
             h264: h264::H264Contexts::new(),
         }
     }
@@ -362,7 +380,15 @@ pub(crate) async fn decode_rect_as<R: AsyncRead + Unpin + Send>(
         }
         encoding::TRLE => {
             check_pf(pf_ok, "trle")?;
-            zrle::decode(reader, rect, pf, state.colour_map.as_ref(), None).await?
+            zrle::decode(
+                reader,
+                rect,
+                pf,
+                state.colour_map.as_ref(),
+                None,
+                &mut state.zrle_scratch,
+            )
+            .await?
         }
         encoding::ZRLE => {
             check_pf(pf_ok, "zrle")?;
@@ -372,6 +398,7 @@ pub(crate) async fn decode_rect_as<R: AsyncRead + Unpin + Send>(
                 pf,
                 state.colour_map.as_ref(),
                 Some(&mut state.zrle_stream),
+                &mut state.zrle_scratch,
             )
             .await?
         }

@@ -1,6 +1,10 @@
 use anyhow::{Context, Result, ensure};
 #[cfg(windows)]
 mod audio;
+#[cfg(windows)]
+mod capture;
+#[cfg(all(windows, target_env = "msvc", feature = "experimental-avc"))]
+pub use capture::avc::{AvcCapture, VideoFrame};
 
 use boundary_session::{Button, Desktop, Frame, Input, Key};
 use enigo::{Axis, Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
@@ -8,23 +12,6 @@ use xcap::Monitor;
 
 #[cfg(windows)]
 pub mod system;
-
-/// Keep the clipboard owner alive on platforms with selection ownership.
-pub fn copy_files_to_clipboard(paths: &[std::path::PathBuf]) -> anyhow::Result<()> {
-    static OWNER: std::sync::Mutex<Option<arboard::Clipboard>> = std::sync::Mutex::new(None);
-    let mut owner = OWNER
-        .lock()
-        .map_err(|_| anyhow::anyhow!("Clipboard unavailable"))?;
-    if owner.is_none() {
-        *owner = Some(arboard::Clipboard::new()?);
-    }
-    owner
-        .as_mut()
-        .expect("clipboard owner initialized")
-        .set()
-        .file_list(paths)?;
-    Ok(())
-}
 
 pub fn clipboard_file_paths() -> Result<Vec<std::path::PathBuf>, arboard::Error> {
     match arboard::Clipboard::new()?.get().file_list() {
@@ -91,6 +78,8 @@ pub fn open(id: u32) -> Result<Box<dyn Desktop>> {
         .find(|m| m.id().ok() == Some(id))
         .context("The selected display is no longer connected")?;
     Ok(Box::new(NativeDesktop {
+        #[cfg(windows)]
+        worker: capture::Worker::new(id)?,
         monitor,
         enigo: None,
         buttons: Vec::new(),
@@ -102,6 +91,8 @@ pub fn open(id: u32) -> Result<Box<dyn Desktop>> {
 }
 struct NativeDesktop {
     monitor: Monitor,
+    #[cfg(windows)]
+    worker: capture::Worker,
     enigo: Option<Enigo>,
     buttons: Vec<Button>,
     keys: Vec<Key>,
@@ -132,30 +123,20 @@ impl NativeDesktop {
     }
 }
 impl Desktop for NativeDesktop {
-    fn capture_factory(&self) -> Result<Option<boundary_session::CaptureFactory>> {
-        let display_id = self.monitor.id()?;
-        Ok(Some(Box::new(move || open(display_id))))
+    #[cfg(all(windows, target_env = "msvc", feature = "experimental-avc"))]
+    fn video_encoder(
+        &self,
+        _: boundary_session::AvcV1,
+    ) -> Option<Box<dyn boundary_session::VideoEncoder>> {
+        capture::avc::hybrid_encoder()
     }
-
     fn clipboard(&mut self) -> Option<String> {
         self.clipboard_device()?.get_text().ok()
     }
 
     fn set_clipboard(&mut self, text: String) -> bool {
-        let Some(clipboard) = self.clipboard_device() else {
-            return false;
-        };
-        let mut result = clipboard.set_text(text.as_str());
-        // A Windows application can briefly hold the clipboard open.
-        // Finish the write before the desktop loop processes the paste keys.
-        for _ in 0..4 {
-            if !matches!(result, Err(arboard::Error::ClipboardOccupied)) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(15));
-            result = clipboard.set_text(text.as_str());
-        }
-        result.is_ok()
+        self.clipboard_device()
+            .is_some_and(|clipboard| clipboard.set_text(text).is_ok())
     }
 
     fn stop_clipboard(&mut self) {
@@ -173,6 +154,25 @@ impl Desktop for NativeDesktop {
         self.audio = None;
     }
 
+    #[cfg(windows)]
+    fn take_damage(&mut self) -> Option<boundary_session::Damage> {
+        self.worker.damage.take()
+    }
+    #[cfg(windows)]
+    fn poll_capture(&mut self, refresh: bool) -> Result<Option<Frame>> {
+        self.worker.poll(false, refresh)
+    }
+
+    #[cfg(windows)]
+    fn capture(&mut self) -> Result<Frame> {
+        loop {
+            if let Some(frame) = self.worker.poll(true, true)? {
+                return Ok(frame);
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
     fn capture(&mut self) -> Result<Frame> {
         on_input_desktop();
         let pixels = self
@@ -187,7 +187,6 @@ impl Desktop for NativeDesktop {
         };
         let image = image.into_rgba8();
         Ok(Frame {
-            captured_ms: None,
             width: image.width(),
             height: image.height(),
             rgba: image.into_raw(),
@@ -277,45 +276,7 @@ fn native_key(key: Key) -> enigo::Key {
         Key::Alt => E::Alt,
         Key::Meta => E::Meta,
         Key::Space => E::Space,
-        #[cfg(not(target_os = "macos"))]
-        Key::Insert => E::Insert,
-        // Extended Apple keyboards expose this position as Help.
-        #[cfg(target_os = "macos")]
-        Key::Insert => E::Help,
-        Key::F1 => E::F1,
-        Key::F2 => E::F2,
-        Key::F3 => E::F3,
-        Key::F4 => E::F4,
-        Key::F5 => E::F5,
-        Key::F6 => E::F6,
-        Key::F7 => E::F7,
-        Key::F8 => E::F8,
-        Key::F9 => E::F9,
-        Key::F10 => E::F10,
-        Key::F11 => E::F11,
-        Key::F12 => E::F12,
-        // Windows accelerators match virtual keys. A Unicode keystroke
-        // may fall back to typing a character instead of triggering Paste.
-        #[cfg(windows)]
-        Key::Letter(c) if c.is_ascii_alphanumeric() => E::Other(c.to_ascii_uppercase() as u32),
         Key::Letter(c) => E::Unicode(c),
-        #[cfg(windows)]
-        Key::Symbol(c) => match c {
-            ';' => E::Other(0xba),
-            '=' => E::Other(0xbb),
-            ',' => E::Other(0xbc),
-            '-' => E::Other(0xbd),
-            '.' => E::Other(0xbe),
-            '/' => E::Other(0xbf),
-            '`' => E::Other(0xc0),
-            '[' => E::Other(0xdb),
-            '\\' => E::Other(0xdc),
-            ']' => E::Other(0xdd),
-            '\'' => E::Other(0xde),
-            _ => E::Unicode(c),
-        },
-        #[cfg(not(windows))]
-        Key::Symbol(c) => E::Unicode(c),
     }
 }
 
@@ -426,12 +387,6 @@ mod tests {
         assert_eq!(native_key(Key::Enter), enigo::Key::Return);
         assert_eq!(native_key(Key::Space), enigo::Key::Space);
         assert_eq!(native_key(Key::Letter('ع')), enigo::Key::Unicode('ع'));
-        #[cfg(windows)]
-        {
-            assert_eq!(native_key(Key::Letter('v')), enigo::Key::Other(0x56));
-            assert_eq!(native_key(Key::Letter('3')), enigo::Key::Other(0x33));
-        }
-        #[cfg(not(windows))]
         assert_eq!(native_key(Key::Letter('A')), enigo::Key::Unicode('A'));
     }
 }

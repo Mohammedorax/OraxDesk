@@ -12,7 +12,7 @@
  *                          window's JS (see hooks/useLivePreview.ts)
  *
  * Tiles look themselves up by the SAME key the thumbnail store uses: a saved
- * host's profile id, or `discovered:<protocol>:<address>:<port>` for an ad-hoc session
+ * host's profile id, or `discovered:<address>:<port>` for an ad-hoc session
  * (see `sessionKeyOf` in `state/sessionActivity.ts`).
  *
  * The registry is a per-key subscription store rather than a plain context
@@ -35,9 +35,70 @@ import {
 import { Channel } from "@tauri-apps/api/core";
 import { emit } from "@tauri-apps/api/event";
 import type { ProtocolKind, SessionStats } from "../lib/types";
-import { DEFAULT_PORT, isProtocolKind } from "../lib/types";
-import { inTauri, safeInvoke, safeListen } from "../lib/tauri";
+import { isProtocolKind } from "../lib/types";
+import { readArchive, saveArchive } from "./sessionArchive";
+import { inTauri, listenFiles, safeInvoke, safeListen } from "../lib/tauri";
+import { trackTransfer, type TransferSignal, type TransferMark } from "./transferSummary";
 import { parsePreviewMessage, type PreviewMessage } from "../render/previewProtocol";
+import {
+  emptyActivity, observe, seedActivity, type SessionIdentity, type SupportEvent, type SupportSession,
+} from "./supportActivity";
+export type { SupportSession } from "./supportActivity";
+
+const SupportContext = createContext({
+  ...emptyActivity,
+  status: "ready" as "loading" | "ready" | "error",
+  restored: new WeakSet<SupportSession>(),
+  clearRecent: (): boolean => false,
+  retry: (): void => {},
+});
+export function useSupportActivity() {
+  return useContext(SupportContext);
+}
+const TransferContext = createContext({ active: 0, failed: 0 });
+export function useTransferSummary() {
+  return useContext(TransferContext);
+}
+
+function useObservedTransfers(live: SupportSession[], ready: boolean) {
+  const [rows, setRows] = useState<TransferMark[]>([]);
+  useEffect(() => {
+    if (!inTauri()) return;
+    let disposed = false;
+    const onSignal = (event: TransferSignal) => {
+      if (disposed || !event || event.type === "progress" || event.type === "checkpoint") return;
+      const now = Date.now();
+      setRows(previous => trackTransfer(previous, event, now));
+    };
+    const listeners = [listenFiles(onSignal), safeListen<TransferSignal>("files://summary", onSignal)];
+    return () => {
+      disposed = true;
+      for (const listener of listeners) void listener.then(unlisten => unlisten());
+    };
+  }, []);
+  const ids = useMemo(() => new Set(live.map(s => s.sessionId)), [live]);
+  useEffect(() => {
+    if (!ready || !rows.some(r => !ids.has(r.sessionId))) return;
+    setRows(previous => previous.filter(r => ids.has(r.sessionId)));
+  }, [ids, ready, rows]);
+  const until = rows.reduce((min, r) => Math.min(min, r.failedUntil ?? Infinity), Infinity);
+  useEffect(() => {
+    if (!Number.isFinite(until)) return;
+    const timer = window.setTimeout(() => {
+      setRows(previous => previous.filter(r => r.failedUntil === null || r.failedUntil > until));
+    }, Math.max(0, until - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [until]);
+  return useMemo(() => {
+    let active = 0, failed = 0;
+    for (const r of rows) {
+      if (!ids.has(r.sessionId)) continue;
+      if (r.failedUntil === null) active++;
+      else failed++;
+    }
+    return { active, failed };
+  }, [rows, ids]);
+}
 import {
   EMPTY_ACTIVITY,
   buildActivityLookup,
@@ -61,25 +122,19 @@ const SESSIONS_STATS_EVENT = "sessions://stats";
 const MAX_SAMPLES = 60;
 
 /** Flat payloads of `sessions://event` (Rust `app.emit`, camelCase). */
-type SessionsEventPayload =
-  | ({ type: "started" } & ActiveSessionRow)
-  | { type: "state"; sessionId: string; state: string }
-  | { type: "ended"; sessionId: string };
+type SessionsEventPayload = SupportEvent;
 
 /** Payload of `sessions://stats`, top-level camelCase, `stats` snake_case. */
-interface SessionsStatsPayload extends ActiveSessionRow {
-  stats: SessionStats;
-}
-
-/** One row of `list_active_sessions`. */
-interface ActiveSessionRow {
+interface SessionsStatsPayload {
   sessionId: string;
   profileId: string | null;
   address: string;
   port: number;
-  /** Optional because an older shell sends no such key. */
-  protocol?: ProtocolKind;
+  stats: SessionStats;
 }
+
+/** One row of `list_active_sessions`. */
+type ActiveSessionRow = SessionIdentity;
 
 // ------------------------------------------------------------------- state
 
@@ -127,13 +182,17 @@ const num = (v: unknown): number =>
   typeof v === "number" && Number.isFinite(v) ? v : 0;
 
 function blankSession(row: ActiveSessionRow, state: string): LiveSession {
-  const protocol = isProtocolKind(row.protocol) ? row.protocol : "vnc";
   return {
     sessionId: row.sessionId,
-    protocol,
+    // Carried so a tile can show which protocol is live on it. The tile KEY
+    // deliberately does not change: two protocols to one machine use
+    // different ports, so `discovered:<address>:<port>` is already distinct
+    // and a VNC and an RDP session to one box get two tiles, which is
+    // correct, they are two different things to look at.
+    protocol: isProtocolKind(row.protocol) ? row.protocol : "vnc",
     profileId: typeof row.profileId === "string" && row.profileId ? row.profileId : null,
     address: typeof row.address === "string" ? row.address : "",
-    port: Number.isFinite(row.port) ? row.port : DEFAULT_PORT[protocol],
+    port: num(row.port) || 5900,
     state,
     samples: [],
     latest: null,
@@ -145,6 +204,22 @@ function blankSession(row: ActiveSessionRow, state: string): LiveSession {
 // ---------------------------------------------------------------- provider
 
 export function SessionsProvider({ children }: { children: ReactNode }): ReactNode {
+  const [support, setSupport] = useState(() => ({ ...emptyActivity, recent: readArchive() }));
+  const [restored] = useState(() => new WeakSet(support.recent));
+  // Writes happen only on terminal events, never on input, stats or frames.
+  useEffect(() => { saveArchive(support.recent); }, [support.recent]);
+  const clearRecent = useCallback(() => {
+    if (!saveArchive([])) return false;
+    setSupport(previous => ({ ...previous, recent: [] }));
+    return true;
+  }, []);
+  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
+  const transfers = useObservedTransfers(support.live, status === "ready");
+  const [attempt, setAttempt] = useState(0);
+  const activity = useMemo(() => ({
+    ...support, status, restored, clearRecent, retry: () => setAttempt(value => value + 1),
+  }), [support, status, restored, clearRecent]);
+  const pendingSeed = useRef<Set<string> | null>(null);
   const [sessions, setSessions] = useState<Record<string, LiveSession>>({});
   const [previews, setPreviews] = useState<Record<string, PreviewFrame>>({});
 
@@ -210,6 +285,8 @@ export function SessionsProvider({ children }: { children: ReactNode }): ReactNo
 
   const onEvent = useCallback((ev: SessionsEventPayload): void => {
     if (!ev || typeof ev !== "object" || typeof ev.sessionId !== "string" || !ev.sessionId) return;
+    const now = Date.now();
+    setSupport(prev => observe(prev, ev, now));
     switch (ev.type) {
       case "started":
         sessionKeys.current.set(ev.sessionId, sessionKeyOf(ev));
@@ -338,31 +415,57 @@ export function SessionsProvider({ children }: { children: ReactNode }): ReactNo
         else unlisteners.push(fn);
       });
     };
-    hook<SessionsEventPayload>(SESSIONS_EVENT, onEvent);
-    hook<SessionsStatsPayload>(SESSIONS_STATS_EVENT, onStats);
-
-    // Seed with whatever is already connected (this window may have been
-    // reopened mid-session). The command lands with the Rust side of this
-    // feature; until then the safeInvoke fallback is just an empty seed.
-    void safeInvoke<ActiveSessionRow[]>("list_active_sessions", undefined, []).then((rows) => {
-      if (cancelled || !Array.isArray(rows)) return;
-      setSessions((prev) => {
-        let next = prev;
-        for (const row of rows) {
-          if (!row || typeof row.sessionId !== "string" || !row.sessionId) continue;
-          if (next[row.sessionId]) continue; // an event got here first, keep it
-          if (next === prev) next = { ...prev };
-          next[row.sessionId] = blankSession(row, "connected");
-        }
-        return next;
-      });
+    // A viewer can end while a slower registry read is in flight.
+    hook<SessionsEventPayload>(SESSIONS_EVENT, ev => {
+      if (ev?.type === "ended") pendingSeed.current?.add(ev.sessionId);
+      onEvent(ev);
     });
+    hook<SessionsStatsPayload>(SESSIONS_STATS_EVENT, onStats);
 
     return () => {
       cancelled = true;
       for (const fn of unlisteners) fn();
     };
   }, [onEvent, onStats]);
+
+  // Retrying a registry read must never resubscribe to session or frame traffic.
+  useEffect(() => {
+    const retired = new Set<string>();
+    pendingSeed.current = retired;
+    setStatus("loading");
+    const timeout = window.setTimeout(() => {
+      pendingSeed.current = null;
+      setStatus("error");
+    }, 8000);
+    void safeInvoke<ActiveSessionRow[] | null>("list_active_sessions", undefined, inTauri() ? null : []).then(snapshot => {
+      if (pendingSeed.current !== retired) return;
+      window.clearTimeout(timeout);
+      pendingSeed.current = null;
+      if (!Array.isArray(snapshot)) {
+        setStatus("error");
+        return;
+      }
+      setStatus("ready");
+      const rows = snapshot.filter(row => !retired.has(row?.sessionId));
+      const now = Date.now();
+      setSupport(prev => seedActivity(prev, rows, now));
+      setSessions((prev) => {
+        let next = prev;
+        for (const row of rows) {
+          if (!row || typeof row.sessionId !== "string" || !row.sessionId) continue;
+          if (next[row.sessionId]) continue; // an event got here first, keep it
+          if (next === prev) next = { ...prev };
+          next[row.sessionId] = blankSession(row, row.state ?? "open");
+        }
+        return next;
+      });
+    });
+
+    return () => {
+      window.clearTimeout(timeout);
+      pendingSeed.current = null;
+    };
+  }, [attempt]);
 
   // Binary preview lane: the shell relays raw JPEG from session windows to this
   // one channel. A stale shell that has no such command simply leaves tiles on
@@ -447,7 +550,9 @@ export function SessionsProvider({ children }: { children: ReactNode }): ReactNo
   return (
     <SessionStoreContext.Provider value={store}>
       <LivePreviewsContext.Provider value={livePreviewsValue}>
-        {children}
+        <SupportContext.Provider value={activity}>
+          <TransferContext.Provider value={transfers}>{children}</TransferContext.Provider>
+        </SupportContext.Provider>
       </LivePreviewsContext.Provider>
     </SessionStoreContext.Provider>
   );

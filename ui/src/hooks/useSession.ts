@@ -4,7 +4,8 @@
  * callbacks straight to the renderer, it NEVER touches React state. Only
  * low-frequency state (connection state, stats, prompts) is React state.
  */
-import { type SetStateAction, useCallback, useEffect, useReducer, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { loadSettings } from "../state/SettingsContext";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import {
   cancelCredentials,
@@ -15,6 +16,7 @@ import {
   safeListen,
 } from "../lib/tauri";
 import { tNow } from "../lib/i18n";
+import { hasDisplayStats } from "../lib/supportHealth";
 import { updateConnectionQuality, type ConnectionQuality } from "../lib/connectionQuality";
 import {
   mockCredentialRequest,
@@ -30,7 +32,10 @@ import {
   parseFrameMessage,
   bindDetachedRgba,
   MSG_RGBA_HEADER,
+  MSG_PICTURE_EPOCH,
   type FrameMessage,
+  type WireRect,
+  RectFormat,
 } from "../render/frameProtocol";
 import { encodeTerminalInput, encodeTerminalResize } from "../render/input";
 import type { PromptAnswer } from "../lib/credentials";
@@ -49,6 +54,8 @@ import type {
 import { DEFAULT_PORT, isProtocolKind } from "../lib/types";
 
 export interface SessionBridge {
+  onTransportReset?: () => void;
+  onBoundaryVideo?: (rect: WireRect) => Promise<boolean>;
   onFrame: (msg: FrameMessage) => void;
   onDesktopResize: (width: number, height: number) => void;
   onCursorShape: (w: number, h: number, hx: number, hy: number, rgba: Uint8Array) => void;
@@ -60,7 +67,7 @@ export interface SessionBridge {
    * or RDP session never receives this message type, so a bridge that ignores
    * it is not losing anything.
    */
-  onPty: (stream: number, bytes: Uint8Array) => void;
+  onPty: (stream: number, bytes: Uint8Array, onConsumed?: () => void) => void;
 }
 
 /**
@@ -124,6 +131,9 @@ export interface SshHostKeyPromptState {
 }
 
 export interface SessionApi {
+  /** Monotonic start of the current observed, uninterrupted connection. */
+  connectedSince: number | null;
+  lastRecovery: number | null;
   boundaryControl: boolean | null;
   boundaryFiles: boolean;
   boundaryClipboard: boolean;
@@ -131,7 +141,6 @@ export interface SessionApi {
   boundaryScreenQuality: boolean;
   audioReady: boolean;
   state: SessionState;
-  established: boolean;
   desktopName: string;
   /**
    * The server's monitor layout, empty until (and unless) it sends an
@@ -141,8 +150,6 @@ export interface SessionApi {
   screens: RemoteScreen[];
   stats: SessionStats | null;
   connectionQuality: ConnectionQuality | null;
-  firstFrameMs: number | null;
-  recoveryFrameMs: number | null;
   certPrompt: CertPromptState | null;
   /** The SSH tunnel gateway needs a trust decision before connecting. */
   sshHostKeyPrompt: SshHostKeyPromptState | null;
@@ -188,7 +195,6 @@ export interface SessionApi {
   /** Re-fetch the whole screen every second (manual staleness override). */
   setAlwaysRefresh: (enabled: boolean) => void;
   refreshScreen: () => void;
-  acknowledgeFrame: (token: number) => void;
   requestResize: (width: number, height: number) => void;
   sendClipboard: (text: string) => Promise<void>;
   releaseAllKeys: () => void;
@@ -359,15 +365,24 @@ export function useSession(
 ): SessionApi {
   const audioMutedRef = useRef(audioMuted);
   audioMutedRef.current = audioMuted;
-  const [{ state, established }, setState] = useReducer(
-    (previous: { state: SessionState; established: boolean }, update: SetStateAction<SessionState>) => {
-      const next = typeof update === "function" ? update(previous.state) : update;
-      return next === previous.state
-        ? previous
-        : { state: next, established: previous.established || next.state === "connected" };
-    },
-    { state: { state: "connecting" }, established: false },
-  );
+  const [state, setState] = useState<SessionState>({ state: "connecting" });
+  const [connectedSince, setConnectedSince] = useState<number | null>(null);
+  const [lastRecovery, setLastRecovery] = useState<number | null>(null);
+  const recovering = useRef(false);
+  useEffect(() => {
+    if (state.state === "connected") {
+      setConnectedSince(performance.now());
+      if (recovering.current) setLastRecovery(Date.now());
+      recovering.current = false;
+    } else {
+      setConnectedSince(null);
+      if (state.state === "reconnecting") recovering.current = true;
+      if (state.state === "disconnected") {
+        recovering.current = false;
+        setLastRecovery(null);
+      }
+    }
+  }, [state.state]);
   const [desktopName, setDesktopName] = useState(params.name);
   const [boundaryFiles, setBoundaryFiles] = useState(false);
   const [boundaryAudio, setBoundaryAudio] = useState(false);
@@ -378,8 +393,19 @@ export function useSession(
   const [screens, setScreens] = useState<RemoteScreen[]>([]);
   const [stats, setStats] = useState<SessionStats | null>(null);
   const [connectionQuality, setConnectionQuality] = useState<ConnectionQuality | null>(null);
-  const [firstFrameMs, setFirstFrameMs] = useState<number | null>(null);
-  const [recoveryFrameMs, setRecoveryFrameMs] = useState<number | null>(null);
+  // Independent one-shot expiry for 1 Hz feeds. A fresh route event must
+  // never keep an old throughput measurement alive, or vice versa.
+  useEffect(() => {
+    if (!stats) return;
+    const timer = window.setTimeout(() => setStats(value => value === stats ? null : value), 5000);
+    return () => window.clearTimeout(timer);
+  }, [stats]);
+  useEffect(() => {
+    if (!connectionQuality) return;
+    const timer = window.setTimeout(() =>
+      setConnectionQuality(value => value === connectionQuality ? null : value), 5000);
+    return () => window.clearTimeout(timer);
+  }, [connectionQuality]);
   const [certPrompt, setCertPrompt] = useState<CertPromptState | null>(null);
   const [sshHostKeyPrompt, setSshHostKeyPrompt] = useState<SshHostKeyPromptState | null>(null);
   const [credentialRequest, setCredentialRequest] = useState<CredentialRequest | null>(null);
@@ -429,11 +455,6 @@ export function useSession(
      * session for it to reach.
      */
     let connectInFlight = false;
-    let firstFrameStarted: number | null = null;
-    let recoveryStarted: number | null = null;
-    let recovered = false;
-    setFirstFrameMs(null);
-    setRecoveryFrameMs(null);
 
     if (!inTauri()) {
       // Browser dev: run a small synthetic session so the screen is explorable.
@@ -464,16 +485,17 @@ export function useSession(
     void initTrace();
     const channel = new Channel<ArrayBuffer>();
     let pendingRgba: ArrayBuffer | null = null;
-    const receiveFrame = (frame: FrameMessage): void => {
-      if (firstFrameStarted !== null) {
-        setFirstFrameMs(performance.now() - firstFrameStarted);
-        firstFrameStarted = null;
-      }
-      if (recovered && recoveryStarted !== null) {
-        setRecoveryFrameMs(performance.now() - recoveryStarted);
-        recoveryStarted = null;
-      }
-      bridgeRef.current.onFrame(frame);
+    let pictureEpoch = 0;
+    let confirmedEpoch = 0;
+    let retiredEpoch = 0;
+    let skippedEpoch = 0;
+    const boundary = params.protocol === "boundary";
+    // Reject late frames on both sides of a reconnect. If a fresh frame
+    // wins the race with the control event, request a complete repaint once.
+    const acceptPicture = () => {
+      if (!boundary || (confirmedEpoch > 0 && pictureEpoch === confirmedEpoch)) return true;
+      skippedEpoch = pictureEpoch;
+      return false;
     };
     channel.onmessage = (data: ArrayBuffer) => {
       if (cancelled) return;
@@ -482,17 +504,24 @@ export function useSession(
         pendingRgba = null;
         const frame = bindDetachedRgba(header, data);
         if (frame) {
+          if (!acceptPicture()) return;
           traceMark("frame_rx", header.byteLength + data.byteLength);
-          receiveFrame(frame);
+          bridgeRef.current.onFrame(frame);
           return;
         }
         console.warn("[render] detached RGBA payload did not match its descriptor");
       }
       switch (messageType(data)) {
+        case MSG_PICTURE_EPOCH:
+          if (boundary && data.byteLength === 5) {
+            pictureEpoch = new DataView(data).getUint32(1, true);
+          }
+          break;
         case MSG_RGBA_HEADER:
-          if ([26,30,34,38].includes(data.byteLength)) pendingRgba = data;
+          if (data.byteLength === 26) pendingRgba = data;
           break;
         case MSG_FRAMEBUFFER: {
+          if (!acceptPicture()) break;
           traceMark("frame_rx", data.byteLength);
           const msg = parseFrameMessage(data);
           // A parse failure silently discards a WHOLE update: every region it
@@ -502,7 +531,22 @@ export function useSession(
             console.warn(`[render] frame message failed to parse (${data.byteLength}B), update dropped`);
             break;
           }
-          receiveFrame(msg);
+          const [rect] = msg.rects;
+          if (params.protocol === "boundary" && rect?.format === RectFormat.H264) {
+            const sessionId = sessionIdRef.current;
+            const token = (rect.h264Flags ?? 0) >>> 2;
+            traceMark("avc_rx", token);
+            const ack = (ok: boolean) => {
+              if (!cancelled && sessionId === sessionIdRef.current) {
+                void safeInvoke("ack_boundary_video", { sessionId, token, ok }, null);
+              }
+            };
+            const upload = bridgeRef.current.onBoundaryVideo;
+            if (!upload || msg.rects.length !== 1) ack(false);
+            else void upload(rect).then(ack, () => ack(false));
+            break;
+          }
+          bridgeRef.current.onFrame(msg);
           break;
         }
         case MSG_CURSOR: {
@@ -523,7 +567,14 @@ export function useSession(
             console.warn(`[render] pty message failed to parse (${data.byteLength}B), dropped`);
             break;
           }
-          bridgeRef.current.onPty(msg.stream, msg.bytes);
+          // Checkpoint/restore are control messages, not output credit.
+          const onConsumed = msg.stream <= 1 ? (): void => {
+            void safeInvoke("ack_session_pty", {
+              sessionId: sessionIdRef.current,
+              bytes: msg.bytes.byteLength,
+            }, null);
+          } : undefined;
+          bridgeRef.current.onPty(msg.stream, msg.bytes, onConsumed);
           break;
         }
         default:
@@ -539,20 +590,23 @@ export function useSession(
         case "state-changed": {
           const next = normalizeState(ev.state);
           if (!next) break; // unknown/garbled, never render it
-          setState(next);
-          if (next.state === "reconnecting") {
-            if (recoveryStarted === null) {
-              recoveryStarted = performance.now();
-              setRecoveryFrameMs(null);
+          if (boundary && next.state === "connected") {
+            const epoch = ev.pictureEpoch ?? 0;
+            if (Number.isInteger(epoch) && epoch > retiredEpoch && epoch <= 0xffffffff) {
+              if (confirmedEpoch && confirmedEpoch !== epoch) bridgeRef.current.onTransportReset?.();
+              confirmedEpoch = epoch;
+              if (skippedEpoch === epoch) {
+                skippedEpoch = 0;
+                void safeInvoke("refresh_session", {sessionId: ev.sessionId ?? sessionIdRef.current}, null);
+              }
             }
-            recovered = false;
-          } else if (next.state === "connected") {
-            recovered = true;
-          } else if (next.state === "disconnected") {
-            recoveryStarted = null;
-            recovered = false;
           }
+          setState(next);
           if (next.state === "connecting" || next.state === "reconnecting" || next.state === "disconnected") {
+            retiredEpoch = Math.max(retiredEpoch, confirmedEpoch);
+            confirmedEpoch = 0;
+            inputPending.current.length = 0;
+            bridgeRef.current.onTransportReset?.();
             setConnectionQuality(null);
             setStats(null);
             permissionRevision++;
@@ -635,7 +689,7 @@ export function useSession(
           setCredentialRequest(ev.request);
           break;
         case "stats":
-          setStats(ev.stats);
+          setStats(hasDisplayStats(ev.stats) ? ev.stats : null);
           break;
         case "boundary-network":
           setConnectionQuality((quality) => updateConnectionQuality(quality, ev));
@@ -710,7 +764,6 @@ export function useSession(
         const boundaryPassword = temporaryPassword.current;
         temporaryPassword.current = undefined;
         const attaching = params.handoff && connectNonce === 0;
-        if (!attaching && params.protocol !== "ssh") firstFrameStarted = performance.now();
         const outcome = attaching
           ? await invoke<SessionConnectOutcome>("attach_session_view", { sessionId: params.sessionId, onEvent: channel })
           : await invoke<SessionConnectOutcome>("connect_session", {
@@ -719,13 +772,13 @@ export function useSession(
           address: params.address,
           port: params.port,
           protocol: params.protocol,
-          displayName: params.name,
           // Retrying after a rejected password must not replay it, ask.
           ignoreStoredCredentials: repromptRef.current,
           // Answers a previous ssh-host-key-prompt outcome, once.
           acceptSshHostKey,
           audioMuted: audioMutedRef.current,
           boundaryPassword,
+          deviceName: loadSettings().deviceName?.trim() || undefined,
           // The viewport in physical pixels, so an RDP session can ask for a
           // desktop that fits rather than the specification's 1024 by 768.
           // The canvas is not mounted yet at this point, so the measurement
@@ -746,11 +799,9 @@ export function useSession(
         if (attaching && !cancelled) {
           // The handoff URL is single-use. A later viewer retry follows the
           // ordinary session-window path while keeping the same session id.
-          if (new URLSearchParams(window.location.search).has("handoff")) {
-            const viewerUrl = new URL(window.location.href);
-            viewerUrl.searchParams.delete("handoff");
-            window.history.replaceState(window.history.state, "", viewerUrl);
-          }
+          const viewerUrl = new URL(window.location.href);
+          viewerUrl.searchParams.delete("handoff");
+          window.history.replaceState(window.history.state, "", viewerUrl);
           if (params.protocol !== "ssh") void safeInvoke("refresh_session", { sessionId: params.sessionId }, null);
         }
         repromptRef.current = false;
@@ -1016,8 +1067,14 @@ export function useSession(
       });
   }, []);
 
+  const retryInFlight = useRef(false);
   const reconnectNow = useCallback((): void => {
-    void safeInvoke("reconnect_now", { sessionId: sid() }, null);
+    // A duplicate command arriving in a newly connected session would
+    // interrupt it again. Keep just one pending native request.
+    if (retryInFlight.current) return;
+    retryInFlight.current = true;
+    void safeInvoke("reconnect_now", { sessionId: sid() }, null)
+      .finally(() => { retryInFlight.current = false; });
   }, []);
 
   const setQuality = useCallback((preset: QualityPreset): void => {
@@ -1044,10 +1101,6 @@ export function useSession(
 
   const setPresentationVisible = useCallback(async (visible: boolean): Promise<void> => {
     await safeInvoke("set_session_presentation", { sessionId: sid(), visible }, null);
-  }, []);
-
-  const acknowledgeFrame = useCallback((token: number): void => {
-    void safeInvoke("boundary_frame_presented", {sessionId: sid(), token}, null);
   }, []);
 
   const refreshScreen = useCallback((): void => {
@@ -1087,7 +1140,7 @@ export function useSession(
       if (!inTauri()) {
         // Browser dev: same journey, minus the IPC (see mock.ts). Ad-hoc
         // sessions fall back to the endpoint key the shell uses.
-        const key = mockThumbnailKey(params.profileId, params.protocol, params.address, params.port);
+        const key = mockThumbnailKey(params.profileId, params.address, params.port);
         if (key) saveMockThumbnail(key, width, height, rgba);
         return key !== null;
       }
@@ -1211,9 +1264,9 @@ export function useSession(
   }, []);
 
   return {
-    state, established, desktopName, boundaryControl, boundaryFiles, boundaryClipboard, boundaryAudio, audioReady, screens, stats, certPrompt, sshHostKeyPrompt, credentialRequest, lastCredentialAnswer, remoteClipboard, bellTick,
-    sshAttached, sshNotice, connectionQuality, firstFrameMs, recoveryFrameMs, boundaryScreenQuality,
-    sendInput, sendTerminalInput, sendTerminalResize, disconnect, reconnectNow, setQuality, setViewOnly, setPresentationVisible, refreshScreen, acknowledgeFrame,
+    state, connectedSince, lastRecovery, desktopName, boundaryControl, boundaryFiles, boundaryClipboard, boundaryAudio, audioReady, screens, stats, certPrompt, sshHostKeyPrompt, credentialRequest, lastCredentialAnswer, remoteClipboard, bellTick,
+    sshAttached, sshNotice, connectionQuality, boundaryScreenQuality,
+    sendInput, sendTerminalInput, sendTerminalResize, disconnect, reconnectNow, setQuality, setViewOnly, setPresentationVisible, refreshScreen,
     requestResize, sendClipboard, releaseAllKeys, captureThumbnail, trustCertificate, setAlwaysRefresh,
     dismissCertPrompt, acceptSshHostKey, dismissSshHostKeyPrompt,
     submitCredentials, dismissCredentialPrompt, retryConnect,

@@ -1,0 +1,123 @@
+/* SA Hazm supplies a narrow space before the Latin fallback runs. Scope the
+   English spacing correction to support chrome, outside the remote surface. */
+:is(.session-copy, [role="dialog"]:has(.session-copy)):lang(en),
+:is(.session-copy, [role="dialog"]:has(.session-copy)):lang(en) button {
+  word-spacing: .13em;
+}
+
+:is(.session-copy, [role="dialog"]:has(.session-copy)) :is(pre, code, .mono, [role="timer"], .xterm, input, [dir="auto"]) {
+  word-spacing: normal;
+}
+
+/* The remote desktop and xterm stay outside the UI styles. */
+.session-summary,
+.session-steps [aria-current="step"],
+.file-pane[data-focused="true"] > header {
+  background: color-mix(in srgb, var(--accent) 6%, var(--bg-surface));
+  color: var(--text-primary);
+  border-color: color-mix(in srgb, var(--accent) 21%, var(--bg-surface));
+}
+.session-copy [role="toolbar"] button[aria-label] {
+  min-width: 30px;
+  min-height: 32px;
+  justify-content: center;
+  border-radius: 6px;
+}
+.session-copy [role="toolbar"] button[aria-haspopup="dialog"] {
+  background: color-mix(in srgb, var(--accent) 7%, var(--bg-surface));
+}
+.session-copy [role="toolbar"] button[aria-haspopup="dialog"]:hover {
+  background: color-mix(in srgb, var(--accent) 13%, var(--bg-surface));
+}
+.session-copy [role="menu"] button {
+  min-height: 34px;
+  border-radius: 5px;
+  overflow-wrap: anywhere;
+}
+.session-copy [role="menu"] button[aria-checked="true"] {
+  background: color-mix(in srgb, var(--accent) 9%, var(--bg-surface));
+}
+:is(.session-copy, .session-panel-heading, .ssh-sidecar [role="alert"]) :is(button, summary, [role="listbox"]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.session-steps li { padding: 7px 10px; border-radius: 6px; font-size: 13px; }
+.session-steps [aria-current="step"] { font-weight: 600; }
+.session-steps li > span:first-child { flex-shrink: 0; }
+.session-recovery :is(.btn-primary, .btn-secondary),
+.ssh-sidecar [role="alert"] button,
+.file-manager :is(.btn-primary, .btn-secondary) { min-height: 34px; border-radius: 6px; }
+.session-recovery p, .ssh-sidecar [role="alert"] p { overflow-wrap: anywhere; line-height: 1.55; }
+.session-recovery summary { padding-block: 6px; color: var(--accent); }
+.session-panel-heading:lang(en), .ssh-sidecar [role="alert"]:lang(en) { word-spacing: .13em; }
+.session-panel-heading { flex-shrink: 0; }
+.session-panel-heading button, .file-pane header button, .file-queue button {
+  min-height: 30px;
+  min-width: 30px;
+  flex-shrink: 0;
+  border-radius: 6px;
+}
+.session-panel-heading button:not(.btn-secondary):hover,
+.file-pane header button:hover, .file-queue button:not(:disabled):hover { background-color: var(--bg-inset); }
+.ssh-sidecar [role="alert"] > div { max-height: 100%; overflow-y: auto; }
+.ssh-sidecar [role="alert"] .mono { word-spacing: normal; }
+
+/* The pane, not the application window, determines how many columns fit. */
+.file-manager {
+  container: file-manager / inline-size;
+  max-width: 100%;
+  max-height: 100%;
+  overscroll-behavior: contain;
+}
+.file-manager > :not(.file-panes) { flex-shrink: 0; }
+.file-panes { min-height: 235px; }
+.file-pane { container: file-pane / inline-size; }
+.file-pane > :is(header, nav, .grid, footer) { flex-shrink: 0; }
+.file-pane > header { background-color: var(--bg-inset); color: var(--text-secondary); }
+.file-pane[data-focused="true"] > header { color: var(--accent); }
+.file-pane nav { min-height: 36px; }
+.file-pane nav button { min-height: 26px; }
+.file-pane > .grid { font-size: 12px; font-weight: 500; }
+.file-pane > .grid button { min-height: 26px; }
+.file-pane [role="option"] { min-height: 33px; font-size: 13px; }
+.file-pane [role="option"] bdi { word-spacing: normal; }
+.file-pane [role="option"][aria-selected="true"] { background-color: color-mix(in srgb, var(--accent) 10%, var(--bg-surface)); }
+.file-actions > span:last-child { flex: 0 1 auto; line-height: 1.5; }
+.file-directions button { white-space: normal; overflow-wrap: anywhere; }
+.file-queue > div:first-child { background: var(--bg-inset); }
+.file-queue > ul { padding-block: 6px; }
+.file-queue li { background-color: var(--bg-surface); overflow-wrap: anywhere; }
+.file-queue > p { padding-block: 9px; font-size: 12px; }
+.file-queue [role="progressbar"] { height: 5px; }
+.file-manager .file-queue { max-height: clamp(105px, 25vh, 224px); }
+.quick-files .file-queue { border: 1px solid var(--border-subtle); border-radius: 7px; }
+.quick-files button { min-height: 34px; }
+@container file-pane (max-width: 420px) {
+  .file-pane > .grid { display: flex; flex-wrap: wrap; gap: 4px; justify-content: space-between; }
+  .file-pane [role="option"] {
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: 1px;
+    padding-block: 6px;
+  }
+  .file-pane [role="option"] > :last-child {
+    grid-column: 1 / -1;
+    padding-inline-start: 20px;
+    font-size: 11px;
+    text-align: start;
+  }
+}
+@container file-manager (max-width: 560px) {
+  .file-panes { flex-direction: column; min-height: 510px; }
+  .file-directions {
+    width: 100%;
+    padding: 6px;
+    border: 0;
+    flex-flow: row wrap;
+  }
+  .file-directions button { flex: 1 1 80px; }
+}
+@media (max-height: 500px) {
+  .file-manager { height: 100%; }
+  .file-actions { gap: 4px; padding-block: 5px; }
+  .session-steps li { padding-block: 4px; }
+}

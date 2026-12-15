@@ -313,7 +313,7 @@ async fn pump_events(
                 None => continue,
             },
             SshEvent::Output(bytes) => {
-                SessionEvent::Protocol(ProtocolEvent::Ssh(OutEvent::Output(bytes.into())))
+                SessionEvent::Protocol(ProtocolEvent::Ssh(OutEvent::Output(bytes.into_bytes())))
             }
             SshEvent::ResetTerminal(bytes) => {
                 SessionEvent::Protocol(ProtocolEvent::Ssh(OutEvent::ResetTerminal(bytes.into())))

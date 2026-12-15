@@ -7,6 +7,114 @@
 //! the shell and the UI ship a new event in separate commits.
 
 use crate::options::MultiplexerKind;
+use bytes::Bytes;
+use std::sync::{Arc, Mutex};
+
+const OUTPUT_BUFFER_BYTES: usize = 16 * 1024;
+const MAX_POOLED_OUTPUT_BYTES: usize = 64 * 1024;
+
+/// One cleared coalescing buffer per session, returned only after the final
+/// `Bytes` consumer releases it. Large one-off reads are not retained.
+#[derive(Debug, Default)]
+pub(crate) struct OutputBufferPool {
+    spare: Mutex<Option<Vec<u8>>>,
+}
+
+impl OutputBufferPool {
+    pub(crate) fn take(&self) -> Vec<u8> {
+        self.spare
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .unwrap_or_else(|| Vec::with_capacity(OUTPUT_BUFFER_BYTES))
+    }
+
+    pub(crate) fn output(self: &Arc<Self>, bytes: Vec<u8>) -> OutputBuffer {
+        OutputBuffer {
+            bytes: Bytes::from_owner(PooledOutput {
+                bytes: Some(bytes),
+                pool: self.clone(),
+            }),
+        }
+    }
+
+    fn recycle(&self, mut bytes: Vec<u8>) {
+        if bytes.capacity() > MAX_POOLED_OUTPUT_BYTES {
+            return;
+        }
+        bytes.clear();
+        let mut spare = self
+            .spare
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if spare.is_none() {
+            *spare = Some(bytes);
+        }
+    }
+
+    #[cfg(test)]
+    fn has_spare(&self) -> bool {
+        self.spare
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+    }
+}
+
+#[derive(Debug)]
+struct PooledOutput {
+    bytes: Option<Vec<u8>>,
+    pool: Arc<OutputBufferPool>,
+}
+
+impl AsRef<[u8]> for PooledOutput {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes.as_deref().unwrap_or_default()
+    }
+}
+
+impl Drop for PooledOutput {
+    fn drop(&mut self) {
+        if let Some(bytes) = self.bytes.take() {
+            self.pool.recycle(bytes);
+        }
+    }
+}
+
+/// Cheap to clone while queued; the allocation returns to its session pool
+/// only after every clone has gone away.
+#[derive(Clone, Debug)]
+pub struct OutputBuffer {
+    bytes: Bytes,
+}
+
+impl OutputBuffer {
+    pub(crate) fn into_bytes(self) -> Bytes {
+        self.bytes
+    }
+}
+
+impl From<Vec<u8>> for OutputBuffer {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes: Bytes::from(bytes),
+        }
+    }
+}
+
+impl AsRef<[u8]> for OutputBuffer {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes.as_ref()
+    }
+}
+
+impl std::ops::Deref for OutputBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_ref()
+    }
+}
 
 /// Where the session is right now.
 ///
@@ -67,7 +175,7 @@ pub enum TerminalState {
 pub enum SshEvent {
     StateChanged(TerminalState),
     /// Raw bytes from the remote PTY, in order.
-    Output(Vec<u8>),
+    Output(OutputBuffer),
     /// The remote asked the terminal to ring.
     Bell,
     /// The link dropped and these bytes must be written to the local
@@ -224,5 +332,47 @@ mod tests {
         .unwrap();
         assert_eq!(json["symbol"], "ssh-unresponsive");
         assert_eq!(json["canRetry"], true);
+    }
+
+    #[test]
+    fn pooled_output_is_reused_only_after_the_last_bytes_owner_drops() {
+        let pool = Arc::new(OutputBufferPool::default());
+        let mut data = pool.take();
+        data.extend_from_slice(b"byte exact");
+        let ptr = data.as_ptr();
+        let bytes = pool.output(data).into_bytes();
+        let last = bytes.clone();
+        drop(bytes);
+        assert!(!pool.has_spare(), "a live clone still owns the allocation");
+        assert_eq!(last.as_ref(), b"byte exact");
+        drop(last);
+        assert!(pool.has_spare());
+        let reused = pool.take();
+        assert_eq!(reused.as_ptr(), ptr);
+        assert!(reused.is_empty());
+        assert!(reused.capacity() >= OUTPUT_BUFFER_BYTES);
+    }
+
+    #[test]
+    fn out_of_order_output_completion_preserves_independent_buffers() {
+        let pool = Arc::new(OutputBufferPool::default());
+        let first = pool.output(b"first".to_vec()).into_bytes();
+        let second = pool.output(b"second".to_vec()).into_bytes();
+        drop(first);
+        assert!(pool.has_spare());
+        assert_eq!(second.as_ref(), b"second");
+        drop(second);
+        let reused = pool.take();
+        assert!(reused.is_empty());
+    }
+
+    #[test]
+    fn oversized_output_is_not_pinned_in_the_pool() {
+        let pool = Arc::new(OutputBufferPool::default());
+        drop(
+            pool.output(vec![0; MAX_POOLED_OUTPUT_BYTES + 1])
+                .into_bytes(),
+        );
+        assert!(!pool.has_spare());
     }
 }

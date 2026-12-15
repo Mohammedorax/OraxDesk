@@ -36,8 +36,10 @@ import { useLocalOffline } from "../hooks/useLocalOffline";
 import { useToasts } from "../state/ToastContext";
 import { useT } from "../lib/i18n";
 import { classNames } from "../lib/util";
-import { inTauri, safeInvoke, writeClipboard } from "../lib/tauri";
-import { sessionReport } from "../lib/sessionReport";
+import { inTauri, safeInvoke } from "../lib/tauri";
+import { useDiagnosticsPreview } from "../components/DiagnosticsPreview";
+import { SessionClock } from "../components/SessionClock";
+import { IconInfo } from "../components/icons";
 import type { SessionState } from "../lib/types";
 
 /**
@@ -155,7 +157,7 @@ export function SshSession({
       onDesktopResize: () => undefined,
       onCursorShape: () => undefined,
       onCursorPosition: () => undefined,
-      onPty: (stream, bytes) => {
+      onPty: (stream, bytes, onConsumed) => {
         const term = termRef.current;
         if (!term) return;
         if (stream === PTY_CHECKPOINT) {
@@ -189,7 +191,8 @@ export function SshSession({
         // the remote program said (FRAME_FORMAT.md msg_type=3). xterm decodes
         // UTF-8 itself and carries a partial sequence across writes, which is
         // exactly why the backend hands over bytes rather than a string.
-        term.write(bytes);
+        if (onConsumed) term.write(bytes, onConsumed);
+        else term.write(bytes);
       },
     }),
     [],
@@ -448,12 +451,11 @@ export function SshSession({
   // ------------------------------------------------------------- render
 
   const st = session.state;
-  const copyDiagnostics = (): void => {
-    void writeClipboard(sessionReport({
-      protocol: "ssh", state: st, quality: null, stats: null, size: null, localOffline,
-    })).then((copied) => push(copied ? "success" : "warning",
-      t(copied ? "session.diagnosticsCopied" : "session.diagnosticsCopyFailed")));
-  };
+  const diagnostics = useDiagnosticsPreview();
+  const reviewDiagnostics = () => diagnostics.review({
+    protocol: "ssh", state: st, quality: null, stats: null, size: null, localOffline,
+    sessionId: params.sessionId,
+  });
   const showConnecting =
     st.state === "resolving" || st.state === "connecting" ||
     st.state === "authenticating" || st.state === "negotiating" || st.state === "idle";
@@ -464,10 +466,18 @@ export function SshSession({
       {/* The same 48-pixel bar as the library and the settings dialog, so the
           top of a window does not move by a few pixels when a person switches
           between them. */}
-      <div className="flex min-h-12 shrink-0 items-center justify-between border-b border-subtle bg-surface px-4 py-1.5">
-        <h1 className="truncate text-sm font-semibold text-primary">{params.name}</h1>
-        <div className="flex items-center gap-3">
-          <span className="flex items-center gap-1.5 text-2xs text-tertiary">
+      {diagnostics.preview}
+      <div className="session-copy session-panel-heading flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-subtle bg-surface px-3 py-1.5">
+        <h1 className="min-w-0 flex-1 truncate text-sm font-semibold text-primary" title={params.name}>
+          <span className="me-2 rounded-sm bg-accent/10 px-2 py-1 text-xs text-accent">SSH</span><bdi>{params.name}</bdi>
+        </h1>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs text-secondary"><SessionClock since={session.connectedSince} /></span>
+          <button type="button" className="rounded-sm p-2 text-secondary hover:bg-inset" onClick={reviewDiagnostics}
+            aria-label={t("session.diagnosticsPreview")} title={t("session.diagnosticsPreview")} aria-haspopup="dialog">
+            <IconInfo size={16} />
+          </button>
+          <span role="status" className="flex items-center gap-1.5 text-xs text-secondary">
             <span className={classNames("h-1.5 w-1.5 rounded-full", pill.dot)} />
             {pill.label}
           </span>
@@ -486,7 +496,7 @@ export function SshSession({
       <div className="relative min-h-0 flex-1 bg-inset">
         <div ref={containerRef} className="h-full w-full px-3 py-2" />
 
-        {showConnecting ? <ConnectingOverlay state={st} name={params.name} /> : null}
+        {showConnecting ? <ConnectingOverlay state={st} name={params.name} onCancel={dismiss} /> : null}
 
         {st.state === "reconnecting" ? (
           <ReconnectOverlay
@@ -497,7 +507,7 @@ export function SshSession({
             symbol={st.symbol}
             onRetryNow={session.reconnectNow}
             onDisconnect={session.disconnect}
-            onCopyDiagnostics={copyDiagnostics}
+            onCopyDiagnostics={reviewDiagnostics}
           />
         ) : null}
 
@@ -506,13 +516,12 @@ export function SshSession({
             name={params.name}
             reason={st.reason}
             canRetry={st.can_retry}
-            established={session.established}
             symbol={st.symbol}
             profileId={params.profileId}
             onEditSecurity={null}
             onReconnect={session.retryConnect}
             onClose={dismiss}
-            onCopyDiagnostics={copyDiagnostics}
+            onCopyDiagnostics={reviewDiagnostics}
           />
         ) : null}
       </div>

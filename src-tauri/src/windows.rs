@@ -107,26 +107,23 @@ pub fn open_session_window(
     }
 
     let url = WebviewUrl::App(format!("index.html?{query}").into());
-    let window = WebviewWindowBuilder::new(app, &label, url)
+    let builder = WebviewWindowBuilder::new(app, &label, url);
+    #[cfg(windows)]
+    let builder = match app.try_state::<AlternateProfile>() {
+        Some(dir) => builder
+            .data_directory(dir.inner().0.clone())
+            .incognito(dir.inner().1),
+        None => builder,
+    };
+    let window = builder
         .title(title)
         .inner_size(1280.0, 800.0)
         .min_inner_size(640.0, 480.0)
         .center()
-        .visible(!cfg!(windows) && !params.handoff)
+        .visible(!params.handoff)
         .focused(params.focus)
         .build()?;
     apply_brand_icon(&window);
-    #[cfg(windows)]
-    {
-        crate::menu::watch_native_menu_loop(&window);
-        set_menu_visible(&window, false);
-        if !params.handoff {
-            window.show()?;
-            if params.focus {
-                let _ = window.set_focus();
-            }
-        }
-    }
     Ok(window)
 }
 
@@ -185,13 +182,8 @@ pub fn set_fullscreen_on_monitor(
 ) -> Result<(), String> {
     if !fullscreen {
         window.set_fullscreen(false).map_err(|e| e.to_string())?;
-        #[cfg(windows)]
-        dismiss_menu(window);
-        #[cfg(not(windows))]
-        {
-            set_menu_visible(window, true);
-            let _ = window.emit("menu://visibility", ());
-        }
+        set_menu_visible(window, true);
+        let _ = window.emit("menu://visibility", ());
         return Ok(());
     }
 
@@ -219,17 +211,8 @@ pub fn set_fullscreen_on_monitor(
             .map_err(|e| e.to_string())?;
     }
     window.set_fullscreen(true).map_err(|e| e.to_string())?;
-    #[cfg(windows)]
-    dismiss_menu(window);
-    #[cfg(not(windows))]
     set_menu_visible(window, false);
     Ok(())
-}
-
-#[cfg(windows)]
-pub fn dismiss_menu(window: &WebviewWindow) {
-    set_menu_visible(window, false);
-    let _ = window.emit_to(window.label(), "menu://dismiss", ());
 }
 
 /// Show or hide the window's menu bar.
@@ -245,14 +228,19 @@ pub fn dismiss_menu(window: &WebviewWindow) {
 pub fn set_menu_visible(window: &WebviewWindow, visible: bool) {
     #[cfg(not(target_os = "macos"))]
     {
-        let target = window.clone();
-        // Tauri's visibility query blocks while accessing the menu. Run the
-        // entire check and update on the UI thread so a queued relabel cannot
-        // wait on a menu lock held by the calling worker.
-        if let Err(error) =
-            window.run_on_main_thread(move || update_menu_visibility(&target, visible))
+        if window
+            .is_menu_visible()
+            .is_ok_and(|current| current == visible)
         {
-            tracing::debug!(visible, %error, "could not schedule menu visibility change");
+            return;
+        }
+        let r = if visible {
+            window.show_menu()
+        } else {
+            window.hide_menu()
+        };
+        if let Err(e) = r {
+            tracing::debug!(visible, "could not change menu visibility: {e}");
         }
     }
     #[cfg(target_os = "macos")]
@@ -261,20 +249,115 @@ pub fn set_menu_visible(window: &WebviewWindow, visible: bool) {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-fn update_menu_visibility(window: &WebviewWindow, visible: bool) {
-    if window
-        .is_menu_visible()
-        .is_ok_and(|current| current == visible)
-    {
+#[cfg(windows)]
+struct AlternateProfile(std::path::PathBuf, bool);
+
+// The Tauri event loop can retain managed state until the process exits.
+// Close only the lease created by this launch; never scan shared profiles.
+#[cfg(windows)]
+struct TemporaryBrowser(std::sync::Mutex<Option<tempfile::TempDir>>);
+
+#[cfg(windows)]
+pub(crate) fn finish_temporary_browser(app: &AppHandle) {
+    let Some(owner) = app.try_state::<TemporaryBrowser>() else {
         return;
-    }
-    let r = if visible {
-        window.show_menu()
-    } else {
-        window.hide_menu()
     };
-    if let Err(e) = r {
-        tracing::debug!(visible, "could not change menu visibility: {e}");
+    let lease = owner.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(dir) = lease {
+        if let Err(error) = dir.close() {
+            tracing::warn!(kind = ?error.kind(), "temporary WebView2 profile still in use");
+        }
     }
+}
+
+#[cfg(windows)]
+fn recovery_directory(app: &tauri::App) -> tauri::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("OraxDesk-browser-");
+    match builder.tempdir() {
+        Ok(dir) => return Ok(dir),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {}
+        Err(error) => return Err(error.into()),
+    }
+    let result = builder.tempdir_in(app.path().app_data_dir()?);
+    // A developer running a local test build may have access only to the
+    // build directory. Never put a shipping user's profile next to the app.
+    #[cfg(debug_assertions)]
+    if result.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+        && std::env::var_os("ORAXDESK_QA_COLD").is_some()
+    {
+        if let Some(parent) = std::env::current_exe()?.parent() {
+            return Ok(builder.tempdir_in(parent)?);
+        }
+    }
+    Ok(result?)
+}
+
+#[cfg(windows)]
+fn denied_profile(error: &tauri::Error) -> bool {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(current) = cause {
+        if let Some(io) = current.downcast_ref::<std::io::Error>() {
+            return io.kind() == std::io::ErrorKind::PermissionDenied;
+        }
+        cause = current.source();
+    }
+    format!("{error:?}").to_ascii_lowercase().contains("80070005")
+}
+
+#[cfg(windows)]
+fn temporary_browser(
+    app: &tauri::App,
+    config: &tauri::utils::config::WindowConfig,
+) -> tauri::Result<()> {
+    // Do not move or edit a profile we could not open. The TempDir lease
+    // must outlive every window, including detached viewers.
+    let lease = recovery_directory(app)?;
+    let dir = lease.path().to_path_buf();
+    tracing::warn!("WebView2 profile unavailable, opening an isolated temporary profile");
+    WebviewWindowBuilder::from_config(app, config)?
+        .data_directory(dir.clone())
+        .incognito(true)
+        .initialization_script("window.__ORAX_TEMPORARY_PROFILE__ = true;")
+        .build()?;
+    app.manage(AlternateProfile(dir, true));
+    app.manage(TemporaryBrowser(std::sync::Mutex::new(Some(lease))));
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn create_main(app: &tauri::App) -> tauri::Result<()> {
+    let config = app.config().app.windows.iter().find(|w| w.label == "main")
+        .expect("main window configuration");
+    for delay in [0, 200, 600, 1200] {
+        if delay > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
+        match WebviewWindowBuilder::from_config(app, config)?.build() {
+            Ok(_) => return Ok(()),
+            Err(error) if denied_profile(&error) => return temporary_browser(app, config),
+            Err(error) if format!("{error:?}").to_ascii_lowercase().contains("800700aa") => {
+                tracing::warn!(delay, "WebView2 profile busy, waiting for previous browser");
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    // A second installation may still own the browser profile. Keep its
+    // settings intact and share the alternate folder across detached tabs.
+    let dir = app.path().app_local_data_dir()?.join("WebViewRecovery");
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        if error.kind() == std::io::ErrorKind::PermissionDenied {
+            return temporary_browser(app, config);
+        }
+        return Err(error.into());
+    }
+    tracing::warn!("WebView2 still busy, opening a separate browser profile");
+    if let Err(error) = WebviewWindowBuilder::from_config(app, config)?.data_directory(dir.clone()).build() {
+        if denied_profile(&error) {
+            return temporary_browser(app, config);
+        }
+        return Err(error);
+    }
+    app.manage(AlternateProfile(dir, false));
+    Ok(())
 }

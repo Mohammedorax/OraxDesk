@@ -55,9 +55,9 @@ exclude = [
 ]
 
 [workspace.package]
-version = "1.3.6"
+version = "1.5.0"
 edition = "2021"
-rust-version = "1.95"
+rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 authors = ["Godwin Sam Josh"]
 repository = "https://github.com/Mohammedorax/OraxDesk"
@@ -80,11 +80,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # audio output for RDP redirection. cpal is the cross-platform device layer
 # (`wasapi`, `coreaudio`, `alsa`); the shell owns the device, the protocol
 # crate only produces PCM (`remote_core::AudioPacket`).
-cpal = "0.15"
+cpal = "0.18"
 
 # serialization
 serde = { version = "1", features = ["derive"] }
-serde_json = "1.0.157"
+serde_json = "1"
 
 # codecs
 # zlib-rs backend (PRD/01 §4): ~90% of the zlib/Tight/ZRLE decode path is
@@ -123,7 +123,7 @@ chacha20poly1305 = "0.10"
 
 # tls / ssh
 russh = "0.65"
-russh-sftp = "2.3"
+russh-sftp = "4.0"
 rustls = "0.23"
 # Legacy TLS backend, optional and off by default (AGENT_BRIEF V3-B, PRDRDP/10
 # P0.6). Only vnc-transport may name these, which crates/rdp-pdu/tests/
@@ -131,7 +131,7 @@ rustls = "0.23"
 # OpenSSL 3.5, the LTS branch supported to 2030-04-08; the default `vendored`
 # resolution picks the 3.6 branch, which goes end of life on 2026-11-01. Moving
 # this pin is an advisory policy decision, never a `cargo update`.
-openssl = { version = "0.10.81", features = ["vendored"] }
+openssl = { version = "0.10.82", features = ["vendored"] }
 openssl-src = "=300.5.5"
 tokio-openssl = "0.6"
 tokio-rustls = "0.26"
@@ -139,43 +139,43 @@ rustls-pki-types = "1"
 webpki-roots = "1"
 
 # discovery
-mdns-sd = "0.20"
-netdev = "0.45"
+mdns-sd = "0.22"
+netdev = "0.48"
 mac_address = "1"
 
 # storage
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 keyring = "4"
 directories = "6"
 
 # images
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-xcap = "0.9.8"
+xcap = "0.10"
 enigo = "0.6.1"
-eframe = { version = "0.36.2", default-features = false, features = ["accesskit", "default_fonts", "glow", "x11", "wayland"] }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow", "x11", "wayland"] }
 async-trait = "0.1"
 tempfile = "3"
-if-addrs = "0.15"
+if-addrs = "0.16"
 open = "5"
 
 boundary-session = { path = "crates/boundary-session" }
 boundary-codes = { path = "crates/boundary-codes" }
 boundary-platform = { path = "crates/boundary-platform" }
 boundary-provision = { path = "crates/boundary-provision" }
-iroh = "1.2"
-getrandom = "0.3"
+iroh = "1.7"
+getrandom = "0.4"
 axum = "0.8"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 fast_image_resize = "6"
 
 # misc
-socket2 = { version = "0.5", features = ["all"] }
+socket2 = { version = "0.6", features = ["all"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 bytes = "1"
 byteorder = "1"
 hex = "0.4"
-base64 = "0.22"
-parking_lot = "0.12"
+base64 = "0.23"
+parking_lot = "0.13"
 
 [profile.release]
 opt-level = 3

@@ -70,7 +70,7 @@ it("opens a pasted device through the registry without saving it by default", as
   await render();
   await pasteNumber();
   await submit();
-  expect(calls.lookup).toHaveBeenCalledWith("", "910002600");
+  expect(calls.lookup).toHaveBeenCalledWith("", "910002600", true);
   expect(calls.save).not.toHaveBeenCalled();
   expect(calls.open).toHaveBeenCalledWith(
     { address: "d".repeat(64), port: 0, protocol: "boundary", title: "910002600" },
@@ -97,7 +97,7 @@ it("opens a device from the embedded form while its registry field is still load
   expect(document.querySelector<HTMLInputElement>('input[type="url"]')?.value).toBe("");
   await pasteNumber();
   await submit();
-  expect(calls.lookup).toHaveBeenCalledExactlyOnceWith("", "910002600");
+  expect(calls.lookup).toHaveBeenCalledExactlyOnceWith("", "910002600", true);
   expect(calls.open).toHaveBeenCalledOnce();
   expect(calls.remember).not.toHaveBeenCalled();
   await act(async () => { showOrigin("https://registry.example"); });

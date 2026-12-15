@@ -4,6 +4,9 @@ version.workspace = true
 edition = "2024"
 license.workspace = true
 
+[features]
+experimental-avc = []
+
 # boundary-session also has an example named `probe`; two targets with the
 # same name collide on `target/debug/examples/probe.exe`. Keep the file name
 # and give the built example a unique one.
@@ -15,7 +18,7 @@ path = "examples/probe.rs"
 anyhow.workspace = true
 boundary-session.workspace = true
 image.workspace = true
-xcap = "0.9.8"
+xcap = "0.10"
 enigo = "0.6.1"
 arboard = { version = "3", default-features = false }
 
@@ -33,3 +36,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_StationsAndDesktops",
     "Win32_System_Threading",
 ] }
+
+fast_image_resize.workspace = true
+
+[build-dependencies]
+cc = "1"

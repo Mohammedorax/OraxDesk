@@ -5,7 +5,8 @@
   "type": "module",
   "description": "OraxDesk device registry and signal code API (Cloudflare Worker + D1).",
   "scripts": {
-    "test": "npm run test:schema && npm run lint:openapi && npm run test:worker",
+    "company:build": "esbuild company/portal.js --bundle --minify --outfile=company/public/app.js",
+    "test": "node --test company/metrics.test.mjs && npm run test:schema && npm run lint:openapi && npm run test:worker",
     "test:schema": "node --test test/schema.test.mjs",
     "test:worker": "vitest run",
     "lint:openapi": "node scripts/lint-openapi.mjs",
@@ -15,11 +16,16 @@
     "deploy": "wrangler deploy"
   },
   "devDependencies": {
-    "@cloudflare/vitest-plugin": "^1.4.4",
-    "@cloudflare/workers-types": "^5.20261006.1",
-    "typescript": "^5.7.0",
-    "vitest": "~4.1.0",
-    "wrangler": "^4.0.0",
+    "@auth0/auth0-spa-js": "2.31.0",
+    "@cloudflare/vitest-plugin": "^1.11.3",
+    "@cloudflare/workers-types": "^5.20261209.1",
+    "esbuild": "0.28.2",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.173.1",
     "yaml": "^2.9.1"
+  },
+  "dependencies": {
+    "jose": "6.3.1"
   }
 }

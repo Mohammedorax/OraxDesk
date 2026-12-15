@@ -189,7 +189,7 @@ describe("editing a saved Mac", () => {
 });
 
 describe("duplicate endpoints", () => {
-  it("requires an explicit override before saving another copy", async () => {
+  it("lets an existing duplicate be renamed but refuses moving it onto another saved endpoint", async () => {
     const onSave = vi.fn();
     await act(async () => {
       root.render(
@@ -205,19 +205,44 @@ describe("duplicate endpoints", () => {
               address: "192.168.1.3",
               port: 5900,
             },
+            { ...blankHostProfile(), id: "desk", friendlyName: "Desk", address: "desk.test" },
           ],
           onSave,
           onClose: () => {},
         }),
       );
     });
-    expect(host.textContent).toContain(
-      t("host.duplicateWarning", { name: "Another Mac" }),
-    );
+    type(field(t("host.name")), "Office");
     await act(async () => button(t("host.saveChanges")).click());
+    expect(onSave).toHaveBeenCalledOnce();
+    type(field(t("host.address")), "DESK.TEST.");
+    expect(host.textContent).toContain(t("host.duplicateWarning", { name: "Desk" }));
+    await act(async () => button(t("host.saveChanges")).click());
+    expect(onSave).toHaveBeenCalledOnce();
+  });
+
+  it("returns to the address when a matching host appears while entering access settings", async () => {
+    const onSave = vi.fn();
+    const draft = draftFromHost(null, { address: "[2001:db8::1]" });
+    const other = { ...blankHostProfile(), id: "other", friendlyName: "Lab", address: "2001:db8:0:0:0:0:0:1" };
+    const render = async (existingHosts: typeof other[]) => {
+      await act(async () => root.render(createElement(HostDialog, {
+        draft, groups: [], tags: [], existingHosts, onSave, onClose: vi.fn(),
+      })));
+    };
+    const submit = () => act(() => host.querySelector<HTMLButtonElement>("button[type=submit]")!.click());
+    await render([]);
+    submit();
+    expect(host.querySelector("input[type=password]")).toBeTruthy();
+    await render([other]);
+    expect(host.textContent).toContain(t("host.duplicateWarning", { name: "Lab" }));
+    submit();
+    expect(document.activeElement).toBe(field(t("host.address")));
+    submit();
     expect(onSave).not.toHaveBeenCalled();
-    await act(async () => field(t("host.saveDuplicate")).click());
-    await act(async () => button(t("host.saveChanges")).click());
+    type(field(t("host.port")), "5901");
+    submit();
+    submit();
     expect(onSave).toHaveBeenCalledOnce();
   });
 });

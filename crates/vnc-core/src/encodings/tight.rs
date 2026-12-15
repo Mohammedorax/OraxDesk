@@ -135,7 +135,8 @@ async fn decode_basic<R: AsyncRead + Unpin>(
     };
 
     let total = row_bytes * h;
-    let data = match stream {
+    let raw;
+    let data: &[u8] = match stream {
         Some(s) if total >= MIN_BYTES_TO_COMPRESS => {
             let clen = read_compact_len(reader).await?;
             let compressed = read_exact_vec(reader, clen, "tight").await?;
@@ -149,7 +150,10 @@ async fn decode_basic<R: AsyncRead + Unpin>(
             out
         }
         // < 12 bytes, or the no-zlib variant: raw bytes, no length prefix.
-        _ => read_exact_vec(reader, total, "tight").await?,
+        _ => {
+            raw = read_exact_vec(reader, total, "tight").await?;
+            &raw
+        }
     };
     let data = &data[..total];
 
@@ -261,11 +265,16 @@ fn undo_gradient_compact(data: &[u8], w: usize, h: usize) -> Vec<u8> {
             .zip(prev.iter_mut())
         {
             let u = *up;
-            let mut px = [0u8; 3];
-            for c in 0..3 {
-                let pred = (left[c] as i32 + u[c] as i32 - upleft[c] as i32).clamp(0, 255) as u8;
-                px[c] = s[c].wrapping_add(pred);
-            }
+            // Unrolled: the predictor is a three-lane dependency, and the
+            // loop form added a bounds-checked indexed update per lane.
+            let pred0 = (left[0] as i32 + u[0] as i32 - upleft[0] as i32).clamp(0, 255) as u8;
+            let pred1 = (left[1] as i32 + u[1] as i32 - upleft[1] as i32).clamp(0, 255) as u8;
+            let pred2 = (left[2] as i32 + u[2] as i32 - upleft[2] as i32).clamp(0, 255) as u8;
+            let px = [
+                s[0].wrapping_add(pred0),
+                s[1].wrapping_add(pred1),
+                s[2].wrapping_add(pred2),
+            ];
             d[..3].copy_from_slice(&px);
             d[3] = 255;
             *up = px;
@@ -504,6 +513,21 @@ mod tests {
     /// API changed in zune-jpeg 0.5. The fixture is 8x8, left half pure red
     /// and right half pure blue, so a channel-order or stride regression is
     /// visible rather than subtle.
+
+    #[test]
+    fn zune_jpeg_options_keep_platform_simd_enabled() {
+        let options = zune_jpeg::zune_core::options::DecoderOptions::default();
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert!(options.use_sse2(), "x86_64 SSE2 path must remain enabled");
+            assert!(
+                options.use_avx2(),
+                "AVX2 is selected when the CPU supports it"
+            );
+        }
+        #[cfg(target_arch = "aarch64")]
+        assert!(options.use_neon(), "aarch64 NEON path must remain enabled");
+    }
 
     #[test]
     fn decode_jpeg_to_rgba_returns_rgba_pixels() {

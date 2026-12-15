@@ -4,7 +4,9 @@ import { useT } from "../lib/i18n";
 import { fuzzyMatch } from "../lib/util";
 import type { HostProfile } from "../lib/types";
 import { Dialog } from "./primitives";
-import { IconMonitor, IconZap } from "./icons";
+import { IconMonitor, IconSearch, IconZap } from "./icons";
+import { protocolLabel } from "../lib/types";
+import "../styles/supportTools.css";
 
 export interface PaletteAction {
   id: string;
@@ -47,7 +49,8 @@ export function CommandPalette({
         out.push({
           key: `host-${h.id}`,
           label: h.friendlyName,
-          sub: `${h.address}:${h.port}`,
+          sub: h.protocol === "boundary" ? h.address :
+            `${protocolLabel(h.protocol)} · ${h.address.includes(":") ? "[" + h.address + "]" : h.address}:${h.port}`,
           kind: "host",
           score: m.score + 10, // hosts get a slight edge
           run: () => onConnect(h),
@@ -72,6 +75,9 @@ export function CommandPalette({
   }, [query, hosts, actions, onConnect]);
 
   useEffect(() => setSelected(0), [query]);
+  useEffect(() => {
+    setSelected(index => Math.max(0, Math.min(index, entries.length - 1)));
+  }, [entries.length]);
 
   useEffect(() => {
     listRef.current
@@ -80,6 +86,7 @@ export function CommandPalette({
   }, [selected]);
 
   const onKeyDown = (e: React.KeyboardEvent): void => {
+    if (e.nativeEvent.isComposing) return;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       if (entries.length === 0) return;
       e.preventDefault();
@@ -102,7 +109,7 @@ export function CommandPalette({
   };
 
   return (
-    <Dialog title={t("common.commandPalette")} onClose={onClose} width={560}>
+    <Dialog title={t("common.commandPalette")} onClose={onClose} width={620}>
       {/*
         The combobox keeps the DOM focus in the field and points at the
         highlighted row with `aria-activedescendant`, the same contract
@@ -111,29 +118,34 @@ export function CommandPalette({
         would walk through twelve rows that the arrow keys are supposed to
         drive.
       */}
-      <div onKeyDown={onKeyDown}>
+      <div className="support-tools" onKeyDown={onKeyDown}>
+        <div className="relative">
+        <IconSearch size={17} className="pointer-events-none absolute start-3 top-1/2 -translate-y-1/2 text-secondary" />
         <input
           data-autofocus
-          className="w-full rounded-md border border-subtle bg-inset px-3 py-2.5 text-base text-primary outline-none placeholder:text-tertiary focus:border-accent"
+          autoComplete="off"
+          spellCheck={false}
+          className="w-full rounded-md border border-subtle bg-inset py-2.5 pe-3 ps-10 text-base text-primary placeholder:text-tertiary focus:border-accent"
           placeholder={t("common.commandPalettePlaceholder")}
           role="combobox"
           aria-expanded="true"
           aria-controls="palette-list"
           aria-autocomplete="list"
           aria-label={t("common.commandPalette")}
-          aria-activedescendant={entries.length === 0 ? undefined : `palette-option-${selected}`}
+          aria-activedescendant={!entries[selected] ? undefined : `palette-option-${selected}`}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
+        </div>
         <div
           ref={listRef}
           id="palette-list"
           role="listbox"
           aria-label={t("common.commandPalette")}
-          className="mt-2 max-h-80 overflow-y-auto"
+          className="mt-3 max-h-[min(24rem,48vh)] space-y-1 overflow-y-auto"
         >
           {entries.length === 0 ? (
-            <div className="px-3 py-6 text-center text-sm text-tertiary">
+            <div role="option" aria-disabled="true" className="break-words px-3 py-6 text-center text-sm text-secondary">
               {t("common.noPaletteMatch", { query })}
             </div>
           ) : (
@@ -158,10 +170,12 @@ export function CommandPalette({
                 <span className={i === selected ? "opacity-90" : "text-tertiary"}>
                   {entry.kind === "host" ? <IconMonitor size={16} /> : <IconZap size={16} />}
                 </span>
-                <span className="min-w-0 flex-1 truncate text-sm font-medium">{entry.label}</span>
+                <span className="min-w-0 flex-1 truncate text-sm font-medium"><bdi>{entry.label}</bdi></span>
                 {entry.sub ? (
                   <span
-                    className={`mono truncate text-xs ${i === selected ? "opacity-75" : "text-tertiary"}`}
+                    dir="ltr"
+                    title={entry.sub}
+                    className={`mono max-w-[48%] truncate text-xs ${i === selected ? "text-accent-fg" : "text-secondary"}`}
                   >
                     {entry.sub}
                   </span>

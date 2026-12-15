@@ -9,6 +9,10 @@ describe("connection diagnostics", () => {
     expect(diagnoseStartFailure(new Error("unrecognized backend detail")))
       .toEqual({ key: "diagnose.startFailed" });
   });
+  it("distinguishes an unanswered transport from a pending approval", () => {
+    expect(diagnose("timeout", "boundary-route-timeout").key).toBe("diagnose.boundaryRouteTimeout");
+    expect(diagnoseConnection("timeout", "boundary-route-timeout", true).key).toBe("diagnose.localOffline");
+  });
   it("uses machine-readable reasons and distinguishes password prompts from lockouts", () => {
     expect(diagnose("translated message", "boundary-approval-timeout").key).toBe("diagnose.boundaryApprovalTimeout");
     expect(diagnose("translated message", "boundary-input-stalled").key).toBe("diagnose.boundaryInputStalled");

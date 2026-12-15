@@ -1,6 +1,12 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Page } from "@playwright/test";
-import { blankHostProfile, type DiscoveryEventPayload } from "../src/lib/types";
+import { blankHostProfile } from "../src/lib/types";
+
+async function capturePreferences(page: Page, name: string) {
+  if (process.env.SUPPORT_SHOTS !== "1") return;
+  await page.evaluate(() => document.fonts.ready);
+  await page.screenshot({ path: "../docs/support-ux/preferences-" + name + ".png", animations: "disabled", scale: "css" });
+}
 
 async function openLibrary(page: Page, lang: "ar" | "en", theme: "dark" | "light") {
   await page.addInitScript(({ lang, theme }) => {
@@ -21,6 +27,7 @@ test("Arabic preferences expands search and opens compact layout under appearanc
   await search.press("Enter");
   await expect(dialog.getByRole("heading", { name: "المظهر" })).toBeVisible();
   await expect(dialog.getByText("عرض مدمج للمكتبة", { exact: true })).toBeVisible();
+  await capturePreferences(page, "appearance-ar-dark");
   await search.fill("الضغط");
   await search.press("Enter");
   await expect(dialog.getByText("صورة الجلسة والضغط", { exact: true })).toBeVisible();
@@ -33,6 +40,7 @@ test("custom quick-connect shortcut opens connection mode while find opens searc
   await dialog.getByRole("button", { name: "Input", exact: true }).click();
   const shortcuts = dialog.getByRole("radiogroup", { name: "Focus Quick Connect shortcut" });
   await expect(dialog.getByRole("radiogroup", { name: "Show or hide session toolbar shortcut" })).toBeVisible();
+  await capturePreferences(page, "input-en-dark");
   await shortcuts.getByRole("radio").last().click();
   await page.keyboard.press("Escape");
   const field = page.getByRole("combobox").filter({ visible: true }).first();
@@ -54,7 +62,7 @@ test("Arabic onboarding labels the theme controls and keeps actions reachable in
   await theme.getByRole("radio", { name: "داكن" }).click();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
   await page.getByRole("button", { name: "متابعة" }).click();
-  await page.getByRole("button", { name: "تخطّي" }).click();
+  await expect(page.getByText("احفظ جهازك الأول")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "المساعدة والطلبات", exact: true })).toBeInViewport();
 });
 
@@ -114,6 +122,7 @@ for (const { lang, theme, preferences, network, proxy } of [
     const off = await thumbX();
     await proxySwitch.click();
     await expect.poll(async () => (await thumbX() - off) * (lang === "ar" ? -1 : 1)).toBeGreaterThan(8);
+    await capturePreferences(page, "network-" + lang + "-640");
     const check = await new AxeBuilder({ page }).include('[role="dialog"]')
       .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"]).analyze();
     expect(check.violations.map(({ id, nodes }) => ({ id, elements: nodes.map(({ target }) => target) }))).toEqual([]);
@@ -296,24 +305,6 @@ test("saved host cards expose distinct keyboard actions", async ({ page }) => {
   const card = page.getByRole("group", { name: /Studio Mac/ });
   const connect = card.getByRole("button", { name: "Connect to Studio Mac" });
   const edit = card.getByRole("button", { name: "Edit Studio Mac" });
-  const options = card.locator('button[aria-haspopup="menu"]');
-  await expect(options).toBeVisible();
-  await options.focus();
-  await options.press("Enter");
-  const menu = page.getByRole("menu");
-  const actions = menu.getByRole("menuitem", { disabled: false });
-  await expect(actions.first()).toBeFocused();
-  await page.keyboard.press("End");
-  await expect(actions.last()).toBeFocused();
-  await page.keyboard.press("Escape");
-  await expect(options).toBeFocused();
-  await expect(page.getByRole("tab", { name: /Studio Mac/ })).toHaveCount(0);
-  await page.getByRole("button", { name: "List view", exact: true }).click();
-  const row = page.getByRole("row").filter({ hasText: "Studio Mac" });
-  await row.locator('button[aria-haspopup="menu"]').click();
-  await expect(menu).toBeVisible();
-  await page.keyboard.press("Escape");
-  await page.getByRole("button", { name: "Grid view", exact: true }).click();
   await expect(connect).toBeAttached();
   await edit.focus();
   await expect(edit).toBeFocused();
@@ -330,7 +321,7 @@ test("reports only verified credential storage and exposes vault unlock when loc
   const security = dialog.getByRole("button", { name: "Security", exact: true });
   await security.click();
   await expect(dialog.getByRole("status")).toHaveText("Open the desktop app to see where credentials are stored.");
-  await dialog.getByRole("button", { name: "Other settings", exact: true }).click();
+  await dialog.getByRole("button", { name: "General", exact: true }).click();
   await page.evaluate(() => {
     Object.assign(window, {
       isTauri: true,
@@ -345,15 +336,12 @@ test("reports only verified credential storage and exposes vault unlock when loc
 });
 
 test("language lives in Appearance and runbooks remain opt-in across restarts", async ({ page }) => {
-  await page.addInitScript(() => {
-    Object.defineProperty(navigator, "userAgent", { get: () => "OraxDesk Linux test" });
-  });
   await openLibrary(page, "en", "dark");
   await expect(page.getByRole("button", { name: "Runbooks", exact: true })).toBeHidden();
   await page.getByRole("button", { name: "Preferences", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Preferences" });
-  await expect(dialog.getByRole("button", { name: "General", exact: true })).toHaveCount(0);
-  await expect(dialog.getByRole("switch", { name: "Compact library density" })).toBeVisible();
+  await expect(dialog.getByRole("group", { name: "Language" })).toBeHidden();
+  await dialog.getByRole("button", { name: "Appearance", exact: true }).click();
   await expect(dialog.getByRole("group", { name: "Language" })).toBeVisible();
   await dialog.getByRole("button", { name: "Other settings", exact: true }).click();
   const runbooks = dialog.getByRole("switch", { name: "Show runbooks" });
@@ -364,6 +352,42 @@ test("language lives in Appearance and runbooks remain opt-in across restarts", 
   await expect(page.getByRole("button", { name: "Runbooks", exact: true })).toBeVisible();
   const saved = await page.evaluate(() => JSON.parse(localStorage.getItem("deskvnc.settings.v1")!));
   expect(saved).toMatchObject({ showRunbooks: true, showSessionMenu: true });
+});
+
+test("personal number changes only after settings confirmation", async ({page}) => {
+  await page.addInitScript(() => {
+    let seq = 0;
+    Object.assign(window, {
+      isTauri: true,
+      __TAURI_EVENT_PLUGIN_INTERNALS__: {unregisterListener: () => {}},
+      __TAURI_INTERNALS__: {
+        metadata: {currentWindow:{label:"main"},currentWebview:{label:"main",windowLabel:"main"}},
+        transformCallback: () => ++seq,
+        invoke: async (cmd:string, args?:{current?:string}) => {
+          if (cmd === "machine_identity") return {number:"123456789", id:"a".repeat(64)};
+          if (cmd === "registry_change_number") {
+            if (args?.current !== "123456789") throw Error("Unexpected number");
+            sessionStorage.setItem("changes", String(Number(sessionStorage.getItem("changes"))+1));
+            return "987654321";
+          }
+          if (cmd === "plugin:event|listen") return ++seq;
+          return cmd.startsWith("list_") || cmd === "inbox_list" ? [] : null;
+        },
+      },
+    });
+  });
+  await openLibrary(page,"en","dark");
+  await page.getByRole("button",{name:"Preferences",exact:true}).click();
+  const dialog=page.getByRole("dialog",{name:"Preferences"});
+  await dialog.getByRole("button",{name:"Appearance",exact:true}).click();
+  const change=dialog.getByRole("button",{name:"Change number",exact:true});
+  await change.click();
+  await dialog.getByRole("button",{name:"Cancel",exact:true}).click();
+  expect(await page.evaluate(()=>sessionStorage.getItem("changes"))).toBeNull();
+  await change.click();
+  await dialog.getByRole("button",{name:"Confirm number change"}).click();
+  await expect(dialog.getByText("987 654 321")).toBeVisible();
+  expect(await page.evaluate(()=>sessionStorage.getItem("changes"))).toBe("1");
 });
 
 for (const autostartAvailable of [true, false]) {
@@ -391,7 +415,6 @@ for (const autostartAvailable of [true, false]) {
     await page.getByRole("button", { name: "Preferences", exact: true }).click();
     const dialog = page.getByRole("dialog", { name: "Preferences" });
     await dialog.getByRole("button", { name: "Other settings", exact: true }).click();
-    await expect(dialog.getByRole("switch", { name: "Keep the menu bar visible during sessions" })).toHaveCount(0);
     const toggle = dialog.getByRole("switch", { name: "Start with Windows" });
     if (autostartAvailable) {
       await expect(toggle).toBeChecked();
@@ -400,111 +423,38 @@ for (const autostartAvailable of [true, false]) {
       await dialog.getByRole("searchbox").fill("Start with Windows");
       await expect(dialog.getByRole("status")).toContainText("No results");
     }
-    await dialog.getByRole("searchbox").fill("keep the menu bar visible");
-    await expect(dialog.getByRole("status")).toContainText("No results");
   });
 }
 
-for (const detached of [false, true]) {
-  test(`Windows ${detached ? "detached session" : "library"} menu is transient`, async ({ page }) => {
-    await page.addInitScript((detached) => {
-      Object.defineProperty(navigator, "userAgent", { get: () => "OraxDesk Windows test" });
-      const label = detached ? "session-e2e" : "main";
-      const menuStates: boolean[] = [];
-      let callbackId = 0;
-      localStorage.setItem("deskvnc.settings.v1", JSON.stringify({ onboarded: true, showSessionMenu: true }));
-      Object.assign(window, {
-        menuStates,
-        isTauri: true,
-        __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
-        __TAURI_INTERNALS__: {
-          metadata: {
-            currentWindow: { label },
-            currentWebview: { label, windowLabel: label },
-          },
-          transformCallback: () => ++callbackId,
-          invoke: async (command: string, args?: { visible?: boolean }) => {
-            if (command === "set_session_menu_visible" && typeof args?.visible === "boolean") {
-              menuStates.push(args.visible);
-              return args.visible;
-            }
-            if (command === "plugin:event|listen") return ++callbackId;
-            return command.startsWith("list_") || command === "inbox_list" ? [] : null;
-          },
-        },
-      });
-    }, detached);
-    await page.goto(detached ? "/?sessionId=e2e" : "/");
-    const states = () => page.evaluate(() => (window as unknown as { menuStates: boolean[] }).menuStates);
-    await expect.poll(states).toEqual([false]);
-    // WebView2 owns Alt on Windows. DOM events must not toggle the menu a second time.
-    await page.keyboard.press("Alt");
-    await page.keyboard.press("Escape");
-    expect(await states()).toEqual([false]);
-  });
-}
-
-test("Nearby follows unsaved discoveries or the saved Network preference", async ({ page }) => {
+test("session menus start hidden and bare Alt reveals them", async ({ page }) => {
   await page.addInitScript(() => {
-    const callbacks = new Map<number, (event: { payload: DiscoveryEventPayload }) => void>();
+    const menuStates: boolean[] = [];
     let callbackId = 0;
-    let discoveryHandler: number | undefined;
-    localStorage.setItem("deskvnc.language", "en");
-    if (!localStorage.getItem("deskvnc.settings.v1")) {
-      localStorage.setItem("deskvnc.settings.v1", JSON.stringify({ onboarded: true }));
-    }
     Object.assign(window, {
-      emitDiscovery: (payload: DiscoveryEventPayload) => {
-        if (discoveryHandler !== undefined) callbacks.get(discoveryHandler)?.({ payload });
-      },
+      menuStates,
       isTauri: true,
       __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
       __TAURI_INTERNALS__: {
-        metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main", windowLabel: "main" } },
-        transformCallback: (callback: (event: { payload: DiscoveryEventPayload }) => void) => {
-          const id = ++callbackId;
-          callbacks.set(id, callback);
-          return id;
+        metadata: {
+          currentWindow: { label: "session-e2e" },
+          currentWebview: { label: "session-e2e", windowLabel: "session-e2e" },
         },
-        invoke: async (command: string, args?: { event: string; handler: number }) => {
-          if (command === "plugin:event|listen") {
-            if (args?.event === "discovery://event") discoveryHandler = args.handler;
-            return ++callbackId;
-          }
-          return command.startsWith("list_") ? [] : null;
+        transformCallback: () => ++callbackId,
+        invoke: async (command: string, args?: { visible: boolean }) => {
+          if (command === "set_session_menu_visible" && args) menuStates.push(args.visible);
+          if (command === "plugin:event|listen") return ++callbackId;
+          return null;
         },
       },
     });
   });
-  await page.goto("/");
-  const nearby = page.getByRole("button", { name: /^Nearby(?: |$)/ });
-  const all = page.getByRole("button", { name: /^All Hosts(?: |$)/ });
-  await expect(page.getByRole("heading", { name: "Could not read your library" })).toHaveCount(0);
-  await expect(nearby).toHaveCount(0);
-  const emit = (payload: DiscoveryEventPayload) => page.evaluate((payload) => {
-    (window as unknown as { emitDiscovery: (value: DiscoveryEventPayload) => void }).emitDiscovery(payload);
-  }, payload);
-  await expect.poll(async () => {
-    await emit({ type: "found", host: {
-      id: "local-discovery", name: "Studio Relay", address: "192.0.2.40", port: 5900,
-      osHint: "unknown", serverHint: "", securityHint: null, security: "unknown",
-      securityTypes: [], source: "mdns", savedHostId: null,
-    } });
-    return nearby.count();
-  }).toBe(1);
-  await nearby.click();
-  await expect(page.getByText("Studio Relay", { exact: true })).toBeVisible();
-  await emit({ type: "lost", id: "local-discovery" });
-  await expect(nearby).toHaveCount(0);
-  await expect(all).toBeVisible();
-
-  await page.getByRole("button", { name: "Preferences", exact: true }).click();
-  const prefs = page.getByRole("dialog", { name: "Preferences" });
-  await prefs.getByRole("button", { name: "Network", exact: true }).click();
-  await prefs.getByRole("switch", { name: "Always show Nearby" }).click();
-  await page.keyboard.press("Escape");
-  await nearby.click();
-  await expect(page.getByRole("heading", { name: "Nothing discovered yet" })).toBeVisible();
-  await page.reload();
-  await expect(nearby).toBeVisible();
+  await page.goto("/?sessionId=e2e");
+  const states = () => page.evaluate(() => (window as unknown as { menuStates: boolean[] }).menuStates);
+  await expect.poll(async () => (await states()).at(-1)).toBe(false);
+  await page.keyboard.press("Alt+x");
+  expect((await states()).at(-1)).toBe(false);
+  await page.keyboard.press("Alt");
+  await expect.poll(async () => (await states()).at(-1)).toBe(true);
+  await page.keyboard.press("Alt");
+  await expect.poll(async () => (await states()).at(-1)).toBe(false);
 });

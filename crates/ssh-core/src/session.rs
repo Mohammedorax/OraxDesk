@@ -631,7 +631,8 @@ async fn pump(
     // this is an order of magnitude under it.
     const FLUSH_BYTES: usize = 16 * 1024;
     const FLUSH_AFTER: std::time::Duration = std::time::Duration::from_millis(4);
-    let mut pending: Vec<u8> = Vec::with_capacity(FLUSH_BYTES);
+    let pool = Arc::new(crate::events::OutputBufferPool::default());
+    let mut pending: Vec<u8> = pool.take();
 
     // The bell has the same volume problem as the output above and for a
     // sharper reason: one BEL is one byte, so a single 16 KB read can hold
@@ -655,7 +656,7 @@ async fn pump(
             _ = cancel.cancelled() => return Err(Error::Cancelled),
 
             _ = flush_due => {
-                emit(events, SshEvent::Output(std::mem::take(&mut pending))).await?;
+                emit(events, SshEvent::Output(pool.output(std::mem::replace(&mut pending, pool.take())))).await?;
             }
 
             msg = channel.wait() => {
@@ -666,7 +667,7 @@ async fn pump(
                     // managed to send before the link died are still the
                     // user's output and must not be dropped with the buffer.
                     if !pending.is_empty() {
-                        let _ = emit(events, SshEvent::Output(std::mem::take(&mut pending))).await;
+                        let _ = emit(events, SshEvent::Output(pool.output(std::mem::replace(&mut pending, pool.take())))).await;
                     }
                     return Err(Error::Unresponsive);
                 };
@@ -703,7 +704,7 @@ async fn pump(
                         // after printing lands here; losing it would drop the
                         // very line the user was waiting for.
                         if !pending.is_empty() {
-                            let _ = emit(events, SshEvent::Output(std::mem::take(&mut pending)))
+                            let _ = emit(events, SshEvent::Output(pool.output(std::mem::replace(&mut pending, pool.take()))))
                                 .await;
                         }
                         let status = exit_status_seen.unwrap_or(0);
@@ -725,7 +726,7 @@ async fn pump(
                 // waiting out the timer: bulk output should stream, not
                 // arrive in 4 ms pulses.
                 if pending.len() >= FLUSH_BYTES {
-                    emit(events, SshEvent::Output(std::mem::take(&mut pending))).await?;
+                    emit(events, SshEvent::Output(pool.output(std::mem::replace(&mut pending, pool.take())))).await?;
                 }
 
                 // After the flush above, so a bell that arrived with a
@@ -748,7 +749,7 @@ async fn pump(
                     // so buffered output would otherwise sit behind it
                     // (`flush_due` cannot run while we are in here).
                     if !pending.is_empty() {
-                        emit(events, SshEvent::Output(std::mem::take(&mut pending))).await?;
+                        emit(events, SshEvent::Output(pool.output(std::mem::replace(&mut pending, pool.take())))).await?;
                     }
                     // This await can park for good. russh admits a write only
                     // while the peer's window covers it, and the waiter it

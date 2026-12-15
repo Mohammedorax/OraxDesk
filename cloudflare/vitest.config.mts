@@ -9,6 +9,7 @@ export default defineConfig({
     cloudflareTest(async () => ({
       wrangler: { configPath: "./wrangler.jsonc" },
       miniflare: {
+        d1Databases: ["COMPANY"],
         bindings: {
           INVITATION_KEY: TEST_INVITATION_KEY,
           // The operator endpoint is off when this is absent, which is also
@@ -18,6 +19,7 @@ export default defineConfig({
           // The test key is the published development key; the Worker refuses
           // it unless this is set, exactly as a local checkout has to.
           ALLOW_TEST_KEY: "1",
+          COMPANY_MIGRATIONS: await readD1Migrations("./company/migrations"),
           TEST_MIGRATIONS: await readD1Migrations("./migrations"),
         },
       },

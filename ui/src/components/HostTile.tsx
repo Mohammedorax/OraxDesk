@@ -1,10 +1,9 @@
 /** Host tiles for the Library grid: saved hosts and the discovered-but-unsaved band. */
-import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import type { DiscoveredHost, HostProfile, OsHint, ProtocolKind } from "../lib/types";
+import { memo, useCallback, useEffect, useRef, type ReactNode } from "react";
+import type { DiscoveredHost, HostProfile, OsHint } from "../lib/types";
 import {
   DEFAULT_PORT,
   discoveredThumbKey,
-  legacyBoundaryThumbKey,
   hostMac,
   hostProtocol,
   isWindowsNameSource,
@@ -12,16 +11,15 @@ import {
   protocolLabel,
   resolvedOsHint,
 } from "../lib/types";
-import { deviceNumberForEndpoint } from "../lib/help";
-import { writeClipboard } from "../lib/tauri";
-import { useToasts } from "../state/ToastContext";
 import { useT, type Translate } from "../lib/i18n";
+import { useLibraryLabels, type DeviceStatus } from "../lib/supportLibrary";
+import { IconMore, IconStar, IconTabs, IconTerminal } from "./icons";
 import { classNames, colorFromId, formatBps } from "../lib/util";
 import { createVisibleOnce, type VisibleOnce } from "../lib/visibleOnce";
 import { useHosts } from "../state/HostsContext";
 import { useLivePreviews, useTileActivity } from "../state/SessionsContext";
 import type { TileActivity } from "../state/sessionActivity";
-import { IconClipboard, IconKey, IconMonitor, IconMore, IconZap, IconEdit, IconLock, IconAlert, IconPlus } from "./icons";
+import { IconKey, IconMonitor, IconZap, IconEdit, IconLock, IconAlert, IconPlus } from "./icons";
 
 /**
  * The OS badge.
@@ -57,45 +55,6 @@ export function addressLabel(host: {
   return host.port === dflt ? host.address : `${host.address}:${host.port}`;
 }
 
-export function HostAddress({ host }: { host: HostProfile }): ReactNode {
-  const t = useT();
-  const { push } = useToasts();
-  const [resolved, setResolved] = useState<{ address: string; number: string } | null>(null);
-  const endpoint = hostProtocol(host) === "boundary" ? host.address : null;
-  useEffect(() => {
-    if (endpoint === null) return;
-    let active = true;
-    void deviceNumberForEndpoint(endpoint).then((number) => {
-      if (active) setResolved(number === null ? null : { address: endpoint, number });
-    }).catch(() => {
-      if (active) setResolved(null);
-    });
-    return () => { active = false; };
-  }, [endpoint]);
-  const address = addressLabel(host);
-  const number = resolved?.address === endpoint ? resolved.number : null;
-  return number ? (
-    <button
-      type="button"
-      className="inline-flex max-w-full items-center gap-1 rounded-sm text-secondary hover:text-primary focus-visible:outline focus-visible:outline-accent"
-      title={t("device.copyNumber")}
-      aria-label={t("device.copyNumberAria", { number })}
-      onClick={(event) => {
-        event.stopPropagation();
-        void writeClipboard(number).then((copied) => {
-          push(copied ? "success" : "danger", t(copied ? "device.copied" : "gethelp.copyFailed"));
-        });
-      }}
-      onDoubleClick={(event) => event.stopPropagation()}
-    >
-      <bdi dir="ltr" className="mono min-w-0 truncate">{number}</bdi>
-      <IconClipboard size={13} className="shrink-0" />
-    </button>
-  ) : (
-    <span className="mono block min-w-0 truncate" title={address}>{address}</span>
-  );
-}
-
 /**
  * The protocol badge, shown on every tile once the library holds more than
  * one protocol and on none at all before that.
@@ -113,21 +72,27 @@ export function ProtocolBadge({ protocol }: { protocol: string }): ReactNode {
   );
 }
 
-/**
- * Reachability.
- *
- * The backend never reports whether a saved machine is awake, so there is
- * nothing honest to say except that. The dot used to go green from a field
- * nothing ever populated, which promised a live machine to anyone who looked.
- * It keeps the "unknown" wording only, one vocabulary for one fact.
- */
-function StatusDot(): ReactNode {
+export function DeviceCover({ protocol }: { protocol: string }) {
+  const Glyph = protocol === "ssh" ? IconTerminal : protocol === "rdp" ? IconTabs : IconMonitor;
+  return (
+    <div className="support-cover" data-protocol={protocol} aria-hidden="true">
+      <span /><span /><span />
+      <Glyph size={40} />
+    </div>
+  );
+}
+
+/** A session can confirm a connection. Its absence says nothing about reachability. */
+export function StatusDot({ status }: { status?: DeviceStatus }): ReactNode {
   const t = useT();
+  const l = useLibraryLabels();
+  const label = status ? l[status] : t("common.statusUnknown");
   return (
     <span
-      className="inline-block h-2 w-2 shrink-0 rounded-full bg-tertiary/60"
+      className={classNames("inline-block h-2 w-2 shrink-0 rounded-full", status === "connected" ? "bg-success" : status ? "bg-accent" : "bg-tertiary/60")}
       role="img"
-      aria-label={t("common.statusUnknown")}
+      title={label}
+      aria-label={label}
     />
   );
 }
@@ -323,136 +288,37 @@ function watchTile(el: Element, onVisible: () => void): () => void {
  * write paths (a save, and the capture event from another window) go
  * through `refreshThumbnail`, which was never behind this gate.
  */
-function useThumbnailWhenVisible<Element extends HTMLElement>(
-  key: string | null,
+function useThumbnailWhenVisible(
+  key: string,
   signal: unknown,
   request: (key: string) => void,
-  fallbackKey?: string | null,
-  legacyKey?: string | null,
-): (el: Element | null) => void {
-  const elRef = useRef<Element | null>(null);
+): (el: HTMLDivElement | null) => void {
+  const elRef = useRef<HTMLDivElement | null>(null);
   const seen = useRef(new Set<string>());
   useEffect(() => {
     const el = elRef.current;
-    if (!el || !key) return;
-    const requestKeys = (): void => {
-      request(key);
-      if (fallbackKey) request(fallbackKey);
-      if (legacyKey) request(legacyKey);
-    };
+    if (!el) return;
     // A webview with no observer falls back to the old behaviour: ask on
     // render. Eager, but never wrong, and every webview we ship in has one.
     if (seen.current.has(key) || typeof IntersectionObserver === "undefined") {
-      requestKeys();
+      request(key);
       return;
     }
     return watchTile(el, () => {
       seen.current.add(key);
-      requestKeys();
+      request(key);
     });
-  }, [key, fallbackKey, legacyKey, signal, request]);
+  }, [key, signal, request]);
   // Stable, so React never detaches and re-attaches the element on a
   // re-render of an already-watched tile.
-  return useCallback((el: Element | null) => {
+  return useCallback((el: HTMLDivElement | null) => {
     elRef.current = el;
   }, []);
 }
 
-function useHostThumbnail<Element extends HTMLElement>(
-  protocol: ProtocolKind,
-  address: string | null,
-  port: number,
-  profileId?: string,
-  thumbnailAt?: number | null,
-) {
-  const { thumbnailUrl, requestThumbnail } = useHosts();
-  const endpointKey = address ? discoveredThumbKey(protocol, address, port) : null;
-  const legacyKey = address ? legacyBoundaryThumbKey(protocol, address, port) : null;
-  const key = profileId ?? endpointKey;
-  const thumb = (key ? thumbnailUrl(key) : null)
-    ?? (profileId && endpointKey ? thumbnailUrl(endpointKey) : null)
-    ?? (legacyKey ? thumbnailUrl(legacyKey) : null);
-  const ref = useThumbnailWhenVisible<Element>(
-    key,
-    thumbnailAt,
-    requestThumbnail,
-    profileId ? endpointKey : null,
-    legacyKey,
-  );
-  return { thumb, ref };
-}
-
-export function LibraryThumbnail({
-  host,
-  large = false,
-}: {
-  host: {
-    address: string | null;
-    port: number;
-    protocol: ProtocolKind;
-    profileId?: string;
-    thumbnailAt?: number | null;
-  };
-  large?: boolean;
-}): ReactNode {
-  const { ref, thumb } = useHostThumbnail<HTMLSpanElement>(
-    host.protocol, host.address, host.port, host.profileId, host.thumbnailAt,
-  );
-  return (
-    <span
-      ref={ref}
-      aria-hidden="true"
-      className={classNames(
-        "inline-flex shrink-0 items-center justify-center",
-        large
-          ? "aspect-[16/10] w-full overflow-hidden rounded-t-lg bg-inset text-tertiary"
-          : "h-6 w-9 overflow-hidden rounded-sm bg-inset text-tertiary",
-      )}
-    >
-      {thumb ? (
-        <img src={thumb} alt="" draggable={false} className="h-full w-full object-cover" />
-      ) : (
-        <IconMonitor size={large ? 36 : 16} />
-      )}
-    </span>
-  );
-}
-
-export type HostMenuPosition = Pick<MouseEvent, "clientX" | "clientY"> & {
-  forHostButton?: boolean;
-};
-
-export function HostOptionsButton({
-  name,
-  onOpen,
-}: {
-  name: string;
-  onOpen: (position: HostMenuPosition) => void;
-}): ReactNode {
-  const t = useT();
-  const label = t("host.optionsAria", { name });
-  return (
-    <button
-      type="button"
-      aria-label={label}
-      aria-haspopup="menu"
-      title={label}
-      className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-sm text-secondary hover:bg-inset hover:text-primary focus-visible:outline-2 focus-visible:outline-accent"
-      onClick={(e) => {
-        e.stopPropagation();
-        const rect = e.currentTarget.getBoundingClientRect();
-        onOpen({ clientX: rect.left, clientY: rect.bottom, forHostButton: true });
-      }}
-      onKeyDown={(e) => e.stopPropagation()}
-      onDoubleClick={(e) => e.stopPropagation()}
-    >
-      <IconMore size={16} aria-hidden="true" />
-    </button>
-  );
-}
-
 function HostTileView({
   host,
+  status,
   selected,
   flash,
   onConnect,
@@ -462,17 +328,20 @@ function HostTileView({
   showProtocol,
 }: {
   host: HostProfile;
+  status?: DeviceStatus;
   selected: boolean;
   flash?: boolean;
   onConnect: () => void;
   onEdit: () => void;
   onWake: () => void;
-  onContextMenu: (position: HostMenuPosition) => void;
+  onContextMenu: (e: React.MouseEvent) => void;
   /** True when the library holds more than one protocol; see
    *  {@link ProtocolBadge} for why it is all-or-nothing. */
   showProtocol?: boolean;
 }): ReactNode {
   const t = useT();
+  const labels = useLibraryLabels();
+  const { thumbnailUrl, requestThumbnail } = useHosts();
   const { livePreviews } = useLivePreviews();
 
   // Ask unconditionally rather than only when `thumbnailAt` is set. The PNG on
@@ -480,10 +349,9 @@ function HostTileView({
   // the two drift apart easily (an ad-hoc session writes a file against no
   // profile row at all). A host without one costs a single empty IPC reply,
   // whereas trusting a stale null leaves a tile permanently blank.
-  const { ref: tileRef, thumb } = useHostThumbnail<HTMLDivElement>(
-    hostProtocol(host), host.address, host.port, host.id, host.thumbnailAt,
-  );
+  const tileRef = useThumbnailWhenVisible(host.id, host.thumbnailAt, requestThumbnail);
 
+  const thumb = thumbnailUrl(host.id);
   // Subscribed to this host's key only: another session's stats tick, or a
   // preview frame for another tile, no longer repaints this one.
   const activity = useTileActivity(host.id);
@@ -510,24 +378,16 @@ function HostTileView({
         "active:scale-[0.98]",
       )}
       onDoubleClick={onConnect}
-      onContextMenu={(e) => {
-        e.preventDefault();
-        onContextMenu(e);
-      }}
+      onContextMenu={onContextMenu}
     >
-      {/* 16:10 live preview, thumbnail, or hashed-color placeholder */}
+      {/* 16:10 live preview, thumbnail, or neutral protocol artwork */}
       <div className="relative aspect-[16/10] w-full overflow-hidden bg-inset">
         {preview ? (
           <img src={preview} alt="" className="h-full w-full object-cover" draggable={false} />
         ) : thumb ? (
           <img src={thumb} alt="" className="h-full w-full object-cover" draggable={false} />
         ) : (
-          <div
-            className="flex h-full w-full items-center justify-center"
-            style={{ background: colorFromId(host.id) }}
-          >
-            <IconMonitor size={40} className="text-white/80" />
-          </div>
+          <DeviceCover protocol={host.protocol} />
         )}
         {preview ? <LiveBadge /> : null}
         {activity.bandwidth ? (
@@ -562,19 +422,22 @@ function HostTileView({
 
       <div className="space-y-0.5 px-3 py-2.5">
         <div className="flex items-center gap-2">
-          <StatusDot />
+          <StatusDot status={status} />
+          {host.favorite && <IconStar size={14} className="shrink-0 fill-current text-accent" />}
           <span
             className="min-w-0 flex-1 truncate text-sm font-medium text-primary"
             title={host.friendlyName}
           >
-            {host.friendlyName}
+            <bdi>{host.friendlyName}</bdi>
           </span>
           {host.hasPassword ? (
             <span className="shrink-0 text-tertiary" role="img" aria-label={t("common.passwordSaved")}>
               <IconKey size={14} />
             </span>
           ) : null}
-          <HostOptionsButton name={host.friendlyName} onOpen={onContextMenu} />
+          <button type="button" className="support-icon" title={labels.more} aria-haspopup="menu"
+            aria-label={labels.more + " · " + host.friendlyName} onClick={onContextMenu}
+            onDoubleClick={e => e.stopPropagation()}><IconMore size={16} /></button>
         </div>
         <div className="flex items-center gap-1.5 text-xs text-secondary">
           <span className="shrink-0 rounded-sm bg-inset px-1.5 py-px text-2xs font-medium text-tertiary">
@@ -582,7 +445,9 @@ function HostTileView({
           </span>
           {showProtocol ? <ProtocolBadge protocol={host.protocol} /> : null}
           {/* Non-default ports are shown here as they are in the list view, two hosts on one machine are otherwise indistinguishable. */}
-          <div className="min-w-0 flex-1"><HostAddress host={host} /></div>
+          <span className="mono min-w-0 flex-1 truncate" dir="ltr" title={addressLabel(host)}>
+            {addressLabel(host)}
+          </span>
         </div>
       </div>
     </div>
@@ -610,18 +475,21 @@ export const HostTile = memo(HostTileView, sameTile);
 function sameTile(
   prev: {
     host: HostProfile;
+    status?: DeviceStatus;
     selected: boolean;
     flash?: boolean;
     showProtocol?: boolean;
   },
   next: {
     host: HostProfile;
+    status?: DeviceStatus;
     selected: boolean;
     flash?: boolean;
     showProtocol?: boolean;
   },
 ): boolean {
   if (
+    prev.status !== next.status ||
     prev.selected !== next.selected ||
     prev.flash !== next.flash ||
     prev.showProtocol !== next.showProtocol
@@ -632,6 +500,8 @@ function sameTile(
   const b = next.host;
   return (
     a.id === b.id &&
+    a.favorite === b.favorite &&
+    a.lastConnected === b.lastConnected &&
     a.friendlyName === b.friendlyName &&
     a.address === b.address &&
     a.port === b.port &&
@@ -690,14 +560,12 @@ function QuickAction({
  */
 export function DiscoveredTile({
   host,
-  view,
   onAdd,
   onEdit,
   onConnect,
   thumb,
 }: {
   host: DiscoveredHost;
-  view: "grid" | "list";
   /** Save this machine in the library, in one click. */
   onAdd: () => void;
   /** Open the full editor for it. */
@@ -711,17 +579,16 @@ export function DiscoveredTile({
   thumb?: string | null;
 }): ReactNode {
   const t = useT();
-  const inList = view === "list";
   const { thumbnailUrl, requestThumbnail } = useHosts();
   const { livePreviews } = useLivePreviews();
-  const key = discoveredThumbKey(hostProtocol(host), host.address, host.port);
+  const key = discoveredThumbKey(host.address, host.port);
 
   // The tile asks for its own image. Leaving this to the Library was the
   // reason a Nearby machine never showed one: the grid read the cache but
   // nothing ever populated it for an endpoint key, so the lookup was null on
   // every render no matter how many screenshots were on disk. Asked when the
   // tile can be seen, as a saved host's tile is.
-  const tileRef = useThumbnailWhenVisible<HTMLDivElement>(key, null, requestThumbnail);
+  const tileRef = useThumbnailWhenVisible(key, null, requestThumbnail);
 
   const image = thumb ?? thumbnailUrl(key);
   const activity = useTileActivity(key);
@@ -759,18 +626,9 @@ export function DiscoveredTile({
       </span>
     );
   return (
-    <div
-      className={classNames(
-        "flex overflow-hidden rounded-md border border-dashed border-strong",
-        inList ? "items-center gap-3 px-3" : "flex-col",
-      )}
-      ref={tileRef}
-    >
+    <div className="flex flex-col overflow-hidden rounded-md border border-dashed border-strong bg-transparent" ref={tileRef}>
       <div
-        className={classNames(
-          "relative aspect-[16/10] items-center justify-center overflow-hidden",
-          inList ? "hidden w-20 shrink-0 rounded sm:flex" : "flex",
-        )}
+        className="relative flex aspect-[16/10] items-center justify-center overflow-hidden"
         style={{ background: `color-mix(in srgb, ${colorFromId(host.address)} 22%, transparent)` }}
       >
         {preview ? (
@@ -783,16 +641,16 @@ export function DiscoveredTile({
             draggable={false}
           />
         ) : (
-          <IconMonitor size={inList ? 20 : 36} className="text-tertiary" />
+          <IconMonitor size={36} className="text-tertiary" />
         )}
         {preview ? <LiveBadge /> : null}
         {activity.bandwidth ? <BandwidthStrip bandwidth={activity.bandwidth} /> : null}
       </div>
-      <div className={classNames("min-w-0 flex-1 space-y-1.5 py-2.5", !inList && "px-3")}>
+      <div className="space-y-1.5 px-3 py-2.5">
         <div className="truncate text-sm font-medium text-primary" title={host.name}>
           {host.name}
         </div>
-        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+        <div className="flex items-center gap-1.5 text-xs">
           <span
             className="shrink-0 rounded-sm bg-inset px-1.5 py-px text-2xs font-medium text-tertiary"
             title={osTitle}
@@ -812,7 +670,7 @@ export function DiscoveredTile({
             {t("host.notSavedYet")}
           </span>
           <span
-            className="mono min-w-16 max-w-full truncate text-secondary"
+            className="mono min-w-0 flex-1 truncate text-secondary"
             title={addressTitle}
             aria-label={mac ? t("host.addressWithMacAria", { address, mac }) : address}
             dir="ltr"
@@ -821,7 +679,7 @@ export function DiscoveredTile({
           </span>
           {secIcon}
         </div>
-        <div className="flex flex-wrap gap-1.5 pt-1">
+        <div className="flex gap-1.5 pt-1">
           {/*
             "Add" saves the machine in one click. Discovery already knows its
             name, address, port, protocol and MAC address, so making a person
@@ -832,7 +690,7 @@ export function DiscoveredTile({
           */}
           <button
             type="button"
-            className={classNames("btn-primary justify-center !px-2.5 !py-1 !text-xs", !inList && "flex-1")}
+            className="btn-primary min-w-0 flex-1 justify-center !px-2.5 !py-1 !text-xs"
             onClick={onAdd}
           >
             <IconPlus size={13} className="shrink-0" /> {t("library.add")}

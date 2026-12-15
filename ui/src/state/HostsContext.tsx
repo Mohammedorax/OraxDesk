@@ -8,7 +8,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { blankHostProfile, type HostGroup, type HostProfile, type HostTag, type ProtocolKind } from "../lib/types";
+import { blankHostProfile, type HostGroup, type HostProfile, type HostTag } from "../lib/types";
 import { inTauri, mustInvoke, safeInvoke, safeListen } from "../lib/tauri";
 import {
   MOCK_GROUPS,
@@ -64,8 +64,11 @@ function applyFavorites(list: HostProfile[], ids: Set<string>): HostProfile[] {
 
 /**
  * Session lifecycle broadcast (`src-tauri/src/commands/session.rs`). The
- * Library refreshes saved hosts and connection history after mutations in
- * another window, including automatic host adoption during a session.
+ * Library only cares about one of its payloads: `host-adopted`, sent when a
+ * quick connect that ticked "remember this password" gained a host profile,
+ * because the password had nowhere else to live. That host was created in
+ * another window's session, so this is the only way the tile appears without
+ * the user reopening the Library.
  */
 const SESSIONS_EVENT = "sessions://event";
 
@@ -73,18 +76,8 @@ interface SessionsEvent {
   type?: string;
 }
 
-export interface RecentConnection {
-  id: string;
-  name: string;
-  address: string | null;
-  port: number;
-  protocol: ProtocolKind;
-  connectedAt: number;
-}
-
 interface HostsContextValue {
   hosts: HostProfile[];
-  recentConnections: RecentConnection[];
   groups: HostGroup[];
   tags: HostTag[];
   loading: boolean;
@@ -137,7 +130,6 @@ function revokeThumb(url: string | null | undefined): void {
 
 export function HostsProvider({ children }: { children: ReactNode }): ReactNode {
   const mock = useMockData();
-  const [recentConnections, setRecentConnections] = useState<RecentConnection[]>([]);
   const [hosts, setHosts] = useState<HostProfile[]>([]);
   const [groups, setGroups] = useState<HostGroup[]>([]);
   const [tags, setTags] = useState<HostTag[]>([]);
@@ -317,11 +309,10 @@ export function HostsProvider({ children }: { children: ReactNode }): ReactNode 
       // true, so a single failed `list_hosts` replaced every host with
       // nothing and the user was shown an empty library with no way to tell
       // that from having deleted them all.
-      const [h, g, t, recent] = await Promise.all([
+      const [h, g, t] = await Promise.all([
         safeInvoke<HostProfile[] | null>("list_hosts", undefined, null),
         safeInvoke<HostGroup[] | null>("list_groups", undefined, null),
         safeInvoke<HostTag[] | null>("list_tags", undefined, null),
-        safeInvoke<string | null>("get_app_setting", { key: "library.recent_connections" }, null),
       ]);
       // A read that lost the race is not the answer any more.
       if (generation !== libraryGeneration.current) return;
@@ -335,14 +326,6 @@ export function HostsProvider({ children }: { children: ReactNode }): ReactNode 
       }
       setGroups((prev) => (Array.isArray(g) ? g : prev));
       setTags((prev) => (Array.isArray(t) ? t : prev));
-      if (recent !== null) {
-        try {
-          const records: unknown = JSON.parse(recent);
-          if (Array.isArray(records)) setRecentConnections(records);
-        } catch (error) {
-          console.warn("[library] could not read recent connections", error);
-        }
-      }
       setLoading(false);
     },
     [mock, revalidateThumbnails],
@@ -630,7 +613,7 @@ export function HostsProvider({ children }: { children: ReactNode }): ReactNode 
     // `mustInvoke`: the Rust side refuses when the host has no MAC address
     // stored, and that refusal used to be swallowed, so the caller said
     // "Magic packet sent" for a packet that was never sent.
-    await mustInvoke("wake_host", { profileId: hostId }, 5000);
+    await mustInvoke("wake_host", { profileId: hostId });
   }, []);
 
   const thumbnailUrl = useCallback((key: string): string | null => thumbs[key] ?? null, [thumbs]);
@@ -671,11 +654,12 @@ export function HostsProvider({ children }: { children: ReactNode }): ReactNode 
     };
   }, [refreshThumbnail]);
 
+  /** A session just turned itself into a saved host: re-read the list. */
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let cancelled = false;
     void safeListen<SessionsEvent>(SESSIONS_EVENT, (ev) => {
-      if (cancelled || (ev?.type !== "host-adopted" && ev?.type !== "connection-recorded" && ev?.type !== "library-changed")) return;
+      if (cancelled || ev?.type !== "host-adopted") return;
       void refresh();
     }).then((fn) => {
       if (cancelled) fn();
@@ -701,13 +685,13 @@ export function HostsProvider({ children }: { children: ReactNode }): ReactNode 
 
   const value = useMemo(
     () => ({
-      hosts, recentConnections, groups, tags, loading, loadFailed, refresh, reload, saveHost, deleteHost, saveGroup,
+      hosts, groups, tags, loading, loadFailed, refresh, reload, saveHost, deleteHost, saveGroup,
       deleteGroup, saveTag, deleteTag, setHostsGroup, addTagToHosts,
       removeTagFromHosts, savePassword, deletePassword,
       wakeHost, toggleFavorite, thumbnailUrl, requestThumbnail, refreshThumbnail,
     }),
     [
-      hosts, recentConnections, groups, tags, loading, loadFailed, refresh, reload, saveHost, deleteHost, saveGroup,
+      hosts, groups, tags, loading, loadFailed, refresh, reload, saveHost, deleteHost, saveGroup,
       deleteGroup, saveTag, deleteTag, setHostsGroup, addTagToHosts,
       removeTagFromHosts, savePassword, deletePassword,
       wakeHost, toggleFavorite, thumbnailUrl, requestThumbnail, refreshThumbnail,

@@ -24,13 +24,13 @@ import { HostConsentPrompt } from "./components/HostConsentPrompt";
 import { SupportOverlay } from "./components/SupportOverlay";
 import { ToastShelf } from "./components/primitives";
 import { panes } from "./lib/layout";
-import { tNow, useT } from "./lib/i18n";
+import { tNow, useLang, useT } from "./lib/i18n";
 import { inTauri, mustInvoke, openAboutLink, safeListen } from "./lib/tauri";
 import { syncSessionMenu } from "./lib/menuSync";
 import { PREF_HIDE_TOOLBAR, readToolbarHidden, writeBoolPref } from "./lib/prefs";
 import { installContextMenuSuppressor } from "./lib/contextMenu";
-import { checkDailyUpdate, UPDATE_RETRY_MS } from "./lib/updater";
-import type { SessionParams } from "./hooks/useSession";
+import { checkDailyUpdate, prepareUpdate } from "./lib/updater";
+import { useInstallUpdate } from "./hooks/useInstallUpdate";
 import { useSessionMenuVisibility } from "./hooks/useSessionMenuVisibility";
 
 const Library = lazy(() =>
@@ -176,7 +176,6 @@ function MainShell(): ReactNode {
   const { settings } = useSettings();
   const [prefsOpen, setPrefsOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
-  const [autoAddDiscoveredId, setAutoAddDiscoveredId] = useState<string | null>(null);
   const [skippedOnboarding, setSkippedOnboarding] = useState(false);
   const {
     tabs,
@@ -185,7 +184,6 @@ function MainShell(): ReactNode {
     activeTab,
     close,
     removeSessionPane,
-    open: openTab,
     closePane,
     select,
     selectRelative,
@@ -212,46 +210,36 @@ function MainShell(): ReactNode {
       undocking.current.delete(sessionId);
     }
   }, [push, removeSessionPane, t]);
-  useEffect(() => {
-    if (!inTauri()) return;
-    const incoming = safeListen<SessionParams>("session://return-to-tabs", (params) => {
-      if (params.sessionId) openTab(params.sessionId, { ...params, handoff: true });
-    });
-    const abandoned = safeListen<string>("session://return-cancelled", removeSessionPane);
-    return () => {
-      void incoming.then((unlisten) => unlisten?.());
-      void abandoned.then((unlisten) => unlisten?.());
-    };
-  }, [openTab, removeSessionPane]);
   useSessionMenuVisibility(activeId !== null);
+  const installUpdate = useInstallUpdate();
   useEffect(() => {
     if (!inTauri()) return;
     let active = true;
     let started = false;
     const check = () => {
-      void checkDailyUpdate().then((version) => {
+      void checkDailyUpdate().then(async (version) => {
         if (active && version) {
+          const prepared = await prepareUpdate(version);
+          if (!active) return;
           const translate = tNow();
           push("info", translate("update.available", { version }), {
-            label: translate("update.download"),
-            run: () => { void openAboutLink("releases").catch(() => push("danger", tNow()("about.openFailed"))); },
+            label: translate(prepared ? "update.install" : "update.download"),
+            run: prepared ? () => installUpdate(version) : () => { void openAboutLink("releases").catch(() => push("danger", tNow()("about.openFailed"))); },
           }, "side");
         }
       }).catch(() => undefined);
     };
     const start = window.setTimeout(() => { started = true; check(); }, 3000);
-    const timer = window.setInterval(check, UPDATE_RETRY_MS);
+    const timer = window.setInterval(check, 60 * 60 * 1000);
     const resume = () => { if (started) check(); };
     window.addEventListener("focus", resume);
-    window.addEventListener("online", resume);
     return () => {
       active = false;
       window.clearTimeout(start);
       window.clearInterval(timer);
       window.removeEventListener("focus", resume);
-      window.removeEventListener("online", resume);
     };
-  }, [push]);
+  }, [push, installUpdate]);
   const { driving } = useAgentActivity();
 
   /**
@@ -521,10 +509,6 @@ function MainShell(): ReactNode {
       <Suspense fallback={<ScreenLoading />}>
         <Onboarding
           onDone={() => setSkippedOnboarding(true)}
-          onAddDiscovered={(id) => {
-            setAutoAddDiscoveredId(id);
-            setSkippedOnboarding(true);
-          }}
         />
       </Suspense>
     );
@@ -536,6 +520,7 @@ function MainShell(): ReactNode {
         Get help: the approval a helper waits on, and a banner for as long as
         one is connected to this computer. Above everything, tabs included.
       */}
+      <ProfileRecoveryNotice />
       <SupportOverlay />
       {/*
         The strip appears as soon as anything is open in a tab, whatever the
@@ -569,8 +554,6 @@ function MainShell(): ReactNode {
             <Library
               onOpenPreferences={() => setPrefsOpen(true)}
               onOpenAbout={() => setAboutOpen(true)}
-              autoAddDiscoveredId={autoAddDiscoveredId}
-              onAutoAddHandled={() => setAutoAddDiscoveredId(null)}
             />
           </Suspense>
         </Pane>
@@ -624,6 +607,21 @@ function MainShell(): ReactNode {
           <About onClose={() => setAboutOpen(false)} allowUpdateCheck />
         </Suspense>
       ) : null}
+    </div>
+  );
+}
+
+function ProfileRecoveryNotice() {
+  const ar = useLang() === "ar";
+  const [shown, setShown] = useState(() =>
+    (window as Window & { __ORAX_TEMPORARY_PROFILE__?: boolean }).__ORAX_TEMPORARY_PROFILE__ === true);
+  if (!shown) return null;
+  return (
+    <div role="status" className="flex items-center gap-3 border-b border-subtle bg-raised px-4 py-2 text-sm text-primary">
+      <span className="flex-1">{ar
+        ? "تعذّر فتح ملف WebView2 المعتاد. تعمل الواجهة بملف مؤقت ولن تُحفظ تفضيلاتها بعد الإغلاق."
+        : "The usual WebView2 profile is unavailable. Interface preferences in this temporary profile will not persist."}</span>
+      <button type="button" className="btn-secondary" onClick={() => setShown(false)}>{ar ? "فهمت" : "Dismiss"}</button>
     </div>
   );
 }

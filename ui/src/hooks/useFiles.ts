@@ -299,16 +299,31 @@ export function useFiles(sessionId: string, enabled: boolean, boundary = false, 
     if (!listenEnabled) return;
     let unlisten: (() => void) | undefined;
     let cancelled = false;
+    // Progress is a snapshot. Batch concurrent transfers without delaying
+    // completion, interruption, conflict, or checkpoint events.
+    const pending = new Map<string, FilesEventPayload>();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const flush = (event?: FilesEventPayload) => {
+      clearTimeout(timer);
+      timer = undefined;
+      const batch = [...pending.values()];
+      pending.clear();
+      if (event) batch.push(event);
+      setTransfers(prev => batch.reduce(applyEvent, prev));
+    };
     void listenFiles((ev: FilesEventPayload) => {
       if (cancelled) return;
       if (ev.sessionId && ev.sessionId !== sessionId) return;
-      setTransfers((prev) => applyEvent(prev, ev));
+      if (ev.type !== "progress") return flush(ev);
+      pending.set(ev.id, ev);
+      timer ??= setTimeout(flush, 32);
     }).then((fn) => {
       if (cancelled) fn();
       else unlisten = fn;
     });
     return () => {
       cancelled = true;
+      clearTimeout(timer);
       unlisten?.();
     };
   }, [listenEnabled, sessionId]);
@@ -416,7 +431,7 @@ export function useFiles(sessionId: string, enabled: boolean, boundary = false, 
         if (version !== connectionVersion.current) return;
         switch (outcome.status) {
           case "connected":
-            currentRecoveryKey.current = boundary && outcome.peer
+            currentRecoveryKey.current = boundary && profileId && outcome.peer
               ? recoveryKey(profileId, outcome.peer) : null;
             if (currentRecoveryKey.current && !loadedRecoveryKeys.current.has(currentRecoveryKey.current)) {
               const key = currentRecoveryKey.current;
@@ -861,7 +876,8 @@ export function recordQueuedTransfers(
 }
 
 export function applyEvent(prev: Transfer[], ev: FilesEventPayload): Transfer[] {
-  const existing = prev.find((row) => row.id === ev.id);
+  const index = prev.findIndex((row) => row.id === ev.id);
+  const existing = prev[index];
   const row = existing ?? emptyTransfer(ev.id);
   // An older started/progress event must not reopen a settled row.
   if (!isActiveTransfer(row) && (ev.type === "started" || ev.type === "progress")) return prev;
@@ -871,10 +887,12 @@ export function applyEvent(prev: Transfer[], ev: FilesEventPayload): Transfer[] 
       next = { ...row, name: ev.name, direction: ev.direction, total: ev.total, state: "running" };
       break;
     case "progress":
+      if (existing && row.state === "running" && row.transferred === ev.transferred &&
+          row.total === ev.total && row.bytesPerSec === ev.bytesPerSec) return prev;
       next = { ...row, transferred: ev.transferred, total: ev.total, bytesPerSec: ev.bytesPerSec, state: "running" };
       break;
     case "completed":
-      next = { ...row, state: "completed", transferred: row.total || row.transferred, endedAt: Date.now() };
+      next = { ...row, state: "completed", transferred: row.total, endedAt: Date.now() };
       break;
     case "failed":
       next = { ...row, state: "failed", error: ev.error, endedAt: Date.now() };
@@ -897,7 +915,10 @@ export function applyEvent(prev: Transfer[], ev: FilesEventPayload): Transfer[] 
     default:
       return prev;
   }
-  return existing ? prev.map((item) => item.id === ev.id ? next : item) : [next, ...prev];
+  if (!existing) return [next, ...prev];
+  const updated = prev.slice();
+  updated[index] = next;
+  return updated;
 }
 
 function describe(err: unknown): string {

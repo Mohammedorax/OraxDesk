@@ -290,7 +290,7 @@ pub struct SessionEntry {
     /// Debounce state for `capture_thumbnail` (PRD/03 §3.1). Session-scoped,
     /// so every new connection starts with a clean budget.
     pub thumbnails: ThumbnailPolicy,
-    /// Button mask of the most recent pointer event `send_input` looked at for
+    /// Button mask of the most recent pointer event successfully queued for
     /// this session, `-1` meaning none yet. Lets `send_input` tell a
     /// motion-only pointer event (safe to shed under backpressure) apart from
     /// one that changes button state (must never be dropped), see
@@ -802,10 +802,9 @@ impl AppState {
         if entry.window_label != window_label {
             return None;
         }
-        let protocol = entry.protocol();
         entry.thumbnails.claim(
             entry.profile_id.as_deref(),
-            Some((protocol, entry.address.as_str(), entry.port)),
+            Some((entry.address.as_str(), entry.port)),
             now,
         )
     }

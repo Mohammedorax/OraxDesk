@@ -373,3 +373,7 @@ pub fn run_service(body: fn(&'static AtomicBool)) -> Result<()> {
     }
     Ok(())
 }
+
+pub(crate) fn follows_input() -> bool {
+    FOLLOW.load(Ordering::Relaxed)
+}

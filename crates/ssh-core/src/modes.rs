@@ -209,8 +209,15 @@ impl ModeTracker {
     /// sequence split across many `feed` calls parses exactly the same as
     /// one delivered whole.
     pub fn feed(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.advance(byte);
+        // Ground recognises only ESC and BEL. Skip ordinary UTF-8 in
+        // bounded blocks without altering the bytes forwarded to the PTY UI.
+        for block in bytes.chunks(256) {
+            if self.state == State::Ground && !block.contains(&0x1b) && !block.contains(&7) {
+                continue;
+            }
+            for &byte in block {
+                self.advance(byte);
+            }
         }
     }
 
@@ -645,6 +652,23 @@ fn write_csi_private(out: &mut Vec<u8>, nums: &[u16], final_byte: u8) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dense_utf8_preserves_split_controls_and_bells() {
+        let mut fast = super::ModeTracker::new();
+        let mut reference = fast.clone();
+        let mut bytes = "العربية English ".repeat(900).into_bytes();
+        bytes.extend_from_slice(b"\x1b]0;title\x07\x1b[?25l\x1b[?1049h\x07");
+        bytes.extend(0..=255);
+        for chunk in bytes.chunks(259) {
+            fast.feed(chunk);
+            for &byte in chunk {
+                reference.advance(byte);
+            }
+            assert_eq!(fast.state, reference.state);
+            assert_eq!(fast.reset_sequence(), reference.reset_sequence());
+            assert_eq!(fast.take_bell(), reference.take_bell());
+        }
+    }
     use super::*;
 
     /// True when `needle` appears somewhere in `haystack`, byte for byte.

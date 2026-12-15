@@ -494,12 +494,16 @@ enum Step {
     Cancelled,
 }
 
-pub(crate) struct RunLoop {
+struct ReceiveLane {
     reader: Reader,
+    decoder: DecoderState,
+}
+
+pub(crate) struct RunLoop {
+    receive: Option<Box<ReceiveLane>>,
     writer: Writer,
     caps: ServerCapabilities,
     pf: PixelFormat,
-    decoder: DecoderState,
     clipboard: ClipboardState,
     /// Our Extended Clipboard capabilities message has gone out. The extension
     /// requires BOTH peers to announce caps before any other extended message,
@@ -727,11 +731,13 @@ impl RunLoop {
     ) -> Self {
         let (fb_width, fb_height) = (caps.width, caps.height);
         Self {
-            reader,
+            receive: Some(Box::new(ReceiveLane {
+                reader,
+                decoder: DecoderState::new(pf),
+            })),
             writer,
             caps,
             pf,
-            decoder: DecoderState::new(pf),
             clipboard: ClipboardState::new(),
             clipboard_caps_sent: false,
             clipboard_offered: None,
@@ -826,7 +832,7 @@ impl RunLoop {
                 // makes Disconnect and input unresponsive.
                 step = async {
                     tokio::select! {
-                        byte = self.reader.read_u8() => Step::Message(byte),
+                        byte = self.receive.as_mut().expect("receive lane available").reader.read_u8() => Step::Message(byte),
                         cmd = commands.recv() => Step::Command(cmd),
                         _ = stats_tick.tick() => Step::Tick,
                     }
@@ -914,14 +920,24 @@ impl RunLoop {
                     .await
             }
             server_msg::SET_COLOUR_MAP_ENTRIES => {
-                let (first, entries) =
-                    messages::read_set_colour_map_entries(&mut self.reader).await?;
+                let (first, entries) = messages::read_set_colour_map_entries(
+                    &mut self
+                        .receive
+                        .as_mut()
+                        .expect("receive lane available")
+                        .reader,
+                )
+                .await?;
                 // Required for every non-true-colour format we can request: the
                 // Low preset asks for palette8, and without the map the
                 // decoders take the grayscale identity fallback and paint
                 // palette INDICES as grey levels.
                 tracing::debug!(first, count = entries.len(), "SetColourMapEntries");
-                self.decoder.set_colour_map(first, &entries);
+                self.receive
+                    .as_mut()
+                    .expect("receive lane available")
+                    .decoder
+                    .set_colour_map(first, &entries);
                 self.colour_map_since_pf = true;
                 Ok(())
             }
@@ -1059,7 +1075,14 @@ impl RunLoop {
         events: &mpsc::Sender<SessionEvent>,
         commands: &mut mpsc::Receiver<ClientCommand>,
     ) -> Result<Rect> {
-        let count = messages::read_framebuffer_update_header(&mut self.reader).await?;
+        let count = messages::read_framebuffer_update_header(
+            &mut self
+                .receive
+                .as_mut()
+                .expect("receive lane available")
+                .reader,
+        )
+        .await?;
         let header_at = Instant::now();
         if self.trace.enabled {
             tracing::info!(rects = count, "RX FramebufferUpdate header");
@@ -1142,18 +1165,26 @@ impl RunLoop {
                     "framebuffer update exceeded 65535 rects without LastRect".into(),
                 ));
             }
-            let (rect, enc) = messages::read_rect_header(&mut self.reader).await?;
+            let (rect, enc) = messages::read_rect_header(
+                &mut self
+                    .receive
+                    .as_mut()
+                    .expect("receive lane available")
+                    .reader,
+            )
+            .await?;
 
             if enc == encoding::PSEUDO_LAST_RECT {
                 break;
             }
             if pseudo::is_pseudo(enc) {
+                let lane = self.receive.as_mut().expect("receive lane available");
                 let parsed = pseudo::read_pseudo_rect(
-                    &mut self.reader,
+                    &mut lane.reader,
                     rect,
                     enc,
                     &self.pf,
-                    &mut self.decoder,
+                    &mut lane.decoder,
                 )
                 .await?;
                 let last_rect = self
@@ -1189,9 +1220,45 @@ impl RunLoop {
             }
 
             let started = Instant::now();
-            let decoded =
-                crate::encodings::decode_rect(&mut self.decoder, &mut self.reader, rect, enc)
-                    .await?;
+            // Keep one ordered reader and one writer. A large rectangle can take
+            // many RTTs to arrive. Move the whole receive state, never an
+            // individual compression stream. Dropping JoinSet aborts its sole
+            // task on disconnect, including when the outer update times out.
+            let decoded = if rect.area() >= 256 * 1024 {
+                let mut lane = self.receive.take().expect("receive lane available");
+                let mut worker = tokio::task::JoinSet::new();
+                worker.spawn(async move {
+                    let result = crate::encodings::decode_rect(
+                        &mut lane.decoder,
+                        &mut lane.reader,
+                        rect,
+                        enc,
+                    )
+                    .await;
+                    (lane, result)
+                });
+                let mut open = true;
+                loop {
+                    tokio::select! {
+                        biased;
+                        done = worker.join_next() => {
+                            let (lane,result)=done.expect("one rectangle").map_err(|_|VncError::Protocol("rectangle task failed".into()))?;
+                            self.receive=Some(lane);
+                            break result?;
+                        }
+                        cmd=commands.recv(), if open => {
+                            if let Some(cmd)=cmd {
+                                self.command_during_read(cmd,settings).await?;
+                                if self.pending_outcome.is_some(){return Ok(damage);}
+                            } else {open=false;}
+                        }
+                    }
+                }
+            } else {
+                let lane = self.receive.as_mut().expect("receive lane available");
+                crate::encodings::decode_rect(&mut lane.decoder, &mut lane.reader, rect, enc)
+                    .await?
+            };
             let decode_ms = started.elapsed().as_secs_f32() * 1000.0;
             self.decode_ms_tick += decode_ms;
             // Same measurement, different accounting period: this one is
@@ -1327,11 +1394,7 @@ impl RunLoop {
             let rect_count = rects.len();
             self.emit_serving_input(
                 events,
-                SessionEvent::FramebufferUpdate {
-                    rects,
-                    damage,
-                    captured_ms: None,
-                },
+                SessionEvent::FramebufferUpdate { rects, damage },
                 commands,
                 settings,
             )
@@ -1557,7 +1620,14 @@ impl RunLoop {
         commands: &mut mpsc::Receiver<ClientCommand>,
         settings: &SessionSettings,
     ) -> Result<()> {
-        let payload = messages::read_server_cut_text(&mut self.reader).await?;
+        let payload = messages::read_server_cut_text(
+            &mut self
+                .receive
+                .as_mut()
+                .expect("receive lane available")
+                .reader,
+        )
+        .await?;
         let data = match &payload {
             CutTextPayload::Legacy(d) => d,
             CutTextPayload::Extended(d) => {
@@ -1649,7 +1719,14 @@ impl RunLoop {
     }
 
     async fn handle_server_fence(&mut self) -> Result<()> {
-        let (flags, payload) = messages::read_server_fence(&mut self.reader).await?;
+        let (flags, payload) = messages::read_server_fence(
+            &mut self
+                .receive
+                .as_mut()
+                .expect("receive lane available")
+                .reader,
+        )
+        .await?;
         self.caps.supports_fence = true;
         if flags & fence_flags::REQUEST != 0 {
             // Answer promptly: echo the payload, clear Request and any flags
@@ -1664,13 +1741,21 @@ impl RunLoop {
             if let Some(new_pf) = self.pending_pf.pop_front() {
                 self.pf = new_pf;
                 self.caps.pixel_format = Some(new_pf);
-                self.decoder.set_pixel_format(new_pf);
+                self.receive
+                    .as_mut()
+                    .expect("receive lane available")
+                    .decoder
+                    .set_pixel_format(new_pf);
                 // The map on hand is the new period's if it arrived after
                 // the SetPixelFormat went out (see `colour_map_since_pf`);
                 // only a map older than that belongs to the period that just
                 // ended and must go. The first branch is the common one.
                 if !std::mem::take(&mut self.colour_map_since_pf) {
-                    self.decoder.clear_colour_map();
+                    self.receive
+                        .as_mut()
+                        .expect("receive lane available")
+                        .decoder
+                        .clear_colour_map();
                 }
                 tracing::debug!(?new_pf, "pixel format switch synchronised");
             } else {
@@ -1914,19 +1999,29 @@ impl RunLoop {
         settings: &SessionSettings,
     ) -> Result<()> {
         while let Ok(cmd) = commands.try_recv() {
-            match cmd {
-                ClientCommand::Pointer { .. }
-                | ClientCommand::Key { .. }
-                | ClientCommand::ReleaseAllKeys => {
-                    self.handle_input_command(cmd, settings).await?;
-                }
-                ClientCommand::Disconnect => {
-                    let _ = self.release_all_input(settings).await;
-                    self.pending_outcome = Some(RunOutcome::UserDisconnect);
-                    return Ok(());
-                }
-                other => self.defer_command(other),
+            self.command_during_read(cmd, settings).await?;
+            if self.pending_outcome.is_some() {
+                break;
             }
+        }
+        Ok(())
+    }
+    async fn command_during_read(
+        &mut self,
+        cmd: ClientCommand,
+        settings: &SessionSettings,
+    ) -> Result<()> {
+        match cmd {
+            ClientCommand::Pointer { .. }
+            | ClientCommand::Key { .. }
+            | ClientCommand::ReleaseAllKeys => {
+                self.handle_input_command(cmd, settings).await?;
+            }
+            ClientCommand::Disconnect => {
+                let _ = self.release_all_input(settings).await;
+                self.pending_outcome = Some(RunOutcome::UserDisconnect);
+            }
+            other => self.defer_command(other),
         }
         Ok(())
     }

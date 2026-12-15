@@ -186,6 +186,17 @@ pub fn run() {
         argv_count = std::env::args().count(),
         "OraxDesk starting"
     );
+    let context = tauri::generate_context!();
+    #[cfg(windows)]
+    let context = {
+        let mut context = context;
+        for window in &mut context.config_mut().app.windows {
+            if window.label == "main" {
+                window.create = false;
+            }
+        }
+        context
+    };
     let mut builder = tauri::Builder::default();
 
     #[cfg(desktop)]
@@ -326,11 +337,11 @@ pub fn run() {
 
             // Initialize Boundary's helper identity and directory before the user can connect.
             commands::boundary::install(app.handle(), &boundary_dir);
+            // Let the outbound endpoint start selecting its relay during
+            // WebView2 creation. Neither window visibility nor input waits on it.
             #[cfg(windows)]
-            menu::install(app.handle())?;
+            windows::create_main(app)?;
             if let Some(window) = app.get_webview_window("main") {
-                #[cfg(windows)]
-                menu::watch_native_menu_loop(&window);
                 if let Err(error) = center_main_window(&window) {
                     tracing::warn!(%error, "could not position the main window");
                 }
@@ -409,7 +420,6 @@ pub fn run() {
             // strictly opt-in, per session, from the toolbar toggle.
             app.manage(Arc::new(commands::capture::CaptureState::new(app.handle())));
 
-            #[cfg(not(windows))]
             menu::install(app.handle())?;
             if let Some(window) = app.get_webview_window("main") {
                 windows::apply_brand_icon(&window);
@@ -531,9 +541,6 @@ pub fn run() {
             commands::hosts::add_tag_to_hosts,
             commands::hosts::remove_tag_from_hosts,
             commands::hosts::list_history,
-            commands::hosts::rename_host,
-            commands::hosts::edit_recent_connection,
-            commands::hosts::save_recent_connection,
             commands::hosts::get_thumbnail,
             commands::about::about_info,
             commands::about::check_latest_release,
@@ -574,17 +581,16 @@ pub fn run() {
             commands::registry::registry_auto_register,
             commands::registry::registry_set_auto_register,
             commands::registry::registry_register_device,
+            commands::registry::registry_change_number,
             commands::registry::registry_register_helper,
             commands::registry::registry_create_code,
             commands::registry::registry_resolve_code,
             commands::registry::registry_lookup_number,
-            commands::registry::registry_check_receiver,
             commands::registry::machine_identity,
             commands::registry::registry_set_origin,
             commands::registry::registry_revoke_code,
             // get help (this computer shared over Boundary)
             commands::support::support_state,
-            commands::support::support_received_files,
             commands::support::support_refresh_displays,
             commands::support::support_set_display,
             commands::support::support_set_code_service,
@@ -597,7 +603,6 @@ pub fn run() {
             commands::support::support_set_tools,
             commands::support::support_pair,
             commands::support::support_set_unattended,
-            commands::support::support_set_receive_requests,
             commands::support::support_set_helper,
             commands::support::support_remove_helper,
             commands::support::support_set_password,
@@ -610,9 +615,10 @@ pub fn run() {
             commands::support::support_save_network,
             commands::session::disconnect_session,
             commands::session::send_input,
+            commands::session::ack_boundary_video,
+            commands::session::ack_session_pty,
             commands::session::trace_enabled,
             commands::session::trace_marks,
-            commands::session::boundary_frame_presented,
             commands::session::set_quality,
             commands::session::request_resize,
             commands::session::refresh_session,
@@ -689,9 +695,13 @@ pub fn run() {
             commands::capture::capture_permission_granted,
             commands::capture::capture_request_permission,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("failed to build tauri application")
         .run(|app, event| {
+            #[cfg(windows)]
+            if matches!(&event, RunEvent::Exit) {
+                windows::finish_temporary_browser(app);
+            }
             if let RunEvent::ExitRequested { .. } = event {
                 // Release the keyboard before anything else can fail: the app
                 // must never exit leaving a native hook installed.

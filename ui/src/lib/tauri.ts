@@ -14,7 +14,7 @@ import type { HistoryEntry, HostProfile, InboxEntry, ProtocolKind } from "./type
  * command contract changes shape; a mismatch is warned about at startup
  * rather than surfacing later as raw "invalid args" rejections.
  */
-export const IPC_CONTRACT_VERSION = 5;
+export const IPC_CONTRACT_VERSION = 6;
 
 export function inTauri(): boolean {
   try {

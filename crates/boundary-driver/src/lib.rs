@@ -31,10 +31,15 @@ pub type OnPaired = std::sync::Arc<dyn Fn(String, String) + Send + Sync>;
 /// The tools client of every live session whose host serves them, by
 /// session ID.
 type Registry = std::sync::Arc<Mutex<HashMap<String, Client>>>;
+type Uploads = std::sync::Arc<Mutex<HashMap<String, (u32, tokio::sync::oneshot::Sender<bool>)>>>;
+static NEXT_UPLOAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 #[derive(Default)]
 pub struct BoundaryDriver {
+    uploads: Uploads,
     pending: std::sync::Arc<Mutex<HashMap<String, Pending>>>,
     identity: std::sync::Arc<Mutex<Option<SecretKey>>>,
+    dialer: Mutex<Option<unattended::Dialer>>,
+    route_file: Mutex<Option<std::path::PathBuf>>,
     paired: std::sync::Arc<Mutex<Option<OnPaired>>>,
     tools: Registry,
     /// The address directory a saved machine is looked up in, when the app has
@@ -49,6 +54,14 @@ pub struct BoundaryDriver {
     directory: std::sync::Arc<Mutex<Option<String>>>,
 }
 impl BoundaryDriver {
+    pub fn video_uploaded(&self, id: &str, token: u32, ok: bool) {
+        let mut uploads = self.uploads.lock();
+        if uploads.get(id).is_some_and(|entry| entry.0 == token) {
+            if let Some((_, tx)) = uploads.remove(id) {
+                let _ = tx.send(ok);
+            }
+        }
+    }
     /// How to send commands and file requests to the computer behind
     /// `session_id`, while that session lasts. `None` when there is no such
     /// session, it has not connected yet, or the computer's OraxDesk Support
@@ -61,6 +74,7 @@ impl BoundaryDriver {
     /// one, so a pairing could never be recognised later.
     pub fn set_identity(&self, key: SecretKey) {
         *self.identity.lock() = Some(key);
+        self.dialer.lock().take();
     }
     /// What to do when a session tells this helper it was paired.
     pub fn on_paired(&self, paired: OnPaired) {
@@ -74,6 +88,36 @@ impl BoundaryDriver {
         *self.directory.lock() = url
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
+        self.dialer.lock().take();
+    }
+
+    pub fn set_route_file(&self, path: std::path::PathBuf) {
+        *self.route_file.lock() = Some(path);
+        self.dialer.lock().take();
+    }
+
+    pub fn cancel_prepared_tab(&self, tab: &str) {
+        if let Some(dialer) = self.dialer.lock().as_ref() {
+            dialer.cancel_tab(tab);
+        }
+    }
+
+    pub fn outbound(&self) -> Option<unattended::Dialer> {
+        let mut cached = self.dialer.lock();
+        if let Some(dialer) = cached.as_ref() {
+            return Some(dialer.clone());
+        }
+        let key = self.identity.lock().clone()?;
+        let options = match self.directory.lock().clone() {
+            Some(url) => HostOptions {
+                directory: Some(boundary_session::DirectoryOptions { url, signing_key: None }),
+                ..HostOptions::default()
+            },
+            None => HostOptions::default().with_directory_from_env(None),
+        };
+        let dialer = unattended::Dialer::new(key, options).with_route_file(self.route_file.lock().clone());
+        *cached = Some(dialer.clone());
+        Some(dialer)
     }
     /// Register a short lived, single use invitation without putting its secret in window URLs.
     pub fn prepare(&self, ticket: String, helper: String) -> Result<String> {
@@ -133,8 +177,10 @@ impl ProtocolDriver for BoundaryDriver {
         let identity = self.identity.lock().clone();
         let paired = self.paired.lock().clone();
         let registry = self.tools.clone();
+        let uploads = self.uploads.clone();
         // Read once, at spawn: the directory a saved machine is looked up in.
-        let directory_url = self.directory.lock().clone();
+        let outbound = unattended.then(|| self.outbound()).flatten()
+            .map(|dialer| dialer.for_tab(id.clone()));
         let session_id = id.clone();
         let (commands, mut receiver) = mpsc::channel(128);
         let cancel = CancellationToken::new();
@@ -147,9 +193,7 @@ impl ProtocolDriver for BoundaryDriver {
             let mut invitation = pending;
             let policy = options.reconnect;
             let mut attempts_made: u32 = 0;
-            let mut established = false;
             let mut quality = options.quality;
-            let mut view_only = options.view_only;
             let result: Result<()> = loop {
                 // When this attempt first reached `Connected`, which is both
                 // what the ladder's stability reset measures from and the
@@ -174,35 +218,17 @@ impl ProtocolDriver for BoundaryDriver {
                             )
                         }
                         None if unattended => {
-                            let key = identity.clone().ok_or_else(|| anyhow!("This copy of OraxDesk has no helper identity, so it cannot be recognised by a computer it was paired with"))?;
+                            let dialer = outbound.as_ref().ok_or_else(|| anyhow!("This copy of OraxDesk has no helper identity, so it cannot be recognised by a computer it was paired with"))?;
                             let name = options
                                 .credentials
                                 .username
                                 .clone()
                                 .filter(|n| !n.trim().is_empty())
                                 .unwrap_or_else(helper_name);
-                            // The registry the number was resolved in is the first
-                            // place the address is looked for. n0 stays in place as
-                            // a second source, so a registry that is down — or a
-                            // machine that has not published there yet — does not
-                            // hide a machine that n0 can find.
-                            let host_options = match directory_url.clone() {
-                                Some(url) => boundary_session::HostOptions {
-                                    directory: Some(boundary_session::DirectoryOptions {
-                                        url,
-                                        signing_key: None,
-                                    }),
-                                    ..boundary_session::HostOptions::default()
-                                },
-                                None => boundary_session::HostOptions::default()
-                                    .with_directory_from_env(None),
-                            };
-                            unattended::connect_with_tools(
+                            dialer.connect_with_tools(
                                 options.host.clone(),
                                 name,
                                 options.credentials.password.clone().filter(|p| !p.is_empty()),
-                                key,
-                                host_options,
                             )
                         }
                         None => bail!("This support invitation is no longer available. Paste a new invitation in the Library"),
@@ -211,9 +237,10 @@ impl ProtocolDriver for BoundaryDriver {
                         &mut session,
                         &mut receiver,
                         &events,
-                        (&mut view_only, &mut quality),
+                        (options.view_only, &mut quality),
                         paired.clone(),
                         Tools {
+                            uploads: uploads.clone(),
                             registry: registry.clone(),
                             session_id: session_id.clone(),
                         },
@@ -237,14 +264,10 @@ impl ProtocolDriver for BoundaryDriver {
                 if connected_at.is_some_and(|at| at.elapsed() >= STABLE_UPTIME) {
                     attempts_made = 0;
                 }
-                let reached_connected = connected_at.is_some();
-                let transient = is_recoverable(
-                    reached_connected,
-                    established,
-                    boundary_session::is_transient_connect_failure(&error),
-                );
-                let failure = Failure { error, transient };
-                established |= reached_connected;
+                let failure = Failure {
+                    error,
+                    reached_connected: connected_at.is_some(),
+                };
                 match attempt_decision(unattended, &failure, &policy, attempts_made) {
                     // `can_retry` is the tail's to state, exactly as before:
                     // a saved machine may always be dialled again by hand and
@@ -284,7 +307,6 @@ impl ProtocolDriver for BoundaryDriver {
                                         break false;
                                     }
                                     Some(ClientCommand::SetQuality(preset)) => quality = preset,
-                                    Some(ClientCommand::SetViewOnly(value)) => view_only = value,
                                     // Discard input targeting the previous connection.
                                     Some(_) => {}
                                 },
@@ -351,15 +373,26 @@ impl std::error::Error for ShellGone {}
 
 /// One failed attempt of a support session, reduced to what the reconnect
 /// ladder can ask of it.
+///
+/// `boundary-session`'s failures are `anyhow::Error` with no taxonomy
+/// (`crates/boundary-session/src/session.rs:51`) and that crate is not this
+/// change's to edit, so the ladder is fed the two facts this side can know
+/// on its own rather than a guess read out of a message.
 struct Failure {
     error: anyhow::Error,
-    transient: bool,
-}
-
-fn is_recoverable(reached_connected: bool, established: bool, transient_dial: bool) -> bool {
-    // A failed redial may still be in the same outage. Continue only for
-    // known transport failures. Refusals and authentication failures stop.
-    reached_connected || (established && transient_dial)
+    /// The attempt reached `Connected` before failing, so what ended it ended
+    /// a LIVE link: a relay dropping, a machine sleeping, the network moving
+    /// under it. That is the transient failure the documented policy
+    /// (`crates/remote-core/src/options.rs:570`) says the ladder redials.
+    ///
+    /// Before `Connected` the same `anyhow::Error` also carries the outcomes
+    /// a retry must never guess through — the person declining, a wrong
+    /// password (whose retries are what pauses password access for fifteen
+    /// minutes, `crates/boundary-session/src/unattended.rs:592`), unattended
+    /// access switched off — beside the unreachable machine, and nothing in
+    /// this crate can tell those apart honestly. So a failure that never
+    /// connected is stopped, with the manual retry button it has always had.
+    reached_connected: bool,
 }
 
 impl RetryClassify for Failure {
@@ -368,8 +401,11 @@ impl RetryClassify for Failure {
     fn is_cancelled(&self) -> bool {
         false
     }
+    /// Only a dropped LIVE link. A closed event channel is the shell being
+    /// gone (`ShellGone`), and redialling into a shell that is not listening
+    /// would loop on the same closed channel forever.
     fn is_transient(&self) -> bool {
-        self.transient && self.error.downcast_ref::<ShellGone>().is_none()
+        self.reached_connected && self.error.downcast_ref::<ShellGone>().is_none()
     }
     /// Nothing here is a "fix me" failure: the outcomes a human must act on
     /// arrive before `Connected` and are already stopped by
@@ -461,11 +497,13 @@ pub const NOT_ALLOWED: &str = "the person at that computer has not allowed comma
 pub const TOO_OLD: &str = "that computer's OraxDesk Support is older than commands and files over Boundary, so it cannot run a command. Ask them to update it from the latest release. Nothing ran";
 /// Where this session's tools client is published, and taken back from.
 struct Tools {
+    uploads: Uploads,
     registry: Registry,
     session_id: String,
 }
 impl Drop for Tools {
     fn drop(&mut self) {
+        self.uploads.lock().remove(&self.session_id);
         self.registry.lock().remove(&self.session_id);
     }
 }
@@ -591,7 +629,7 @@ async fn drive(
     session: &mut Session,
     commands: &mut mpsc::Receiver<ClientCommand>,
     events: &mpsc::Sender<SessionEvent>,
-    (view_only, quality): (&mut bool, &mut QualityPreset),
+    (mut view_only, quality): (bool, &mut QualityPreset),
     paired: Option<OnPaired>,
     published: Tools,
     connected_at: &mut Option<Instant>,
@@ -610,7 +648,7 @@ async fn drive(
         tokio::select! {
             event = session.events.recv() => match event {
                 Some(Event::Status(status)) => emit(events, SessionEvent::StateChanged(SessionState::Authenticating { method: status })).await?,
-                Some(Event::Connected { control, screen_quality, extended_keys, .. }) => {
+                Some(Event::Connected { control, screen_quality, .. }) => {
                     // The first `Connected` is when this attempt became a live
                     // link: the ladder measures stability from it and
                     // classifies this attempt's failures by it (see
@@ -618,7 +656,6 @@ async fn drive(
                     connected_at.get_or_insert_with(Instant::now);
                     allowed = control;
                     quality_available = screen_quality;
-                    input.extended_keys = extended_keys;
                     if let Some(client) = session.tools() {
                         grants = client.grants();
                         grants.files &= client.supports_file_panel();
@@ -630,7 +667,7 @@ async fn drive(
                 }
                 Some(Event::Control(control)) => {
                     allowed = control;
-                    input.reset();
+                    input = InputState::default();
                     session.input(Input::Release)?;
                     permission(events, allowed, grants, quality_available).await?;
                 }
@@ -683,30 +720,49 @@ async fn drive(
                     })).await?;
                 }
             }
+            Some(update)=session.video.recv(), if connected_at.is_some()=>{
+                if update.uploaded.is_closed(){continue;}
+                let token=NEXT_UPLOAD.fetch_add(1,std::sync::atomic::Ordering::Relaxed) & 0x3fff_ffff;
+                let mut timing=update.timing;
+                timing.cookie=token;
+                timing.record(boundary_session::perf::Stage::Cookie,0,update.bytes.len());
+                published.uploads.lock().insert(published.session_id.clone(),(token,update.uploaded));
+                if size!=(update.width,update.height){
+                    size=(update.width,update.height);
+                    emit(events,SessionEvent::DesktopResize{width:size.0,height:size.1}).await?;
+                }
+                let rect=Rect{x:0,y:0,width:size.0,height:size.1};
+                // Boundary-only upload cookie above the two reserved reset bits.
+                let payload=RectPayload::H264{data:update.bytes,flags:token<<2,context_id:0,reset:update.key,keyframe:update.key};
+                emit(events,SessionEvent::FramebufferUpdate{rects:vec![DecodedRect{rect,payload}],damage:rect}).await?;
+                frames_received+=1;
+            },
             frame = session.frames.changed(), if connected_at.is_some() => {
                 frame?;
                 let frame = session.frames.borrow_and_update().clone();
                 if let Some(frame) = frame {
                     frames_received += 1;
-                    present_frame(events, &mut size, &frame).await?;
+                    present_frame(events, &mut size, frame).await?;
                 }
             },
             command = commands.recv() => match command {
                 None | Some(ClientCommand::Disconnect) | Some(ClientCommand::CancelCredentials) => return Ok(()),
                 Some(ClientCommand::SetViewOnly(value)) => {
-                    *view_only = value;
-                    input.reset();
+                    view_only = value;
+                    input = InputState::default();
                     session.input(Input::Release)?;
                 }
-                Some(ClientCommand::ReleaseAllKeys) => { input.reset(); session.input(Input::Release)?; }
-                Some(command @ (ClientCommand::Pointer { .. } | ClientCommand::Key { .. })) if allowed && !*view_only => {
+                Some(ClientCommand::ReleaseAllKeys) => { input = InputState::default(); session.input(Input::Release)?; }
+                Some(command @ (ClientCommand::Pointer { .. } | ClientCommand::Key { .. })) if allowed && !view_only => {
                     for event in input.translate(command, size) { session.input(event)?; }
                 }
                 Some(ClientCommand::ClipboardText(text)) => session.send_clipboard(text).await?,
                 Some(ClientCommand::Refresh) if connected_at.is_some() => {
+                    // Also repaint immediately for older peers and viewer handoff.
+                    session.request_full_picture();
                     let current = session.frames.borrow().clone();
                     if let Some(frame) = current {
-                        present_frame(events, &mut size, &frame).await?;
+                        present_frame(events, &mut size, frame).await?;
                     }
                 }
                 Some(ClientCommand::SetQuality(preset)) => {
@@ -733,10 +789,17 @@ async fn drive(
     }
 }
 
+// Keep decoded pixels immutable across the viewer and the agent mirror.
+struct ScreenPixels(std::sync::Arc<Frame>);
+impl AsRef<[u8]> for ScreenPixels {
+    fn as_ref(&self) -> &[u8] {
+        &self.0.rgba
+    }
+}
 async fn present_frame(
     events: &mpsc::Sender<SessionEvent>,
     size: &mut (u16, u16),
-    frame: &Frame,
+    frame: std::sync::Arc<Frame>,
 ) -> Result<()> {
     let current = (frame.width as u16, frame.height as u16);
     if *size != current {
@@ -759,10 +822,9 @@ async fn present_frame(
     emit(
         events,
         SessionEvent::FramebufferUpdate {
-            captured_ms: frame.captured_ms,
             rects: vec![DecodedRect {
                 rect,
-                payload: RectPayload::Rgba(frame.rgba.clone().into()),
+                payload: RectPayload::Rgba(bytes::Bytes::from_owner(ScreenPixels(frame))),
             }],
             damage: rect,
         },
@@ -785,16 +847,8 @@ fn set_screen_quality(session: &Session, preset: QualityPreset) {
 struct InputState {
     buttons: u16,
     modifiers: u8,
-    shortcut_keys: HashMap<u32, Key>,
-    extended_keys: bool,
 }
 impl InputState {
-    fn reset(&mut self) {
-        self.buttons = 0;
-        self.modifiers = 0;
-        self.shortcut_keys.clear();
-    }
-
     fn translate(&mut self, command: ClientCommand, size: (u16, u16)) -> Vec<Input> {
         let mut out = Vec::new();
         match command {
@@ -823,7 +877,6 @@ impl InputState {
                 let special = match keysym {
                     0xff0d => Some(Key::Enter),
                     0xff09 => Some(Key::Tab),
-                    0x20 => Some(Key::Space),
                     0xff1b => Some(Key::Escape),
                     0xff08 => Some(Key::Backspace),
                     0xffff => Some(Key::Delete),
@@ -835,19 +888,6 @@ impl InputState {
                     0xff57 => Some(Key::End),
                     0xff55 => Some(Key::PageUp),
                     0xff56 => Some(Key::PageDown),
-                    0xff63 if self.extended_keys => Some(Key::Insert),
-                    0xffbe if self.extended_keys => Some(Key::F1),
-                    0xffbf if self.extended_keys => Some(Key::F2),
-                    0xffc0 if self.extended_keys => Some(Key::F3),
-                    0xffc1 if self.extended_keys => Some(Key::F4),
-                    0xffc2 if self.extended_keys => Some(Key::F5),
-                    0xffc3 if self.extended_keys => Some(Key::F6),
-                    0xffc4 if self.extended_keys => Some(Key::F7),
-                    0xffc5 if self.extended_keys => Some(Key::F8),
-                    0xffc6 if self.extended_keys => Some(Key::F9),
-                    0xffc7 if self.extended_keys => Some(Key::F10),
-                    0xffc8 if self.extended_keys => Some(Key::F11),
-                    0xffc9 if self.extended_keys => Some(Key::F12),
                     0xffe1 | 0xffe2 => Some(Key::Shift),
                     0xffe3 | 0xffe4 => Some(Key::Control),
                     0xffe9 | 0xffea => Some(Key::Alt),
@@ -859,7 +899,6 @@ impl InputState {
                         Key::Control => 1,
                         Key::Alt => 2,
                         Key::Meta => 4,
-                        Key::Shift => 8,
                         _ => 0,
                     };
                     if down {
@@ -869,25 +908,18 @@ impl InputState {
                     }
                     out.push(Input::Key { key, down });
                 } else {
-                    let code = if let Some(ch) = remote_core::char_for_arabic_keysym(keysym) {
-                        u32::from(ch)
-                    } else if keysym & 0xff000000 == 0x01000000 {
+                    let code = if keysym & 0xff000000 == 0x01000000 {
                         keysym & 0x00ffffff
-                    } else if keysym <= 0xff {
-                        keysym
                     } else {
-                        // Unknown X11 keysyms are not Unicode characters.
-                        return out;
+                        keysym
                     };
                     if let Some(c) = char::from_u32(code).filter(|c| !c.is_control()) {
-                        if !down {
-                            if let Some(key) = self.shortcut_keys.remove(&keysym) {
-                                out.push(Input::Key { key, down });
-                            }
-                        } else if let Some(key) = self.shortcut_key(c) {
-                            self.shortcut_keys.insert(keysym, key);
-                            out.push(Input::Key { key, down });
-                        } else {
+                        if c.is_ascii_alphanumeric() && (self.modifiers != 0 || !down) {
+                            out.push(Input::Key {
+                                key: Key::Letter(c.to_ascii_lowercase()),
+                                down,
+                            });
+                        } else if down {
                             out.push(Input::Text(c.to_string()));
                         }
                     }
@@ -897,23 +929,47 @@ impl InputState {
         }
         out
     }
-
-    fn shortcut_key(&self, c: char) -> Option<Key> {
-        if self.modifiers == 0 {
-            return None;
-        }
-        if c.is_ascii_alphanumeric() {
-            Some(Key::Letter(c.to_ascii_lowercase()))
-        } else if self.extended_keys && "`-=[]\\;',./".contains(c) {
-            Some(Key::Symbol(c))
-        } else {
-            None
-        }
-    }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn video_feedback_requires_current_cookie_and_session() {
+        let driver = BoundaryDriver::default();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        driver.uploads.lock().insert("one".into(), (42, tx));
+        driver.video_uploaded("two", 42, true);
+        driver.video_uploaded("one", 41, true);
+        assert!(rx.try_recv().is_err());
+        driver.video_uploaded("one", 42, false);
+        assert!(!rx.try_recv().unwrap());
+        assert!(driver.uploads.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn event_shares_decoded_screen_until_last_reader_drops() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let frame = std::sync::Arc::new(Frame {
+            width: 4,
+            height: 3,
+            rgba: vec![42; 48],
+        });
+        let addr = frame.rgba.as_ptr();
+        let weak = std::sync::Arc::downgrade(&frame);
+        present_frame(&tx, &mut (4, 3), frame).await.unwrap();
+        let Some(SessionEvent::FramebufferUpdate { rects, .. }) = rx.recv().await else {
+            panic!()
+        };
+        let RectPayload::Rgba(data) = &rects[0].payload else {
+            panic!()
+        };
+        assert_eq!(data.as_ptr(), addr);
+        let shared = data.clone();
+        drop(rects);
+        assert_eq!(shared[47], 42);
+        drop(shared);
+        assert!(weak.upgrade().is_none());
+    }
     #[test]
     fn coordinates_buttons_and_unicode_are_translated() {
         let mut state = InputState::default();
@@ -942,53 +998,7 @@ mod tests {
             (640, 360),
         );
         assert!(matches!(&events[0], Input::Text(s) if s == "λ"));
-        let events = state.translate(
-            ClientCommand::Key {
-                keysym: 0x05d6,
-                keycode: None,
-                down: true,
-            },
-            (640, 360),
-        );
-        assert!(matches!(events.as_slice(), [Input::Text(s)] if s == "ض"));
     }
-    #[test]
-    fn sends_extended_shortcuts_only_after_the_peer_advertises_support() {
-        let mut state = InputState::default();
-        let key = |keysym, down| ClientCommand::Key {
-            keysym,
-            keycode: None,
-            down,
-        };
-        assert!(state.translate(key(0xffc1, true), (0, 0)).is_empty());
-        state.extended_keys = true;
-        state.translate(key(0xffe9, true), (0, 0));
-        assert!(matches!(
-            state.translate(key(0xffc1, true), (0, 0)).as_slice(),
-            [Input::Key {
-                key: Key::F4,
-                down: true
-            }]
-        ));
-        state.reset();
-        state.translate(key(0xffe3, true), (0, 0));
-        assert!(matches!(
-            state.translate(key(0x2f, true), (0, 0)).as_slice(),
-            [Input::Key {
-                key: Key::Symbol('/'),
-                down: true
-            }]
-        ));
-        state.translate(key(0xffe3, false), (0, 0));
-        assert!(matches!(
-            state.translate(key(0x2f, false), (0, 0)).as_slice(),
-            [Input::Key {
-                key: Key::Symbol('/'),
-                down: false
-            }]
-        ));
-    }
-
     #[test]
     fn bad_invitation_is_never_registered() {
         let driver = BoundaryDriver::default();
@@ -996,10 +1006,10 @@ mod tests {
         assert!(driver.pending.lock().is_empty());
     }
 
-    fn failure(transient: bool) -> Failure {
+    fn failure(reached_connected: bool) -> Failure {
         Failure {
             error: anyhow!("the link went away"),
-            transient,
+            reached_connected,
         }
     }
 
@@ -1057,29 +1067,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn only_transport_failures_keep_an_interrupted_session_retrying() {
-        assert!(is_recoverable(true, false, false));
-        assert!(is_recoverable(false, true, true));
-        assert!(!is_recoverable(false, true, false));
-        assert!(!is_recoverable(false, false, true));
-        let policy = ReconnectPolicy::default();
-        for attempt in 1..=3 {
-            let failure = failure(is_recoverable(false, true, true));
-            assert_eq!(
-                attempt_decision(true, &failure, &policy, attempt),
-                Decision::Retry
-            );
-        }
-    }
-
     /// A closed event channel is the shell being gone; redialling into a
     /// shell that is not listening would loop on the same closed channel.
     #[test]
     fn a_closed_shell_is_never_redialled() {
         let failure = Failure {
             error: anyhow::Error::new(ShellGone),
-            transient: true,
+            reached_connected: true,
         };
         assert_eq!(
             attempt_decision(true, &failure, &ReconnectPolicy::default(), 0),

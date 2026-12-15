@@ -98,7 +98,6 @@ pub const MSG_RGBA_HEADER: u8 = 5;
 
 pub const FMT_RGBA: u8 = 0;
 pub const FMT_JPEG: u8 = 1;
-pub const FMT_PNG: u8 = 4;
 pub const FMT_COPY_RECT: u8 = 2;
 pub const FMT_H264: u8 = 3;
 
@@ -176,45 +175,37 @@ pub fn encoded_rect_len(rect: &DecodedRect) -> usize {
 /// A JPEG whose dimensions do not match its rect, or that does not decode, is
 /// passed through untouched: the webview's decoder stays as the fallback, and
 /// the wire format still carries `FMT_JPEG` for exactly that case.
-pub fn decode_jpeg_rects(rects: Vec<DecodedRect>) -> Vec<DecodedRect> {
-    rects
-        .into_iter()
-        .map(|r| match &r.payload {
-            RectPayload::Jpeg(data) => {
-                // The rect is the only place the image can be shown, so it is
-                // also the ceiling on what the decoder may allocate: a tiny
-                // rect carrying a huge SOF header is refused before the
-                // allocation, not decoded and then discarded.
-                match vnc_core::decode_jpeg_to_rgba_limited(data, r.rect.area()) {
-                    Ok((w, h, rgba))
-                        if w == u32::from(r.rect.width) && h == u32::from(r.rect.height) =>
-                    {
-                        DecodedRect {
-                            rect: r.rect,
-                            payload: RectPayload::Rgba(rgba.into()),
-                        }
-                    }
-                    Ok((w, h, _)) => {
-                        tracing::debug!(
-                            w,
-                            h,
-                            rect_w = r.rect.width,
-                            rect_h = r.rect.height,
-                            "jpeg rect size differs from its rect; leaving it to the webview"
-                        );
-                        r
-                    }
-                    Err(e) => {
-                        tracing::debug!(
-                            "jpeg rect did not decode natively ({e}); leaving it to the webview"
-                        );
-                        r
-                    }
-                }
+pub fn decode_jpeg_rects(mut rects: Vec<DecodedRect>) -> Vec<DecodedRect> {
+    // Keep the caller's outer allocation. Only successfully decoded payloads
+    // are replaced; pass-through rects never clone or reallocate the vector.
+    for decoded in &mut rects {
+        let RectPayload::Jpeg(data) = &decoded.payload else {
+            continue;
+        };
+        // The rect is also the ceiling on decoder allocation.
+        match vnc_core::decode_jpeg_to_rgba_limited(data, decoded.rect.area()) {
+            Ok((w, h, rgba))
+                if w == u32::from(decoded.rect.width) && h == u32::from(decoded.rect.height) =>
+            {
+                decoded.payload = RectPayload::Rgba(rgba.into());
             }
-            _ => r,
-        })
-        .collect()
+            Ok((w, h, _)) => {
+                tracing::debug!(
+                    w,
+                    h,
+                    rect_w = decoded.rect.width,
+                    rect_h = decoded.rect.height,
+                    "jpeg rect size differs from its rect; leaving it to the webview"
+                );
+            }
+            Err(e) => {
+                tracing::debug!(
+                    "jpeg rect did not decode natively ({e}); leaving it to the webview"
+                );
+            }
+        }
+    }
+    rects
 }
 
 fn write_frame_header(out: &mut Vec<u8>, kind: u8, count: u16, damage: &Rect) {
@@ -232,24 +223,6 @@ fn write_rect_bounds(out: &mut Vec<u8>, bounds: &Rect) {
     out.extend_from_slice(&bounds.y.to_le_bytes());
     out.extend_from_slice(&bounds.width.to_le_bytes());
     out.extend_from_slice(&bounds.height.to_le_bytes());
-}
-
-/// Send one losslessly encoded screen using the framebuffer channel.
-pub fn send_png_frame<E>(
-    rect: &Rect,
-    damage: &Rect,
-    png: &[u8],
-    mut send: impl FnMut(Vec<u8>) -> Result<(), E>,
-) -> Result<usize, E> {
-    let mut bytes = Vec::with_capacity(FRAME_HEADER_LEN + RECT_HEADER_LEN + png.len());
-    write_frame_header(&mut bytes, MSG_FRAME, 1, damage);
-    write_rect_bounds(&mut bytes, rect);
-    bytes.extend_from_slice(&[FMT_PNG, 0]);
-    bytes.extend_from_slice(&(png.len() as u32).to_le_bytes());
-    bytes.extend_from_slice(png);
-    let len = bytes.len();
-    send(bytes)?;
-    Ok(len)
 }
 
 /// Send a single large, exclusively owned RGBA rect as a descriptor followed
@@ -271,21 +244,171 @@ pub fn send_frame<E>(
         else {
             unreachable!("single RGBA rectangle checked above");
         };
-        let mut header = Vec::with_capacity(FRAME_HEADER_LEN + RECT_HEADER_LEN);
-        write_frame_header(&mut header, MSG_RGBA_HEADER, 1, damage);
-        write_rect_bounds(&mut header, &rect);
-        header.extend_from_slice(&[FMT_RGBA, 0]);
-        header.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-        let length = header.len() + bytes.len();
-        send(header)?;
-        send(bytes.into())?;
-        return Ok(length);
+        return send_detached(rect, damage, bytes.into(), send);
     }
 
     let bytes = encode_frame(&rects, damage);
     let length = bytes.len();
     send(bytes)?;
     Ok(length)
+}
+
+fn send_detached<E>(
+    rect: Rect,
+    damage: &Rect,
+    pixels: Vec<u8>,
+    mut send: impl FnMut(Vec<u8>) -> Result<(), E>,
+) -> Result<usize, E> {
+    let mut header = Vec::with_capacity(FRAME_HEADER_LEN + RECT_HEADER_LEN);
+    write_frame_header(&mut header, MSG_RGBA_HEADER, 1, damage);
+    write_rect_bounds(&mut header, &rect);
+    header.extend_from_slice(&[FMT_RGBA, 0]);
+    header.extend_from_slice(&(pixels.len() as u32).to_le_bytes());
+    let length = header.len() + pixels.len();
+    send(header)?;
+    send(pixels)?;
+    Ok(length)
+}
+
+/// Per-view history of the last successfully submitted Boundary image.
+/// Diff here, after hidden-view throttling and queue trimming. The agent and
+/// the queue still get independent full snapshots and can skip any of them.
+#[derive(Default)]
+pub(crate) struct BoundaryFrames {
+    previous: Option<(Rect, Bytes)>,
+    runs: Vec<Rect>,
+}
+
+impl BoundaryFrames {
+    pub(crate) fn reset(&mut self) {
+        self.previous = None;
+        self.runs.clear();
+    }
+
+    pub(crate) fn send<E>(
+        &mut self,
+        rects: Vec<DecodedRect>,
+        damage: &Rect,
+        mut send: impl FnMut(Vec<u8>) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        let [DecodedRect {
+            rect,
+            payload: RectPayload::Rgba(pixels),
+        }] = rects.as_slice()
+        else {
+            self.reset();
+            return send_frame(rects, damage, send);
+        };
+        if rect != damage
+            || rect.x != 0
+            || rect.y != 0
+            || rect.is_empty()
+            || rect.area() > 4096 * 2160
+            || rect.area() * 4 != pixels.len()
+        {
+            self.reset();
+            return send_frame(rects, damage, send);
+        }
+        let previous = self.previous.take();
+        let mut packet = None;
+        if let Some((_, old)) =
+            previous.filter(|(bounds, old)| bounds == rect && old.as_ptr() != pixels.as_ptr())
+        {
+            self.runs.clear();
+            if collect_runs(&mut self.runs, *rect, &old, pixels) {
+                if self.runs.is_empty() {
+                    self.previous = Some((*rect, pixels.clone()));
+                    return Ok(0);
+                }
+                packet = Some(pack_runs(&self.runs, rect.width, pixels));
+            }
+        }
+        // A repeated handle represents an explicit repaint. A failed send
+        // invalidates the base so the next successful packet is independent.
+        let size = if packet.is_none() && pixels.len() >= DETACHED_RGBA_MIN {
+            // Keep the existing aligned full-image handoff for high motion.
+            send_detached(*rect, damage, pixels.to_vec(), send)?
+        } else {
+            let packet = packet.unwrap_or_else(|| encode_frame(&rects, damage));
+            let size = packet.len();
+            send(packet)?;
+            size
+        };
+        self.previous = Some((*rect, pixels.clone()));
+        Ok(size)
+    }
+}
+
+// A single reusable run list. Stop early on high motion or fragmentation.
+fn collect_runs(out: &mut Vec<Rect>, frame: Rect, old: &[u8], next: &[u8]) -> bool {
+    const STEP: usize = 32;
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let mut area = 0;
+    for y in (0..h).step_by(STEP) {
+        let rows = (h - y).min(STEP);
+        let band = y * w * 4..(y + rows) * w * 4;
+        if old[band.clone()] == next[band] {
+            continue;
+        }
+        let mut left = None;
+        for x in (0..w).step_by(STEP) {
+            let end = (x + STEP).min(w);
+            let changed = (y..y + rows).any(|line| {
+                let r = (line * w + x) * 4..(line * w + end) * 4;
+                old[r.clone()] != next[r]
+            });
+            if changed {
+                left.get_or_insert(x);
+            }
+            if !changed || end == w {
+                let Some(start) = left.take() else {
+                    continue;
+                };
+                let width = (if changed { end } else { x }) - start;
+                area += width * rows;
+                if area * 5 >= frame.area() * 3 {
+                    return false;
+                }
+                if let Some(r) = out.iter_mut().rev().find(|r| {
+                    r.x as usize == start
+                        && r.width as usize == width
+                        && r.y as usize + r.height as usize == y
+                }) {
+                    r.height += rows as u16;
+                } else {
+                    if out.len() == 128 {
+                        return false;
+                    }
+                    out.push(Rect::new(start as u16, y as u16, width as u16, rows as u16));
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Copy rows straight into the final binary message without allocating
+/// intermediate per-region pixel buffers.
+fn pack_runs(runs: &[Rect], stride: u16, pixels: &[u8]) -> Vec<u8> {
+    let len = FRAME_HEADER_LEN
+        + runs
+            .iter()
+            .map(|r| RECT_HEADER_LEN + r.area() * 4)
+            .sum::<usize>();
+    let mut out = Vec::with_capacity(len);
+    let bounds = runs.iter().fold(runs[0], |a, b| a.union(b));
+    write_frame_header(&mut out, MSG_FRAME, runs.len() as u16, &bounds);
+    for r in runs {
+        write_rect_bounds(&mut out, r);
+        out.extend_from_slice(&[FMT_RGBA, 0]);
+        out.extend_from_slice(&((r.area() * 4) as u32).to_le_bytes());
+        for y in r.y..r.y + r.height {
+            let start = (y as usize * stride as usize + r.x as usize) * 4;
+            out.extend_from_slice(&pixels[start..start + r.width as usize * 4]);
+        }
+    }
+    out
 }
 
 /// Encode one coalesced framebuffer update (msg_type = 1).
@@ -471,6 +594,127 @@ pub fn decode_input(body: &[u8]) -> Result<Vec<ClientCommand>, String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn boundary_full_payload_failure_requires_an_independent_retry() {
+        let rect = Rect::new(0, 0, 512, 256);
+        let frame = |value| {
+            vec![DecodedRect {
+                rect,
+                payload: RectPayload::Rgba(vec![value; rect.area() * 4].into()),
+            }]
+        };
+        let mut view = BoundaryFrames::default();
+        let mut calls = 0;
+        assert!(view
+            .send(frame(1), &rect, |part| {
+                calls += 1;
+                if calls == 1 {
+                    assert_eq!(part[0], MSG_RGBA_HEADER);
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            })
+            .is_err());
+        assert_eq!(calls, 2);
+        assert!(view.previous.is_none());
+        for value in [1, 2] {
+            let mut parts = Vec::new();
+            view.send(frame(value), &rect, |part| {
+                parts.push(part);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+            assert_eq!(parts.len(), 2);
+            assert_eq!(parts[0][0], MSG_RGBA_HEADER);
+            assert_eq!(parts[1], vec![value; rect.area() * 4]);
+            assert_eq!(
+                view.send(frame(value), &rect, |_| -> Result<(), ()> {
+                    panic!("identical pixels should be suppressed")
+                }),
+                Ok(0)
+            );
+        }
+    }
+
+    #[test]
+    fn boundary_regions_follow_sent_pixels_and_preserve_barriers() {
+        let bounds = Rect::new(0, 0, 193, 129);
+        let mut state = BoundaryFrames::default();
+        let input = |bytes: Bytes| {
+            vec![DecodedRect {
+                rect: bounds,
+                payload: RectPayload::Rgba(bytes),
+            }]
+        };
+        let initial = Bytes::from(vec![0; bounds.area() * 4]);
+        let mut packets = Vec::new();
+        let mut sink = |b| {
+            packets.push(b);
+            Ok::<_, ()>(())
+        };
+        state
+            .send(input(initial.clone()), &bounds, &mut sink)
+            .unwrap();
+        // A throttled intermediate state never reaches this stage. Both corners
+        // must be updated relative to the last delivered snapshot.
+        let mut changed = initial.to_vec();
+        changed[0] = 9;
+        *changed.last_mut().unwrap() = 21;
+        let changed = Bytes::from(changed);
+        state
+            .send(input(changed.clone()), &bounds, &mut sink)
+            .unwrap();
+        assert_eq!(packets.len(), 2);
+        let expected = encode_frame(
+            &[
+                DecodedRect {
+                    rect: Rect::new(0, 0, 32, 32),
+                    payload: RectPayload::Rgba({
+                        let mut v = vec![0; 4096];
+                        v[0] = 9;
+                        v.into()
+                    }),
+                },
+                DecodedRect {
+                    rect: Rect::new(192, 128, 1, 1),
+                    payload: RectPayload::Rgba(vec![0, 0, 0, 21].into()),
+                },
+            ],
+            &bounds,
+        );
+        assert_eq!(packets[1], expected);
+        let full = 26 + bounds.area() * 4;
+        assert_eq!(
+            state
+                .send(input(changed.clone()), &bounds, |_| Ok::<_, ()>(()))
+                .unwrap(),
+            full
+        );
+        assert!(state
+            .send(input(initial.clone()), &bounds, |_| Err(()))
+            .is_err());
+        assert_eq!(
+            state
+                .send(input(initial.clone()), &bounds, |_| Ok::<_, ()>(()))
+                .unwrap(),
+            full
+        );
+        let mixed = vec![raw(0, 0, 1, 1), copy_rect(2, 2, 1, 1), h264(4, 4, 8, 8)];
+        let expected = encode_frame(&mixed, &bounds);
+        state
+            .send(mixed, &bounds, |b| {
+                assert_eq!(b, expected);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert_eq!(
+            state
+                .send(input(changed), &bounds, |_| Ok::<_, ()>(()))
+                .unwrap(),
+            full
+        );
+    }
     #[test]
     fn large_owned_rgba_hands_off_the_pixels_without_copying() {
         let rect = Rect::new(0, 0, 512, 256);
@@ -936,6 +1180,22 @@ mod tests {
         // Same bytes through encode_pty, the outbound direction.
         let buf = encode_pty(PTY_STREAM_OUTPUT, &payload);
         assert_eq!(&buf[PTY_HEADER_LEN..], &payload[..]);
+    }
+
+    #[test]
+    fn jpeg_conversion_preserves_the_rectangle_vector_allocation() {
+        let rects = vec![
+            raw(0, 0, 2, 2),
+            DecodedRect {
+                rect: Rect::new(8, 8, 8, 8),
+                payload: RectPayload::Jpeg(vnc_core::encodings::tight::JPEG_8X8_RED_BLUE.to_vec()),
+            },
+        ];
+        let ptr = rects.as_ptr();
+        let capacity = rects.capacity();
+        let out = decode_jpeg_rects(rects);
+        assert_eq!(out.as_ptr(), ptr);
+        assert_eq!(out.capacity(), capacity);
     }
 
     #[test]

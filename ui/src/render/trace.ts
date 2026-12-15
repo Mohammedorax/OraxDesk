@@ -26,8 +26,8 @@ export async function initTrace(): Promise<void> {
 }
 
 export function traceMark(label: string, n = 0): void {
-  if (!enabled) return;
-  marks.push({ label, at: performance.timeOrigin + performance.now(), n });
+  if (!enabled || marks.length >= 1024) return;
+  marks.push({ label, at: label.startsWith("avc_") ? performance.now() : performance.timeOrigin + performance.now(), n: label.startsWith("key_") ? 0 : n });
   if (flushTimer === null) flushTimer = setTimeout(flush, 250);
 }
 

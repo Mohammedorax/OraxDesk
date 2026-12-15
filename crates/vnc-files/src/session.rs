@@ -370,27 +370,16 @@ impl SftpSession {
             )));
         }
         let size = meta.len();
-        let mut bytes = Vec::new();
         if offset >= size || len == 0 {
-            return Ok(FileWindow { bytes, size });
+            return Ok(FileWindow {
+                bytes: Vec::new(),
+                size,
+            });
         }
-
-        // Never allocate what the caller asked for, only what the file can
-        // actually supply. A caller asking for four megabytes of a nine byte
-        // file must not cost four megabytes of memory here.
-        let want = len.min((size - offset) as usize);
-        bytes.reserve(want);
+        let want = len.min(usize::try_from(size - offset).unwrap_or(usize::MAX));
         let mut file = self.sftp.open(full).await.map_err(Error::sftp)?;
         file.seek(std::io::SeekFrom::Start(offset)).await?;
-        let mut buf = vec![0u8; CHUNK.min(want)];
-        while bytes.len() < want {
-            let room = (want - bytes.len()).min(buf.len());
-            let read = file.read(&mut buf[..room]).await?;
-            if read == 0 {
-                break;
-            }
-            bytes.extend_from_slice(&buf[..read]);
-        }
+        let bytes = read_window(&mut file, want).await?;
         Ok(FileWindow { bytes, size })
     }
 
@@ -592,16 +581,7 @@ impl SftpSession {
             sink.seek(std::io::SeekFrom::Start(offset)).await?;
         }
 
-        let mut buf = vec![0u8; CHUNK];
-        loop {
-            check_cancel(cancel)?;
-            let read = source.read(&mut buf).await?;
-            if read == 0 {
-                break;
-            }
-            sink.write_all(&buf[..read]).await?;
-            reporter.advance(read as u64).await;
-        }
+        reporter.copy_chunks(&mut source, &mut sink, cancel).await?;
         sink.flush().await?;
         sink.shutdown().await?;
 
@@ -764,16 +744,7 @@ impl SftpSession {
             sink.seek(std::io::SeekFrom::Start(offset)).await?;
         }
 
-        let mut buf = vec![0u8; CHUNK];
-        loop {
-            check_cancel(cancel)?;
-            let read = source.read(&mut buf).await?;
-            if read == 0 {
-                break;
-            }
-            sink.write_all(&buf[..read]).await?;
-            reporter.advance(read as u64).await;
-        }
+        reporter.copy_chunks(&mut source, &mut sink, cancel).await?;
         sink.flush().await?;
         drop(sink);
 
@@ -983,6 +954,27 @@ fn preserve_local_metadata(path: &Path, mode: u32, mtime: Option<i64>) {
     }
 }
 
+// Retain the staging buffer: direct reads were slower with OpenSSH pipes.
+async fn read_window(
+    source: &mut (impl tokio::io::AsyncRead + Unpin),
+    want: usize,
+) -> Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(want);
+    let mut buf = vec![0u8; CHUNK.min(want)];
+    while bytes.len() < want {
+        let room = (want - bytes.len()).min(buf.len());
+        let read = source.read(&mut buf[..room]).await?;
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buf[..read]);
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod phase7;
+
 fn check_cancel(cancel: &CancellationToken) -> Result<()> {
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
@@ -993,6 +985,7 @@ fn check_cancel(cancel: &CancellationToken) -> Result<()> {
 /// Owns one queue item's event emission: throttles progress, guarantees
 /// exactly one terminal event.
 struct Reporter {
+    buffer: Vec<u8>,
     id: String,
     direction: Direction,
     tx: mpsc::Sender<TransferEvent>,
@@ -1003,11 +996,35 @@ struct Reporter {
 }
 
 impl Reporter {
+    // One scratch buffer for an entire directory. Cancellation interrupts
+    // a blocked read, never an in-progress write or SFTP acknowledgement.
+    async fn copy_chunks(
+        &mut self,
+        source: &mut (impl tokio::io::AsyncRead + Unpin),
+        sink: &mut (impl tokio::io::AsyncWrite + Unpin),
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.buffer.resize(CHUNK, 0);
+        loop {
+            let n = tokio::select! {
+                biased;
+                _ = cancel.cancelled()=>return Err(Error::Cancelled),
+                n = source.read(&mut self.buffer)=>n?,
+            };
+            if n == 0 {
+                return Ok(());
+            }
+            check_cancel(cancel)?;
+            sink.write_all(&self.buffer[..n]).await?;
+            self.advance(n as u64).await;
+        }
+    }
     fn new(id: String, tx: mpsc::Sender<TransferEvent>, direction: Direction) -> Self {
         Self {
             id,
             direction,
             tx,
+            buffer: Vec::new(),
             throttle: ProgressThrottle::new(PROGRESS_EVENTS_PER_SEC),
             transferred: 0,
             total: 0,

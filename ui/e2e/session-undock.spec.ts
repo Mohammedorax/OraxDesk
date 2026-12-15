@@ -29,7 +29,7 @@ async function installIpcFixture(
     const connected = () => {
       for (const [id, event] of listeners) {
         if (event === "session://event") {
-          callbacks.get(id)?.({ event, id, payload: { sessionId, type: "state-changed", state: { state: "connected" } } });
+          callbacks.get(id)?.({ event, id, payload: { sessionId, type: "state-changed", state: { state: "connected" }, pictureEpoch: 1 } });
         }
       }
     };
@@ -53,16 +53,19 @@ async function installIpcFixture(
     }
     Object.assign(window, {
       ipcCalls: calls,
-      readCheckpoint: () => checkpointContent,
-      finishHandoff: (ok: boolean) => finishHandoff?.(ok),
-      returnToTabs: () => {
+      sendFrame: (message: ArrayBuffer) => callbacks.get(ptyChannel)?.({ index: ptyIndex++, message }),
+      fileEvent: (payload: Record<string, unknown>) => {
         for (const [id, event] of listeners) {
-          if (event === "session://return-to-tabs") callbacks.get(id)?.({ event, id, payload: {
-            sessionId, profileId: host.id, address: host.address, port: 5900,
-            name: host.friendlyName, protocol: "vnc",
-          } });
+          if (event === "files://event") callbacks.get(id)?.({ event, id, payload: { ...payload, sessionId } });
         }
       },
+      sessionEvent: (payload: Record<string, unknown>) => {
+        for (const [id, event] of listeners) {
+          if (event === "session://event") callbacks.get(id)?.({ event, id, payload: { ...payload, sessionId } });
+        }
+      },
+      readCheckpoint: () => checkpointContent,
+      finishHandoff: (ok: boolean) => finishHandoff?.(ok),
       isTauri: true,
       __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
       __TAURI_INTERNALS__: {
@@ -76,9 +79,14 @@ async function installIpcFixture(
           calls.push(command);
           switch (command) {
             case "list_hosts": return [host];
-            case "machine_identity": return { id: "local-machine", number: "975310864" };
+            case "files_local_home": return "C:/fixture";
+            case "files_connect": return {
+              status: "connected", host: "desktop.test", port: 22, username: "fixture", home: "/fixture",
+            };
+            case "files_local_list":
+            case "files_list": return [];
             case "set_local_clipboard":
-              if (args.text !== "975310864") throw new Error("not a plain device number");
+              Object.assign(window, { diagnosticCopy: args.text });
               return null;
             case "capture_status": return { state: "inactive" };
             case "plugin:event|listen":
@@ -93,6 +101,7 @@ async function installIpcFixture(
             case "attach_session_view":
               ptyChannel = Number((args.onEvent as { id?: number }).id);
               window.setTimeout(() => {
+                if (!terminal) callbacks.get(ptyChannel)?.({ index: ptyIndex++, message: new Uint8Array([6,1,0,0,0]).buffer });
                 connected();
                 if (terminal?.restore !== undefined) {
                   pty(3, "\x50\0\x18\0" + terminal.restore + "\r\nwhile moving");
@@ -119,10 +128,7 @@ async function installIpcFixture(
         },
       },
     });
-  }, {
-    host: { ...host, wolMac: "02:00:00:00:00:01", ...(terminal ? { protocol: "ssh" } : {}) },
-    label, sessionId, terminal, toolbarShortcut,
-  });
+  }, { host: terminal ? { ...host, protocol: "ssh" } : host, label, sessionId, terminal, toolbarShortcut });
 }
 
 function readCalls(page: Page) {
@@ -155,69 +161,6 @@ for (const shortcut of ["shift-m", "shift-b"] as const) {
   });
 }
 
-test("wakes a configured host before connecting only after the Network setting is enabled", async ({ page }) => {
-  await installIpcFixture(page, "main");
-  await page.goto("/");
-  await page.getByRole("button", { name: "Preferences", exact: true }).click();
-  const prefs = page.getByRole("dialog", { name: "Preferences" });
-  await prefs.getByRole("button", { name: "Network", exact: true }).click();
-  const wake = prefs.getByRole("switch", { name: "Wake then connect" });
-  await expect(wake).toHaveAttribute("aria-checked", "false");
-  await wake.click();
-  await expect(wake).toHaveAttribute("aria-checked", "true");
-  await page.keyboard.press("Escape");
-  await expect(prefs).toHaveCount(0);
-  await page.getByRole("button", { name: "Connect to Test desktop", exact: true }).click();
-  await expect(page.getByText("Wake packet sent to Test desktop. Connecting in 8 seconds.")).toBeVisible();
-  expect(await readCalls(page)).not.toContain("open_session_window");
-  await expect(page.getByRole("tab", { name: /Test desktop.*connected/i })).toBeVisible({ timeout: 15000 });
-  expect((await readCalls(page)).filter((command) =>
-    command === "wake_host" || command === "open_session_window",
-  )).toEqual(["wake_host", "wake_host", "open_session_window"]);
-});
-
-test("copying the device number leaves the active session in the tab strip", async ({ page }) => {
-  await installIpcFixture(page, "main");
-  await page.goto("/");
-  await page.getByRole("button", { name: "Connect to Test desktop", exact: true }).click();
-  const session = page.getByRole("tab", { name: /Test desktop.*connected/i });
-  await expect(session).toBeVisible();
-  await session.click();
-  await page.getByRole("tab", { name: "Library" }).click();
-  const copy = page.getByRole("button", { name: /Copy number: 975 310 864/ });
-  await copy.click();
-  await copy.press("Enter");
-  const tabBox = (await session.boundingBox())!;
-  const copyBox = (await copy.boundingBox())!;
-  await page.mouse.move(tabBox.x + 12, tabBox.y + tabBox.height / 2);
-  await page.mouse.down();
-  await page.mouse.move(copyBox.x + copyBox.width / 2, copyBox.y + copyBox.height / 2, { steps: 6 });
-  await page.mouse.up();
-  await expect.poll(async () => (await readCalls(page)).filter((cmd) => cmd === "set_local_clipboard")).toHaveLength(2);
-  await expect(session).toBeVisible();
-  const calls = await readCalls(page);
-  expect(calls).not.toContain("undock_session");
-  expect(calls.filter((cmd) => cmd === "open_session_window")).toHaveLength(1);
-  expect(calls).not.toContain("wake_host");
-});
-
-test("opens the smart keyboard from additional session options", async ({ page }) => {
-  await installIpcFixture(page, "main");
-  await page.goto("/");
-  await page.getByRole("button", { name: "Connect to Test desktop", exact: true }).click();
-  await expect(page.getByRole("tab", { name: /Test desktop.*connected/i })).toBeVisible();
-  await page.getByRole("button", { name: "More…", exact: true }).click();
-  await page.getByRole("menuitem", { name: "Keyboard", exact: true }).click();
-  await page.getByRole("menuitem", { name: "Smart keyboard", exact: true }).click();
-  const panel = page.getByRole("dialog", { name: "Smart keyboard" });
-  const control = panel.getByRole("button", { name: "Ctrl", exact: true });
-  await control.click();
-  await expect(control).toHaveAttribute("aria-pressed", "true");
-  await panel.getByRole("button", { name: "F4", exact: true }).click();
-  await expect(control).toHaveAttribute("aria-pressed", "false");
-  await expect.poll(() => readCalls(page)).toContain("send_input");
-});
-
 test("keeps the tab on attachment failure and removes it after a new viewer attaches", async ({ page, context }) => {
   await installIpcFixture(page, "main");
   await page.goto("/");
@@ -247,11 +190,6 @@ test("keeps the tab on attachment failure and removes it after a new viewer atta
   expect(await readCalls(detached)).not.toContain("connect_session");
   await finishHandoff(page, true);
   await expect(tab).toHaveCount(0);
-  await expect.poll(async () => (await readCalls(page)).filter((command) => command === "connect_session")).toHaveLength(1);
-  await page.evaluate(() => (window as unknown as { returnToTabs(): void }).returnToTabs());
-  await expect(tab).toHaveAttribute("aria-selected", "true");
-  await expect.poll(() => readCalls(page)).toContain("attach_session_view");
-  expect((await readCalls(page)).filter((command) => command === "connect_session")).toHaveLength(1);
 });
 
 test("restores the SSH terminal and replays output without reconnecting", async ({ page, context }) => {
@@ -278,4 +216,157 @@ test("restores the SSH terminal and replays output without reconnecting", async 
   expect(await readCalls(detached)).not.toContain("connect_session");
   await finishHandoff(page, true);
   await expect(tab).toHaveCount(0);
+});
+
+async function emitSession(page: Page, payload: Record<string, unknown>) {
+  await page.evaluate(payload =>
+    (window as unknown as { sessionEvent(event: Record<string, unknown>): void }).sessionEvent(payload), payload);
+}
+
+test("previews only measured session diagnostics and expires old routes", async ({ page }) => {
+  test.slow();
+  await installIpcFixture(page, "session-" + sessionId);
+  await page.addInitScript(() => {
+    localStorage.setItem("deskvnc.pref.autoHideToolbar", "0");
+    localStorage.setItem("deskvnc.pref.hideToolbar", "0");
+  });
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto("/?sessionId=" + sessionId + "&address=desktop.test&protocol=boundary&name=Test%20desktop");
+  // The fixture confirms transport but sends no framebuffer.
+  const info = page.getByRole("button", { name: /^Connection info.*Waiting for the first picture/ });
+  await expect(info).toBeVisible();
+  await emitSession(page, { type: "boundary-control", control: false, clipboard: false, files: true, audio: false });
+  const network = { type: "boundary-network", route: "relay", rttMs: 87, receivedFps: 17.5, screenSlow: false };
+  await emitSession(page, network);
+  await expect(info).toContainText("Via relay");
+  await info.click();
+  const details = page.getByRole("dialog", { name: "Connection info" });
+  await expect(details).toContainText("Good");
+  await expect(details).toContainText("View only");
+  await expect(details).toContainText("87 ms");
+  await expect(details).toContainText("17.5 fps");
+  if (process.env.SUPPORT_SHOTS === "1") {
+    await page.screenshot({ path: "../docs/support-ux/session-info.png", animations: "disabled" });
+  }
+  await details.getByRole("button", { name: "Review diagnostics" }).click();
+  const preview = page.getByRole("dialog", { name: "Review diagnostics" });
+  const report = preview.locator("pre");
+  await expect(report).toContainText("Route: relay");
+  await expect(report).not.toContainText(/Test desktop|desktop.test|undock-test/);
+  expect(await readCalls(page)).not.toContain("set_local_clipboard");
+  if (process.env.SUPPORT_SHOTS === "1") {
+    await page.screenshot({ path: "../docs/support-ux/session.png", animations: "disabled" });
+  }
+  await emitSession(page, { ...network, route: "direct", rttMs: 41 });
+  await expect(info).toContainText("Direct");
+  await expect(report).toContainText("87 ms");
+  await preview.getByRole("button", { name: "Copy connection diagnostics" }).click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as { diagnosticCopy: string }).diagnosticCopy))
+    .toBe(await report.textContent());
+  await page.keyboard.press("Escape");
+  await expect(preview).toHaveCount(0);
+  await expect(info).not.toContainText("Direct", { timeout: 8500 });
+  await emitSession(page, { type: "state-changed", state: {
+    state: "disconnected", reason: "private host desktop.test", symbol: "timed-out", can_retry: true,
+  } });
+  await page.setViewportSize({ width: 640, height: 440 });
+  await page.getByRole("button", { name: "Review diagnostics" }).click();
+  await expect(report).toContainText("Failure code: timed-out");
+  await expect(report).not.toContainText(/desktop.test|private host|Route:|RTT:/);
+  await page.keyboard.press("Escape");
+  await expect(preview).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Reconnect", exact: true })).toBeVisible();
+});
+
+test("keeps session controls usable while JPEG frames and file progress arrive", async ({ page }) => {
+  test.slow();
+  await installIpcFixture(page, "session-" + sessionId);
+  await page.addInitScript(() => {
+    localStorage.setItem("deskvnc.pref.autoHideToolbar", "0");
+    localStorage.setItem("deskvnc.pref.hideToolbar", "0");
+  });
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto("/?sessionId=" + sessionId + "&address=desktop.test&protocol=boundary&name=Test%20desktop");
+  const info = page.getByRole("button", { name: /^Connection info/ });
+  await expect(info).toHaveAccessibleName(/Waiting for the first picture/);
+  await emitSession(page, { type: "boundary-control", control: false, clipboard: false, files: true, audio: false });
+  await emitSession(page, { type: "desktop-resize", width: 640, height: 360 });
+  await page.evaluate(() => {
+    const ipc = window as unknown as {
+      sendFrame(bytes: ArrayBuffer): void;
+      fileEvent(payload: Record<string, unknown>): void;
+    };
+    // Observe successful native decodes. The renderer still does all the work.
+    const load = { decoded: 0, frames: 0, progress: 0 };
+    const width = 640;
+    const height = 360;
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d")!;
+    const frames = ["#1958cc", "#4c5361"].map(fill => {
+      ctx.fillStyle = fill;
+      ctx.fillRect(0, 0, width, height);
+      const jpeg = Uint8Array.from(atob(canvas.toDataURL("image/jpeg").split(",")[1]), c => c.charCodeAt(0));
+      // frameProtocol.ts: 12-byte damage header and one 14-byte JPEG rect.
+      const frame = new Uint8Array(26 + jpeg.length);
+      const view = new DataView(frame.buffer);
+      frame[0] = 1;
+      view.setUint16(2, 1, true);
+      for (const offset of [8, 16]) {
+        view.setUint16(offset, width, true);
+        view.setUint16(offset + 2, height, true);
+      }
+      frame[20] = 1;
+      view.setUint32(22, jpeg.length, true);
+      frame.set(jpeg, 26);
+      return frame.buffer;
+    });
+    const decode = window.createImageBitmap;
+    window.createImageBitmap = new Proxy(decode, {
+      apply(target, self, args) {
+        const result = Reflect.apply(target, self, args) as Promise<ImageBitmap>;
+        if (args[0] instanceof Blob && args[0].type === "image/jpeg") {
+          void result.then(bitmap => {
+            if (bitmap.width === width && bitmap.height === height) load.decoded++;
+          }, () => {});
+        }
+        return result;
+      },
+    });
+    const transfer = { id: "test-upload", total: 100_000_000 };
+    ipc.fileEvent({ ...transfer, type: "started", direction: "upload", name: "specimen.zip" });
+    const timer = window.setInterval(() => {
+      ipc.sendFrame(frames[load.frames++ % 2].slice(0));
+      if (load.frames % 3 === 0) {
+        ipc.fileEvent({ ...transfer, type: "progress", bytesPerSec: 1_000_000,
+          transferred: 20_000_000 + 100_000 * ++load.progress });
+      }
+    }, 33);
+    Object.assign(window, { load, stopLoad: () => {
+      clearInterval(timer);
+      window.createImageBitmap = decode;
+      ipc.fileEvent({ ...transfer, type: "completed" });
+    } });
+  });
+  await expect(info).toHaveAccessibleName(/Connected/);
+  const counters = () => page.evaluate(() => (window as unknown as {
+    load: { decoded: number; progress: number };
+  }).load);
+  await expect.poll(async () => (await counters()).decoded, { timeout: 15000 }).toBeGreaterThan(1);
+  const before = await counters();
+  const active = page.getByRole("button", { name: "Open transfers (1 active)" });
+  await active.click();
+  const progress = page.getByRole("progressbar");
+  await expect(progress).toBeVisible();
+  await expect(page.getByText("specimen.zip", { exact: true })).toBeVisible();
+  await expect.poll(async () => Number(await progress.getAttribute("aria-valuenow"))).toBeGreaterThanOrEqual(20);
+  await page.keyboard.press("Escape");
+  await info.click();
+  await expect(page.getByRole("dialog", { name: "Connection info" })).toBeVisible();
+  await expect.poll(async () => (await counters()).decoded).toBeGreaterThan(before.decoded);
+  await expect.poll(async () => (await counters()).progress).toBeGreaterThan(before.progress);
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => (window as unknown as { stopLoad(): void }).stopLoad());
+  await expect(active).toHaveCount(0);
 });

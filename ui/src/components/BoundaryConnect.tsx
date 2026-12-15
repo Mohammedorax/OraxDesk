@@ -1,3 +1,5 @@
+import { SupportContacts } from "./SupportContacts";
+import { markSupportDial } from "../lib/supportTiming";
 import { useEffect, useRef, useState } from "react";
 import { BoundaryProviderSetup } from "./BoundaryProviderSetup";
 import { Dialog } from "./primitives";
@@ -107,29 +109,15 @@ export function BoundaryConnect({
   const [error, setError] = useState("");
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [receiverCheck, setReceiverCheck] = useState<{
-    number: string;
-    url: string;
-    result: "checking" | "ready" | "unconfirmed";
-  } | null>(null);
-  const checkingReceiver = useRef(false);
+  const [resolving, setResolving] = useState(false);
+  const lookup = useRef<AbortController | null>(null);
+  useEffect(() => () => lookup.current?.abort(), []);
   const input = useRef<HTMLInputElement>(null);
   const submitting = useRef(false);
   const registryEdited = useRef(false);
   const mode = classifyBoundaryTarget(target);
   const number = deviceNumberFromHelpTarget(target);
-  const effectiveUrl = registryEdited.current ? registryUrl.trim() : "";
-  const receiverStatus = receiverCheck?.number === number && receiverCheck.url === effectiveUrl
-    ? receiverCheck.result : null;
   const needsRegistry = number !== null || (mode === "invite" && !isLegacyInvitation(target));
-
-  useEffect(() => {
-    if (receiverCheck?.result !== "ready") return;
-    const timeout = window.setTimeout(() => {
-      setReceiverCheck((current) => current === receiverCheck ? null : current);
-    }, 20_000);
-    return () => window.clearTimeout(timeout);
-  }, [receiverCheck]);
 
   useEffect(() => {
     if (!open && !embedded) return;
@@ -151,10 +139,18 @@ export function BoundaryConnect({
   }, [acceptDeepLinks]);
 
   function close() {
-    if (submitting.current) return;
+    if (submitting.current && !lookup.current) return;
+    // Discard a late registry response without starting a session. Once the
+    // shell has accepted a connection, the viewer owns cancellation.
+    if (lookup.current) {
+      lookup.current.abort();
+      lookup.current = null;
+      submitting.current = false;
+      setBusy(false);
+      setResolving(false);
+    }
     setOpen(false);
     setTarget("");
-    setReceiverCheck(null);
     setError("");
     setPassword("");
     setUsePassword(false);
@@ -176,21 +172,6 @@ export function BoundaryConnect({
     input.current?.focus();
   }
 
-  async function checkReceiver() {
-    if (!number || submitting.current || checkingReceiver.current) return;
-    checkingReceiver.current = true;
-    const check = { number, url: effectiveUrl, result: "checking" } as const;
-    setReceiverCheck(check);
-    try {
-      const ready = await mustInvoke<boolean>("registry_check_receiver", { number, url: effectiveUrl });
-      setReceiverCheck((current) => current === check ? { ...check, result: ready ? "ready" : "unconfirmed" } : current);
-    } catch {
-      setReceiverCheck((current) => current === check ? { ...check, result: "unconfirmed" } : current);
-    } finally {
-      checkingReceiver.current = false;
-    }
-  }
-
   async function submit() {
     if (submitting.current || !mode) return;
     // An empty URL asks the native command to use the effective registry.
@@ -201,6 +182,10 @@ export function BoundaryConnect({
       return;
     }
     submitting.current = true;
+    const started = performance.now();
+    const request = mode === "machine" && number !== null ? new AbortController() : null;
+    lookup.current = request;
+    setResolving(request !== null);
     setBusy(true);
     setError("");
     try {
@@ -211,6 +196,7 @@ export function BoundaryConnect({
         // The current connection does not depend on local storage.
       }
       if (needsRegistry && url) await rememberRegistryUrl(url);
+      if (request?.signal.aborted) return;
       if (mode === "invite") {
         let invitation = target.trim();
         if (!isLegacyInvitation(invitation)) {
@@ -224,7 +210,12 @@ export function BoundaryConnect({
         });
         if (outcome?.target === "tab") openInvitationTab?.(outcome);
       } else {
-        const address = number === null ? target.trim().toLowerCase() : (await registry.lookupNumber(url, number)).id;
+        if (number !== null) void import("../screens/Session").catch(() => undefined);
+        const address = number === null ? target.trim().toLowerCase() : (await registry.lookupNumber(url, number, true)).id;
+        if (request?.signal.aborted) return;
+        if (number !== null) markSupportDial(address, started);
+        lookup.current = null;
+        setResolving(false);
         const title = machineName.trim() || number || t("support.defaultMachineName");
         const boundaryPassword = usePassword ? password : undefined;
         if (save) {
@@ -239,6 +230,7 @@ export function BoundaryConnect({
       submitting.current = false;
       close();
     } catch (err) {
+      if (request?.signal.aborted) return;
       const kind = registryErrorKind(err);
       if (kind === "clock") setError(t("support.hostClock"));
       else if (kind === "revoked") setError(t("support.numberRevoked"));
@@ -258,8 +250,12 @@ export function BoundaryConnect({
           : t(diagnosis.key, diagnosis.args));
       }
     } finally {
-      submitting.current = false;
-      setBusy(false);
+      if (!request?.signal.aborted) {
+        lookup.current = null;
+        submitting.current = false;
+        setResolving(false);
+        setBusy(false);
+      }
     }
   }
 
@@ -273,26 +269,22 @@ export function BoundaryConnect({
                   <input id="help-target" ref={input} required dir="ltr" spellCheck={false} autoComplete="off"
                     aria-describedby="help-target-hint" aria-invalid={target.trim() !== "" && mode === null}
                     className="field min-w-0 flex-1 tabular-nums" maxLength={16384} value={target}
-                    onChange={(event) => { setTarget(event.target.value); setReceiverCheck(null); setError(""); }} />
+                    onChange={(event) => { setTarget(event.target.value); setError(""); }} />
                   <button type="button" className="btn-secondary min-h-9 shrink-0" onClick={() => void paste()}>{t("support.paste")}</button>
                 </div>
                 <p id="help-target-hint" className="text-xs text-secondary" aria-live="polite">
                   {t(target.trim() && !mode ? "support.invalidTarget" : help)}
                 </p>
               </div>
-              {number && (
-                <div className="flex min-h-9 flex-wrap items-center gap-x-3 gap-y-1">
-                  <button type="button" className="btn-secondary min-h-9"
-                    disabled={receiverStatus === "checking"} onClick={() => void checkReceiver()}>
-                    {t("support.checkReceiver")}
-                  </button>
-                  <span role="status" className="text-xs text-secondary">
-                    {receiverStatus === "checking" ? t("support.checkingReceiver") :
-                      receiverStatus === "ready" ? t("support.receiverVerified") :
-                      receiverStatus === "unconfirmed" ? t("support.receiverUnconfirmed") : ""}
-                  </span>
-                </div>
-              )}
+              <SupportContacts number={number} choose={value => {
+                setTarget(value);
+                setError("");
+                setPassword("");
+                setUsePassword(false);
+                setSave(false);
+                setMachineName("");
+                input.current?.focus();
+              }} />
               {mode === "machine" && (
                 <div className="space-y-3 rounded-md border border-subtle bg-inset/50 p-3">
                   <label className="flex min-h-8 items-center gap-2 text-sm">
@@ -338,8 +330,10 @@ export function BoundaryConnect({
             </fieldset>
             {error && <p role="alert" className="break-words rounded-md bg-danger/10 px-3 py-2 text-sm text-danger">{error}</p>}
             <div className="flex flex-wrap justify-end gap-2">
-              <button type="button" className="btn-secondary min-h-9" disabled={busy} onClick={close}>{t("support.cancel")}</button>
-              <button type="submit" className="btn-primary min-h-9" disabled={busy || mode === null}>{busy ? t("support.opening") : t("support.connect")}</button>
+              <button type="button" className="btn-secondary min-h-9" disabled={busy && !resolving} onClick={close}>{t("support.cancel")}</button>
+              <button type="submit" className="btn-primary min-h-9" disabled={busy || mode === null}>
+                {resolving && number ? t("library.lookingUpNumber", { number }) : busy ? t("support.opening") : t("support.connect")}
+              </button>
             </div>
   </form>
   );

@@ -11,6 +11,7 @@
  * host, so its quality, view-only and stored password still apply. Anything
  * else connects ad-hoc.
  */
+import { inTauri, mustInvoke } from "../lib/tauri";
 import { BoundaryConnect } from "./BoundaryConnect";
 import { GetHelp } from "./GetHelp";
 import { useEffect, useId, useImperativeHandle, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
@@ -18,23 +19,20 @@ import type { DiscoveredHost, HostProfile, ProtocolKind } from "../lib/types";
 import { DEFAULT_PORT, PROTOCOLS, hostProtocol, protocolLabel, protocolName } from "../lib/types";
 import {
   addressErrorText,
-  compactDeviceNumber,
   formatTarget,
   isDisplayNumber,
-  parseConnectTarget,
   presetProtocol,
 } from "../lib/address";
-import { isDeviceNumber } from "../lib/help";
 import { classNames, fuzzyMatch, modKeyLabel } from "../lib/util";
 import { quickConnectShortcutLabel } from "../lib/connectionShortcuts";
 import { useI18n, type MessageKey } from "../lib/i18n";
-import { enterAction, type QuickMode } from "../lib/quickConnect";
+import { enterAction, modeToggle, type QuickMode } from "../lib/quickConnect";
+import { embeddedPassword, entryCopy, parseQuickEntry } from "../lib/deviceEntry";
+import { normalizeDeviceNumber } from "../lib/help";
+import { Select } from "./primitives";
 import { IconArrowRight, IconClock, IconMonitor, IconSearch, IconZap } from "./icons";
 
-/** Matches the Rust side's `normalize_address`, so both agree on "same machine". */
-function normalizeAddress(address: string): string {
-  return address.trim().replace(/\.+$/, "").replace(/[A-Z]/g, (c) => c.toLowerCase());
-}
+import { normalizeQuickAddress, quickHostIndex, topHosts } from "../lib/connectionLibrary";
 
 /**
  * What a person typed is an endpoint rather than a library search.
@@ -48,27 +46,10 @@ function looksLikeAddress(value: string): boolean {
   const text = value.trim();
   return (
     /^[0-9a-fA-F]{64}$/.test(text) ||
-    isDeviceNumber(text) ||
+    normalizeDeviceNumber(text) !== null ||
     /[:/@]/.test(text) ||
     /^(vnc|rdp|ssh):\/\//i.test(text)
   );
-}
-
-/**
- * The protocol the chip flips to on a click, wrapping through `PROTOCOLS` in
- * the order the protocol picker itself uses (vnc -> rdp -> ssh -> vnc).
- *
- * A two-state flip stopped making sense once a third protocol existed:
- * "the other protocol" is only well defined between two. A cycle keeps the
- * chip a single click-to-correct button rather than opening a second
- * floating panel next to the one the suggestion list already owns below the
- * field, so the fix is the tooltip, not the control: it names the SPECIFIC
- * protocol one more click lands on, rather than leaving "the other one"
- * ambiguous among three.
- */
-function nextProtocol(p: ProtocolKind): ProtocolKind {
-  const i = PROTOCOLS.indexOf(p);
-  return PROTOCOLS[(i + 1) % PROTOCOLS.length];
 }
 
 interface Suggestion {
@@ -111,6 +92,8 @@ export function QuickConnect({
   onConnectAddress,
   onRemember,
   onSearch,
+  resolving,
+  cancelLookup,
   shortcut = quickConnectShortcutLabel("t"),
   embedded = false,
   showSupport = true,
@@ -120,19 +103,22 @@ export function QuickConnect({
   /** Previously quick-connected addresses, most recent first. */
   recents: string[];
   inputRef: React.RefObject<HTMLInputElement | null>;
-  focusRef?: Ref<(mode: QuickMode) => void>;
+  focusRef?: Ref<(mode: QuickMode, protocol?: ProtocolKind) => void>;
   onConnectHost: (host: HostProfile) => void;
   onConnectAddress: (protocol: ProtocolKind, address: string, port: number) => void;
   onRemember: (address: string) => void;
   /** In search mode this feeds the Library filter. */
   onSearch?: (value: string) => void;
+  resolving?: string | null;
+  cancelLookup?: () => void;
   shortcut?: string;
   /** The header draws the field without its own border and padding. */
   embedded?: boolean;
   /** The sidebar owns the support actions when the field is in the header. */
   showSupport?: boolean;
 }): ReactNode {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
+  const copy = entryCopy[lang];
   const [value, setValue] = useState("");
   const [open, setOpen] = useState(false);
   /** -1 is "nothing picked yet", so Enter uses the field, not a highlighted row. */
@@ -142,43 +128,50 @@ export function QuickConnect({
   const [mode, setMode] = useState<QuickMode>("search");
   const listRef = useRef<HTMLDivElement>(null);
   const searchMode = mode === "search";
-  useImperativeHandle(focusRef, () => (nextMode: QuickMode) => {
+  // Warm only the outbound transport. No recent number is sent or dialled.
+  const supportRecent = recents.some(r => typeof r === "string" && /^\d{9}$/.test(r));
+  useEffect(() => {
+    if (!inTauri()) return;
+    // Load the viewer before the click, including a first-ever paste.
+    // Selecting connect mode never performs a device lookup.
+    if (!searchMode || supportRecent) void import("../screens/Session").catch(() => undefined);
+    if (!searchMode) {
+      void mustInvoke("registry_origin", { prepareConnection: true }).catch(() => undefined);
+    }
+  }, [searchMode, supportRecent]);
+  const toggle = modeToggle(mode);
+  const [choice, setChoice] = useState<ProtocolKind | null>(null);
+  useImperativeHandle(focusRef, () => (nextMode: QuickMode, protocol?: ProtocolKind) => {
+    setChoice(protocol && PROTOCOLS.includes(protocol) ? protocol : null);
+    setAttempted(false);
+    setSelected(-1);
     setMode(nextMode);
     setOpen(true);
     inputRef.current?.focus();
     inputRef.current?.select();
   }, [inputRef]);
 
-  // Typing ALWAYS filters the Library, in both modes: the mode decides what
-  // Enter does, never whether this field is a search box. Flipping to connect
-  // mode used to clear the filter silently, and the only way to get it back
-  // was to notice and flip again — the field's primary job cannot be a
-  // casualty of its secondary one.
+  // Changing the library selection while entering a device number
+  // moves the dialler and produces a misleading empty result.
   useEffect(() => {
-    onSearch?.(value);
-  }, [onSearch, value]);
+    const dialing = !searchMode || /^[\d٠-٩۰-۹\s.\u061c\u200e\u200f\u2066-\u2069-]+$/u.test(value);
+    onSearch?.(dialing || embeddedPassword(value) ? "" : value);
+  }, [onSearch, value, searchMode]);
 
   const setConnectMode = (): void => {
     setMode("connect");
     setOpen(true);
   };
   const setSearchMode = (): void => {
+    setChoice(null);
     setMode("search");
     setOpen(true);
   };
 
   const trimmed = value.trim();
-  const target = useMemo(() => compactDeviceNumber(value), [value]);
-  const parsed = useMemo(
-    () => parseConnectTarget(target, /^[0-9a-fA-F]{64}$/.test(target) ? "boundary" : undefined),
-    [target],
-  );
-  /**
-   * The user has overridden the chip for what is currently typed. Cleared on
-   * every keystroke, so it applies to one address rather than becoming a
-   * sticky mode the user cannot see.
-   */
-  const [flipped, setFlipped] = useState<ProtocolKind | null>(null);
+  const parsed = useMemo(() => parseQuickEntry(value, choice), [value, choice]);
+  const index = useMemo(() => quickHostIndex(hosts), [hosts]);
+  const savedById = trimmed && !embeddedPassword(trimmed) ? index.byId.get(trimmed) : undefined;
 
   /**
    * Go through the saved host when the typed address is one we already know:
@@ -186,9 +179,10 @@ export function QuickConnect({
    * quality the user configured for exactly this machine.
    */
   const savedMatch = useMemo((): HostProfile | null => {
+    if (savedById) return savedById;
     if (!parsed.ok) return null;
     const { address, port, explicitPort, protocol } = parsed.target;
-    const normalized = normalizeAddress(address);
+    const normalized = normalizeQuickAddress(address);
     // A bare hostname means "that machine", not "that machine on 5900", so it
     // should still find a host saved on 5901 rather than sit above it in the
     // list as a near-identical second row.
@@ -197,50 +191,25 @@ export function QuickConnect({
     // typing `rdp://box` must not connect through a VNC profile saved at that
     // address, which would dial the wrong thing at the wrong port.
     return (
-      hosts.find(
+      index.byAddress.get(normalized)?.find(
         (h) =>
-          normalizeAddress(h.address) === normalized &&
           (!explicitPort || h.port === port) &&
-          (protocol === null || hostProtocol(h) === protocol),
+          ((protocol ?? choice) === null || hostProtocol(h) === (protocol ?? choice)),
       ) ?? null
     );
-  }, [parsed, hosts]);
+  }, [parsed, index, choice, savedById]);
 
-  /**
-   * The protocol this connect will use: what the input named, then a saved
-   * host's, then the port preset.
-   *
-   * The hard rule this exists for is that ambiguity never resolves silently
-   * to VNC against port 3389. Whatever it resolves to, the chip shows it
-   * before Enter and one click flips it.
-   */
-  const resolved: ProtocolKind = useMemo(() => {
-    if (!parsed.ok) return flipped ?? "vnc";
-    return (
-      flipped ??
-      parsed.target.protocol ??
-      (savedMatch ? hostProtocol(savedMatch) : presetProtocol(parsed.target))
-    );
-  }, [parsed, flipped, savedMatch]);
-
-  /**
-   * The port this connect will use, read under the protocol that was chosen.
-   *
-   * The number after the colon is not the same thing for every protocol: the
-   * VNC convention reads `box:22` as DISPLAY 22, which is port 5922, while
-   * SSH and RDP have no display numbers and read it as the port 22. So a
-   * person who typed `box:22` meaning SSH, saw "VNC" and "port 5922", and
-   * clicked the chip to fix it, would still have been dialled on 5922.
-   *
-   * The parser already knows how to read the input under a given protocol
-   * (`parseConnectTarget(input, assume)`), so the chip simply re-reads it.
-   */
-  const resolvedPort: number = useMemo(() => {
-    if (!parsed.ok) return DEFAULT_PORT[resolved];
-    if (resolved === "vnc") return parsed.target.port;
-    const reread = parseConnectTarget(target, resolved);
-    return reread.ok ? reread.target.port : parsed.target.port;
-  }, [parsed, resolved, target]);
+  const resolved = savedMatch ? hostProtocol(savedMatch)
+    : parsed.ok ? parsed.target.protocol ?? choice ?? presetProtocol(parsed.target)
+    : choice ?? "vnc";
+  const resolvedPort = savedMatch?.port ?? (parsed.ok ? parsed.target.port : DEFAULT_PORT[resolved]);
+  const locked = Boolean(savedById || (parsed.ok && parsed.target.protocol));
+  const clear = (): void => {
+    setValue("");
+    setAttempted(false);
+    setChoice(null);
+    setOpen(false);
+  };
 
   /**
    * Was the number a DISPLAY number rather than a port?
@@ -251,88 +220,48 @@ export function QuickConnect({
    * the wrong port.
    */
   const displayNumber: boolean = useMemo(
-    () => parsed.ok && resolved === "vnc" && isDisplayNumber(target, parsed.target.port),
-    [parsed, resolved, target],
+    () => parsed.ok && resolved === "vnc" && isDisplayNumber(value, parsed.target.port),
+    [parsed, resolved, value],
   );
 
   const connectTyped = (): void => {
-    if (!parsed.ok) {
+    if (savedMatch) {
+      onConnectHost(savedMatch);
+    } else if (parsed.ok) {
+      const { address } = parsed.target;
+      onConnectAddress(resolved, address, resolvedPort);
+      // The shell prompts for credentials. Store only a round-trippable endpoint.
+      onRemember(resolved === "boundary" ? address : formatTarget(resolved, address, resolvedPort));
+    } else {
       setAttempted(true);
       return;
     }
-    const { address, username } = parsed.target;
-    const port = resolvedPort;
-    if (savedMatch) {
-      onConnectHost(savedMatch);
-    } else {
-      onConnectAddress(resolved, address, port);
-      onRemember(formatTarget(resolved, address, port, username));
-    }
-    setValue("");
-    setAttempted(false);
-    setFlipped(null);
-    setOpen(false);
+    clear();
   };
 
-  const savedEndpoints = useMemo(
-    () => new Set(hosts.map(({ address, port }) => `${normalizeAddress(address)}:${port}`)),
-    [hosts],
-  );
   const suggestions = useMemo((): Suggestion[] => {
-    if (!open) return [];
+    if (!open || embeddedPassword(trimmed)) return [];
     const out: Suggestion[] = [];
 
-    if (trimmed !== "" && parsed.ok) {
-      const { address, username } = parsed.target;
-      const port = resolvedPort;
-      const typedLabel = formatTarget(resolved, address, port, username);
-      out.push(
-        savedMatch
-          ? {
-              key: "typed",
-              kind: "host",
-              group: "typed",
-              label: t("quick.connectTo", { target: savedMatch.friendlyName }),
-              sub: t("quick.savedHost"),
-              protocol: hostProtocol(savedMatch),
-              run: () => {
-                onConnectHost(savedMatch);
-                setValue("");
-                setFlipped(null);
-                setOpen(false);
-              },
-            }
-          : {
-              key: "typed",
-              kind: "address",
-              group: "typed",
-              label: t("quick.connectTo", { target: typedLabel }),
-              // Silent on a protocol's OWN default port (5900 for VNC, 3389
-              // for RDP, 22 for SSH); named otherwise, which is the thing
-              // worth reading there. `resolved === "rdp" ? "" : port === 5900`
-              // used to special-case VNC's default by number, which read an
-              // SSH target on its own default port 22 as "an odd port".
-              sub: port === DEFAULT_PORT[resolved] ? "" : t("quick.port", { port }),
-              protocol: resolved,
-              run: () => {
-                onConnectAddress(resolved, address, port);
-                onRemember(typedLabel);
-                setValue("");
-                setFlipped(null);
-                setOpen(false);
-              },
-            },
-      );
+    if (savedMatch) {
+      out.push({
+        key: "typed", kind: "host", group: "typed",
+        label: t("quick.connectTo", { target: savedMatch.friendlyName }),
+        sub: t("quick.savedHost"), protocol: hostProtocol(savedMatch), run: connectTyped,
+      });
+    } else if (trimmed && parsed.ok) {
+      const address = parsed.target.address;
+      const label = resolved === "boundary" ? address : formatTarget(resolved, address, resolvedPort);
+      out.push({
+        key: "typed", kind: "address", group: "typed",
+        label: t("quick.connectTo", { target: label }),
+        sub: resolvedPort === DEFAULT_PORT[resolved] ? "" : t("quick.port", { port: resolvedPort }),
+        protocol: resolved, run: connectTyped,
+      });
     }
 
     if (trimmed !== "") {
-      const matches = hosts
-        .filter((h) => h.id !== savedMatch?.id)
-        .map((h) => ({ h, m: fuzzyMatch(trimmed, `${h.friendlyName} ${h.address}`) }))
-        .filter((x): x is { h: HostProfile; m: NonNullable<typeof x.m> } => x.m !== null)
-        .sort((a, b) => b.m.score - a.m.score)
-        .slice(0, MAX_HOST_SUGGESTIONS);
-      for (const { h } of matches) {
+      for (const { host: h } of topHosts(index.rows, trimmed, savedMatch?.id, MAX_HOST_SUGGESTIONS)) {
         out.push({
           key: `host-${h.id}`,
           group: "hosts",
@@ -342,15 +271,13 @@ export function QuickConnect({
           protocol: hostProtocol(h),
           run: () => {
             onConnectHost(h);
-            setValue("");
-            setFlipped(null);
-            setOpen(false);
+            clear();
           },
         });
       }
 
       const nearby = discovered
-        .filter((d) => !savedEndpoints.has(`${normalizeAddress(d.address)}:${d.port}`))
+        .filter((d) => !index.endpoints.has(`${normalizeQuickAddress(d.address)}:${d.port}`))
         .filter((d) => fuzzyMatch(trimmed, `${d.name} ${d.address}`) !== null)
         .slice(0, MAX_NEARBY_SUGGESTIONS);
       for (const d of nearby) {
@@ -366,9 +293,7 @@ export function QuickConnect({
           run: () => {
             onConnectAddress(kind, d.address, d.port);
             onRemember(label);
-            setValue("");
-            setFlipped(null);
-            setOpen(false);
+            clear();
           },
         });
       }
@@ -376,42 +301,39 @@ export function QuickConnect({
 
     // With an empty field the recents ARE the menu; while typing they are just
     // one more source, and the address row above already covers an exact retype.
-    const recentPool = recents.filter((r) => r !== trimmed);
+    const recentPool = recents.filter((r) => typeof r === "string" && r !== trimmed && !embeddedPassword(r));
     const recentMatches = (
       trimmed === "" ? recentPool : recentPool.filter((r) => fuzzyMatch(trimmed, r) !== null)
     ).slice(0, MAX_RECENT_SUGGESTIONS);
     for (const r of recentMatches) {
-      const p = parseConnectTarget(r);
+      const p = parseQuickEntry(r, null);
       if (!p.ok) continue;
       // A recent round trips through `formatTarget`, so its own text says
       // which protocol it was. Anything that does not re-parse to itself
       // would connect somewhere the user never went.
       const kind = p.target.protocol ?? presetProtocol(p.target);
+      const label = kind === "boundary" ? p.target.address : formatTarget(kind, p.target.address, p.target.port);
       out.push({
         key: `recent-${r}`,
-          group: "recent",
+        group: "recent",
         kind: "recent",
-        label: r,
+        label,
         sub: t("quick.recent"),
         protocol: kind,
         run: () => {
           onConnectAddress(kind, p.target.address, p.target.port);
-          onRemember(r);
-          setValue("");
-          setFlipped(null);
-          setOpen(false);
+          onRemember(label);
+          clear();
         },
       });
     }
 
     return out;
-  }, [open, trimmed, parsed, resolved, resolvedPort, savedMatch, savedEndpoints, hosts, discovered, recents, onConnectHost, onConnectAddress, onRemember, t]);
+  }, [open, trimmed, parsed, resolved, resolvedPort, savedMatch, index, discovered, recents, onConnectHost, onConnectAddress, onRemember, t]);
 
   useEffect(() => {
     setSelected(-1);
-    // The override is for one typed address, not a mode.
-    setFlipped(null);
-  }, [value]);
+  }, [value, choice]);
 
   // Discovery arriving or a host being saved can shorten the list under a
   // highlight that is already past its new end, which would leave Enter
@@ -427,6 +349,12 @@ export function QuickConnect({
   const showList = open && suggestions.length > 0;
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>): void => {
+    if (e.nativeEvent.isComposing) return;
+    if (e.key === "Escape" && resolving) {
+      e.preventDefault();
+      cancelLookup?.();
+      return;
+    }
     if (e.key === "ArrowDown") {
       e.preventDefault();
       setOpen(true);
@@ -436,6 +364,7 @@ export function QuickConnect({
       setSelected((s) => Math.max(0, s - 1));
     } else if (e.key === "Enter") {
       e.preventDefault();
+      if (e.repeat) return;
       const entry = showList && selected >= 0 ? suggestions[selected] : undefined;
       if (entry) entry.run();
       // The mode only ever decides THIS: connect mode dials whatever is
@@ -446,108 +375,102 @@ export function QuickConnect({
       // First Escape dismisses the list, a second one abandons the address.
       if (showList) setOpen(false);
       else {
-        setValue("");
-        setAttempted(false);
-        inputRef.current?.blur();
+        clear();
+        inputRef.current?.focus();
       }
     }
   };
 
-  const invalid = trimmed !== "" && !parsed.ok;
+  const invalid = trimmed !== "" && !parsed.ok && !savedMatch;
   const feedbackId = useId();
   const showError = !searchMode && invalid;
 
   return (
     <div className={classNames(
-      embedded ? "flex min-w-0 flex-1 flex-wrap items-center gap-2" : "flex items-center gap-2 border-b border-subtle bg-surface/40 px-4 py-2",
-      showError && "flex-wrap",
+      embedded && !searchMode && "quick-dial",
+      embedded ? "flex min-w-0 flex-1 items-center gap-2" : "flex items-center gap-2 border-b border-subtle bg-surface/40 px-4 py-2",
+      (!searchMode || resolving) && "flex-wrap",
     )}>
       {showSupport ? <BoundaryConnect /> : null}
       {showSupport ? <GetHelp /> : null}
-      <div className={embedded ? "relative min-w-0 flex-1" : "relative min-w-[17rem] flex-1 md:max-w-xl"}>
-        <div className={classNames(
-          "flex min-w-0 items-center gap-2 rounded-md border border-subtle bg-inset px-2.5 focus-within:border-accent",
-          embedded && "min-h-11",
-        )}>
-          {searchMode ? (
-            <IconSearch size={16} className="shrink-0 text-tertiary" aria-hidden="true" />
-          ) : (
-            <IconMonitor size={16} className="shrink-0 text-tertiary" aria-hidden="true" />
-          )}
-          <input
-            ref={inputRef}
-            className={classNames("min-h-10 min-w-0 flex-1 bg-transparent text-sm text-primary placeholder:text-tertiary", !searchMode && "tabular-nums")}
-            placeholder={
-              searchMode
-                ? t("library.searchPlaceholder", { chord: modKeyLabel })
-                : t("quick.placeholder", { shortcut })
-            }
-            aria-label={searchMode ? t("library.searchAria") : t("quick.label")}
-            spellCheck={false}
-            autoComplete="off"
-            // An address is not a sentence, and the layout is right-to-left by
-            // default in this app: without this, the bidi algorithm reorders
-            // the parts of `192.168.1.20:1` and `rdp://frontdesk`, and the
-            // text ends up somewhere other than where it was typed.
-            dir={searchMode ? undefined : "ltr"}
-            style={searchMode ? undefined : { unicodeBidi: "isolate" }}
-            role="combobox"
-            aria-expanded={showList}
-            aria-controls={showList ? "quick-connect-list" : undefined}
-            aria-autocomplete="list"
-            /*
-              The option the arrow keys have reached.
-
-              The combobox pattern keeps the DOM focus in the text field and
-              points at the active option with `aria-activedescendant`, so a
-              screen reader says which row is highlighted. Without it the field
-              announced only what was typed, and the person had no idea which
-              of the suggestions Enter would take.
-            */
-            aria-activedescendant={
-              showList && selected >= 0 ? `quick-connect-option-${selected}` : undefined
-            }
-            aria-invalid={showError || undefined}
-            aria-describedby={showError ? feedbackId : undefined}
-            value={value}
-            onChange={(e) => {
-              const next = e.target.value;
-              setValue(next);
-              setAttempted(false);
-              setOpen(true);
-              if (searchMode && looksLikeAddress(next)) setConnectMode();
-            }}
-            onFocus={() => setOpen(true)}
-            onBlur={() => setOpen(false)}
-            onKeyDown={onKeyDown}
+      <div className={embedded ? "relative min-w-0 flex-1 basis-44" : "relative min-w-[17rem] flex-1 md:max-w-xl"}>
+        {searchMode ? (
+          <IconSearch
+            size={15}
+            className="pointer-events-none absolute start-2.5 top-1/2 -translate-y-1/2 text-tertiary"
           />
-          <button
-            type="button"
-            className={classNames("min-h-8 shrink-0 rounded-sm px-2 text-xs font-medium",
-              searchMode ? "bg-raised text-secondary hover:text-primary" : "bg-accent text-accent-fg disabled:opacity-50")}
-            title={searchMode ? t("quick.switchToConnect") : undefined}
-            disabled={!searchMode && trimmed === ""}
-            onMouseDown={(event) => event.preventDefault()}
-            onClick={() => {
-              if (searchMode) {
-                setConnectMode();
-                inputRef.current?.focus();
-              } else {
-                connectTyped();
-              }
-            }}
-          >
-            {t("quick.connect")}
-          </button>
-          {!searchMode && (
-            <button type="button" className="grid size-8 shrink-0 place-items-center rounded-sm text-secondary hover:bg-raised"
-              aria-label={t("quick.switchToSearch")} title={t("quick.switchToSearch")}
-              onMouseDown={(event) => event.preventDefault()}
-              onClick={() => { setSearchMode(); inputRef.current?.focus(); }}>
-              <IconSearch size={15} aria-hidden="true" />
-            </button>
-          )}
-        </div>
+        ) : (
+          <IconMonitor
+            size={15}
+            className="pointer-events-none absolute start-2.5 top-1/2 -translate-y-1/2 text-tertiary"
+          />
+        )}
+        <input
+          ref={inputRef}
+          className={classNames("field min-h-10", searchMode ? "!pe-20 !ps-8" : "mono",
+            !searchMode && (lang === "ar" ? "!pl-10 !pr-8 text-right" : "!pr-10 !pl-8"))}
+          placeholder={resolving ? t("library.lookingUpNumber", { number: resolving }) :
+            searchMode
+              ? t("library.searchPlaceholder", { chord: modKeyLabel })
+              : t("quick.placeholder", { shortcut })
+          }
+          aria-label={searchMode ? t("library.searchAria") : t("quick.label")}
+          title={searchMode ? undefined : shortcut}
+          spellCheck={false}
+          autoComplete="off"
+          // An address is not a sentence, and the layout is right-to-left by
+          // default in this app: without this, the bidi algorithm reorders
+          // the parts of `192.168.1.20:1` and `rdp://frontdesk`, and the
+          // text ends up somewhere other than where it was typed.
+          dir={searchMode ? undefined : "ltr"}
+          style={searchMode ? undefined : { unicodeBidi: "isolate" }}
+          role="combobox"
+          aria-expanded={showList}
+          aria-controls={showList ? "quick-connect-list" : undefined}
+          aria-autocomplete="list"
+          /*
+            The option the arrow keys have reached.
+
+            The combobox pattern keeps the DOM focus in the text field and
+            points at the active option with `aria-activedescendant`, so a
+            screen reader says which row is highlighted. Without it the field
+            announced only what was typed, and the person had no idea which
+            of the suggestions Enter would take.
+          */
+          aria-activedescendant={
+            showList && selected >= 0 ? `quick-connect-option-${selected}` : undefined
+          }
+          aria-invalid={showError || undefined}
+          aria-describedby={showError ? feedbackId : undefined}
+          value={value}
+          onChange={(e) => {
+            if (resolving) cancelLookup?.();
+            const next = e.target.value;
+            setValue(next);
+            setAttempted(false);
+            setOpen(true);
+            if (searchMode && looksLikeAddress(next)) setConnectMode();
+          }}
+          onFocus={() => setOpen(true)}
+          onBlur={() => setOpen(false)}
+          onKeyDown={onKeyDown}
+        />
+        {/* Keep the return-to-search control distinct from the dial action. */}
+        <button
+          type="button"
+          className="absolute end-1 top-1/2 -translate-y-1/2 rounded-sm bg-inset px-1.5 py-1 text-2xs font-medium text-secondary hover:bg-raised hover:text-primary"
+          title={t(toggle.hintKey)}
+          aria-label={searchMode ? undefined : t(toggle.hintKey)}
+          aria-pressed={toggle.pressed}
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={() => {
+            if (searchMode) setConnectMode();
+            else setSearchMode();
+            inputRef.current?.focus();
+          }}
+        >
+          {searchMode ? t("quick.modeConnect") : <IconSearch size={16} />}
+        </button>
         {showList ? (
           <div
             ref={listRef}
@@ -604,7 +527,7 @@ export function QuickConnect({
                   <span className={i === selected ? "opacity-90" : "text-tertiary"}>
                     <SuggestionIcon kind={s.kind} />
                   </span>
-                  <span className="min-w-0 flex-1 truncate text-sm font-medium">{s.label}</span>
+                  <bdi className="min-w-0 flex-1 truncate text-sm font-medium">{s.label}</bdi>
                   <span
                     className={classNames(
                       "mono shrink-0 rounded-sm px-1.5 py-0.5 text-[10px] font-semibold tracking-wide",
@@ -620,7 +543,7 @@ export function QuickConnect({
                         i === selected ? "opacity-75" : "text-tertiary",
                       )}
                     >
-                      {s.sub}
+                      <bdi>{s.sub}</bdi>
                     </span>
                   ) : null}
                 </button>
@@ -629,63 +552,58 @@ export function QuickConnect({
           </div>
         ) : null}
       </div>
-      {/*
-        The chip is the answer to "which protocol is this about to speak", and
-        it is a button because the answer is sometimes a guess. `box:3389` with
-        no saved host is the case it exists for: the guess is visible before
-        Enter and one click corrects it. With three protocols the button
-        cycles rather than flips, and the tooltip names the protocol one more
-        click reaches, so "the other protocol" never has to mean one of two
-        unnamed alternatives.
-
-        When the number after the colon was read as a DISPLAY number, the chip
-        says so. `box:22` is display 22 on port 5922, and the port that will
-        be dialled is not the number that was typed, so the chip carries the
-        translation rather than leaving the person to work it out.
-
-        A saved host is NOT a dead grey chip: the app has quietly decided to
-        use that profile, and a disabled button cannot explain itself, so the
-        chip says "saved" and stays readable.
-      */}
-      {!searchMode ? (
+      {resolving ? (
         <>
-      {trimmed !== "" && parsed.ok ? savedMatch ? (
-        <span className="shrink-0 rounded-md border border-subtle px-2 py-1 text-xs text-tertiary"
-          title={t("quick.chipSavedTitle", {
-            name: savedMatch.friendlyName,
-            protocol: protocolName(hostProtocol(savedMatch), t),
-          })}>
-          {t("quick.chipSaved")}
+          <span className="sr-only" role="status">{t("library.lookingUpNumber", { number: resolving })}</span>
+          <button type="button" className="btn-secondary shrink-0" onClick={() => {
+            cancelLookup?.();
+            inputRef.current?.focus();
+          }}>{t("support.cancel")}</button>
+        </>
+      ) : !searchMode ? (
+        <>
+      {locked ? (
+        <span className="rounded-sm bg-inset px-2 py-1.5 text-xs font-semibold text-secondary"
+          title={savedMatch ? t("quick.viaSaved", { name: savedMatch.friendlyName }) : protocolName(resolved, t)}>
+          {resolved === "boundary" ? t("host.protocolBoundary") : protocolLabel(resolved)}
         </span>
       ) : (
-        <button type="button" className="shrink-0 rounded-md border border-subtle px-2 py-1 text-xs font-semibold text-secondary hover:text-primary"
-          title={t("quick.chipTitle", {
-            protocol: protocolName(resolved, t),
-            next: protocolName(nextProtocol(resolved), t),
-          })}
-          onPointerDown={(e) => e.preventDefault()}
-          onClick={() => setFlipped(nextProtocol(resolved))}>
-          {displayNumber ? t("quick.chipDisplay", {
-            protocol: protocolLabel(resolved),
-            display: (resolvedPort - DEFAULT_PORT.vnc).toString().padStart(2, "0"),
-          }) : protocolLabel(resolved)}
-        </button>
-      ) : null}
+        <Select
+          aria-label={t("host.protocolAria")}
+          wrapperClassName="shrink-0"
+          className="!w-auto !py-2 !text-xs"
+          value={choice ?? ""}
+          onChange={(event) => {
+            setChoice(PROTOCOLS.find(p => p === event.target.value) ?? null);
+            inputRef.current?.focus();
+          }}
+        >
+          <option value="">{copy.auto}{trimmed && parsed.ok ? " · " + protocolLabel(resolved) : ""}</option>
+          {PROTOCOLS.map((p) => <option key={p} value={p}>{protocolLabel(p)}</option>)}
+        </Select>
+      )}
+      <button
+        type="button"
+        className="btn-primary shrink-0"
+        disabled={trimmed === ""}
+        onClick={connectTyped}
+      >{t("quick.connect")}</button>
       {invalid ? (
         <span
           id={feedbackId}
           className={classNames("min-w-0 basis-full break-words text-xs", attempted ? "text-danger" : "text-secondary")}
           role={attempted ? "alert" : undefined}
         >
-          {parsed.ok ? null : addressErrorText(parsed, t)}
+          {embeddedPassword(trimmed) ? copy.credentials
+            : /^sftp:\/\//i.test(trimmed) ? copy.sftp
+            : parsed.ok ? null : addressErrorText(parsed, t)}
         </span>
-      ) : (
-        <span className={classNames("truncate text-xs text-tertiary", embedded && "hidden lg:block")}>
-          {savedMatch
-            ? t("quick.viaSaved", { name: savedMatch.friendlyName })
-            : t("quick.remembered")}
+      ) : displayNumber ? (
+        <span className="basis-full text-xs text-secondary">
+          {t("quick.chipDisplay", { protocol: "VNC", display: (resolvedPort - DEFAULT_PORT.vnc).toString() })}
+          {" · "}{t("quick.port", { port: resolvedPort })}
         </span>
-      )}
+      ) : null}
         </>
       ) : null}
     </div>

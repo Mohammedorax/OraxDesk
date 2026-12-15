@@ -38,8 +38,9 @@ use crate::{framing, windows};
 ///
 /// Flat payloads on a `type` discriminator:
 /// `{ type: "started", sessionId, profileId, address, port }`,
-/// `{ type: "state", sessionId, state }` (`state` is only the kebab-case tag),
-/// `{ type: "ended", sessionId }`,
+/// `{ type: "state", sessionId, state, failed }` (tag and terminal error flag only),
+/// `{ type: "route", sessionId, route }` (Boundary route changes only),
+/// `{ type: "ended", sessionId, durationS }`,
 /// `{ type: "host-adopted", sessionId, profileId, address, port }` (an ad-hoc
 /// session just gained a host profile, see [`adopt_session_host`]; the Library
 /// re-reads its host list on it).
@@ -147,12 +148,7 @@ fn event_json(session_id: &str, event: &SessionEvent) -> Option<serde_json::Valu
             screen_slow,
             received_fps,
         }) => {
-            use remote_core::events::BoundaryRoute;
-            let route = match route {
-                BoundaryRoute::Direct => "direct",
-                BoundaryRoute::Relay => "relay",
-                BoundaryRoute::Unknown => "unknown",
-            };
+            let route = route_tag(*route);
             json!({ "type": "boundary-network", "route": route, "rttMs": rtt_ms, "screenSlow": screen_slow, "receivedFps": received_fps })
         }
         // Terminal bytes never become JSON. They go out on the binary channel
@@ -609,7 +605,6 @@ struct SessionEndpoint {
     address: String,
     port: u16,
     protocol: ProtocolKind,
-    display_name: Option<String>,
 }
 
 /// The "this machine is opening" claim, released when it goes out of scope.
@@ -674,28 +669,81 @@ fn state_tag(state: &SessionState) -> Option<String> {
     Some(value.get("state")?.as_str()?.to_string())
 }
 
-/// Roughly two 4K RGBA frames. A count-only channel of 256 updates can hold
-/// several gigabytes when the webview stalls; bound the queued payload instead.
-const SESSION_EVENT_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+fn route_tag(route: remote_core::events::BoundaryRoute) -> &'static str {
+    use remote_core::events::BoundaryRoute;
+    match route {
+        BoundaryRoute::Direct => "direct",
+        BoundaryRoute::Relay => "relay",
+        BoundaryRoute::Unknown => "unknown",
+    }
+}
 
-/// Payload bytes an event will keep alive while queued. Control events cost
-/// zero and are never shed; a single frame larger than the budget is allowed
-/// through because dropping it would not make the queue smaller.
+// The supervisor emits Error immediately before a terminal failure. A user
+// cancellation also emits Disconnected, but without that preceding Error.
+// Never broadcast server-provided error text or authentication details.
+fn library_state_event(
+    session_id: &str,
+    state: &SessionState,
+    preceding_error: bool,
+) -> Option<serde_json::Value> {
+    let tag = state_tag(state)?;
+    Some(serde_json::json!({
+        "type": "state",
+        "sessionId": session_id,
+        "state": tag,
+        "failed": preceding_error && matches!(state, SessionState::Disconnected { .. }),
+    }))
+}
+
+#[test]
+fn library_failures_are_explicit_and_redacted() {
+    let end = SessionState::Disconnected {
+        reason: "private.example".into(),
+        can_retry: false,
+        symbol: Some("private-value".into()),
+    };
+    assert_eq!(
+        library_state_event("a", &end, true).unwrap(),
+        serde_json::json!({"type":"state","sessionId":"a","state":"disconnected","failed":true})
+    );
+    assert_eq!(
+        library_state_event("a", &end, false).unwrap()["failed"],
+        false
+    );
+    assert_eq!(
+        library_state_event("a", &SessionState::Connected, true).unwrap()["failed"],
+        false
+    );
+}
+
+/// Bounds apply to both queue shapes: many tiny events and a few huge frames.
+const SESSION_EVENT_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+const SESSION_EVENT_EVENT_BUDGET: usize = 256;
+const PTY_UNACKED_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+const RESYNC_REQUEST_GAP: Duration = Duration::from_millis(250);
+
+/// Payload bytes an event keeps alive while queued. Protected events are
+/// billed too: protection from deletion must not mean exemption from limits.
 fn session_event_bytes(event: &SessionEvent) -> usize {
-    use remote_core::events::{ProtocolEvent, RectPayload, SshEvent};
+    use remote_core::events::{ProtocolEvent, SshEvent};
     match event {
-        SessionEvent::FramebufferUpdate { rects, .. } => rects
-            .iter()
-            .map(|decoded| match &decoded.payload {
-                RectPayload::Rgba(bytes) => bytes.len(),
-                RectPayload::Jpeg(bytes) => bytes.len(),
-                RectPayload::H264 { data, .. } => data.len(),
-                RectPayload::CopyRect { .. } => 0,
-            })
-            .sum(),
+        SessionEvent::FramebufferUpdate { rects, .. } => {
+            12usize.saturating_add(rects.iter().map(framing::encoded_rect_len).sum())
+        }
+        SessionEvent::DesktopName(name)
+        | SessionEvent::ClipboardText(name)
+        | SessionEvent::Error(name) => name.len(),
+        SessionEvent::ScreenLayout { screens } => screens.len() * 16,
         SessionEvent::CursorUpdate(shape) => shape.pixels.len(),
         SessionEvent::Audio(packet) => packet.pcm.len().saturating_mul(2),
-        SessionEvent::Protocol(ProtocolEvent::Ssh(SshEvent::Output(data))) => data.len(),
+        SessionEvent::CertificatePrompt {
+            fingerprint,
+            subject,
+            ..
+        } => fingerprint.len().saturating_add(subject.len()),
+        SessionEvent::Protocol(ProtocolEvent::Ssh(SshEvent::Output(data)))
+        | SessionEvent::Protocol(ProtocolEvent::Ssh(SshEvent::ResetTerminal(data))) => data.len(),
+        SessionEvent::Protocol(ProtocolEvent::Ssh(SshEvent::Notice(message))) => message.len(),
         _ => 0,
     }
 }
@@ -714,12 +762,7 @@ fn prepare_session_event(
     event: SessionEvent,
     last_presented: &mut Option<Instant>,
 ) -> Option<SessionEvent> {
-    let SessionEvent::FramebufferUpdate {
-        rects,
-        damage,
-        captured_ms,
-    } = event
-    else {
+    let SessionEvent::FramebufferUpdate { rects, damage } = event else {
         return Some(event);
     };
     let state = app.try_state::<AppState>();
@@ -735,101 +778,481 @@ fn prepare_session_event(
     let tracked = state
         .as_ref()
         .is_some_and(|state| state.agent.tracks_frames(session_id));
-    if !present && !tracked {
+    let reference_barrier = rects.iter().any(|rect| {
+        matches!(
+            rect.payload,
+            remote_core::events::RectPayload::CopyRect { .. }
+                | remote_core::events::RectPayload::H264 { .. }
+        )
+    });
+    if !present && !tracked && !reference_barrier {
         return None;
     }
     let rects = framing::decode_jpeg_rects(rects);
     if let Some(state) = state {
         state.agent.feed(session_id, &rects);
     }
-    if present {
-        *last_presented = Some(now);
-        Some(SessionEvent::FramebufferUpdate {
-            rects,
-            damage,
-            captured_ms,
-        })
+    if present || reference_barrier {
+        if present {
+            *last_presented = Some(now);
+        }
+        Some(SessionEvent::FramebufferUpdate { rects, damage })
     } else {
         None
     }
 }
 
-fn trim_event_queue(queue: &mut VecDeque<(SessionEvent, usize)>, bytes: &mut usize) {
-    while *bytes > SESSION_EVENT_BYTE_BUDGET {
-        // Keep the newest pixel/audio/PTY event even when that one event is
-        // larger than the budget; controls around it are weightless.
-        if queue.iter().filter(|(_, weight)| *weight > 0).count() <= 1 {
-            break;
-        }
-        let Some(index) = queue.iter().position(|(_, weight)| *weight > 0) else {
-            break;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueClass {
+    /// SSH, lifecycle, credentials and other events that apply backpressure.
+    Protected,
+    /// Self-contained pixels, audio and cursor state; only the oldest may go.
+    Replaceable { frame: bool },
+    /// CopyRect/H.264 and every older event are dependency-sensitive.
+    ReferenceBarrier,
+}
+
+struct QueuedSessionEvent {
+    event: SessionEvent,
+    bytes: usize,
+    class: QueueClass,
+    sequence: u64,
+}
+
+impl QueuedSessionEvent {
+    fn new(event: SessionEvent) -> Self {
+        use remote_core::events::RectPayload;
+        let class = match &event {
+            SessionEvent::FramebufferUpdate { rects, .. }
+                if rects.iter().any(|rect| {
+                    matches!(
+                        rect.payload,
+                        RectPayload::CopyRect { .. } | RectPayload::H264 { .. }
+                    )
+                }) =>
+            {
+                QueueClass::ReferenceBarrier
+            }
+            SessionEvent::FramebufferUpdate { .. } => QueueClass::Replaceable { frame: true },
+            SessionEvent::CursorUpdate(_)
+            | SessionEvent::CursorPosition { .. }
+            | SessionEvent::Audio(_) => QueueClass::Replaceable { frame: false },
+            _ => QueueClass::Protected,
         };
-        let (_, dropped) = queue.remove(index).expect("position was just found");
-        *bytes = bytes.saturating_sub(dropped);
+        let bytes = session_event_bytes(&event);
+        Self {
+            event,
+            bytes,
+            class,
+            sequence: 0,
+        }
+    }
+
+    fn pty_bytes(&self) -> usize {
+        use remote_core::events::{ProtocolEvent, SshEvent};
+        match &self.event {
+            SessionEvent::Protocol(ProtocolEvent::Ssh(SshEvent::Output(data)))
+            | SessionEvent::Protocol(ProtocolEvent::Ssh(SshEvent::ResetTerminal(data))) => {
+                data.len()
+            }
+            _ => 0,
+        }
+    }
+
+    fn replacement_cover(&self) -> Option<remote_core::geometry::Rect> {
+        use remote_core::events::RectPayload;
+        let SessionEvent::FramebufferUpdate { rects, .. } = &self.event else {
+            return None;
+        };
+        let [decoded] = rects.as_slice() else {
+            return None;
+        };
+        match decoded.payload {
+            RectPayload::Rgba(_) | RectPayload::Jpeg(_) => Some(decoded.rect),
+            _ => None,
+        }
+    }
+
+    fn damage(&self) -> Option<remote_core::geometry::Rect> {
+        match &self.event {
+            SessionEvent::FramebufferUpdate { damage, .. } => Some(*damage),
+            _ => None,
+        }
     }
 }
 
-/// Relay driver events through a byte-bounded queue.
-///
-/// The driver keeps its small mpsc surface, while a stalled webview can no
-/// longer turn 256 full-screen updates into gigabytes. Old pixel/audio/PTY
-/// payloads are dropped first; state, credential and terminal events are kept.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct TrimReport {
+    events: usize,
+    bytes: usize,
+    needs_resync: bool,
+}
+
+fn rect_contains(outer: remote_core::geometry::Rect, inner: remote_core::geometry::Rect) -> bool {
+    inner.x >= outer.x
+        && inner.y >= outer.y
+        && u32::from(inner.x) + u32::from(inner.width)
+            <= u32::from(outer.x) + u32::from(outer.width)
+        && u32::from(inner.y) + u32::from(inner.height)
+            <= u32::from(outer.y) + u32::from(outer.height)
+}
+
+/// One linear retain pass. Reference barriers pin themselves and everything
+/// older; controls and SSH are never candidates. Uncovered frame loss is
+/// reported explicitly so the caller can request a real non-incremental update.
+fn trim_event_queue(queue: &mut VecDeque<QueuedSessionEvent>, bytes: &mut usize) -> TrimReport {
+    let mut report = TrimReport::default();
+    if queue.len() <= SESSION_EVENT_EVENT_BUDGET && *bytes <= SESSION_EVENT_BYTE_BUDGET {
+        return report;
+    }
+    let barrier = queue
+        .iter()
+        .rev()
+        .find(|entry| entry.class == QueueClass::ReferenceBarrier)
+        .map_or(0, |entry| entry.sequence);
+    let newest_frame = queue
+        .iter()
+        .rev()
+        .find(|entry| entry.damage().is_some())
+        .map_or(0, |entry| entry.sequence);
+    let newest_other = queue
+        .iter()
+        .rev()
+        .find(|entry| matches!(entry.class, QueueClass::Replaceable { frame: false }))
+        .map_or(0, |entry| entry.sequence);
+    let newest_cover = queue
+        .iter()
+        .find(|entry| entry.sequence == newest_frame)
+        .and_then(QueuedSessionEvent::replacement_cover);
+    let mut events = queue.len();
+    queue.retain(|entry| {
+        let over = events > SESSION_EVENT_EVENT_BUDGET || *bytes > SESSION_EVENT_BYTE_BUDGET;
+        let replaceable = matches!(entry.class, QueueClass::Replaceable { .. });
+        let covered = newest_cover.is_some_and(|cover| {
+            entry
+                .damage()
+                .is_some_and(|damage| rect_contains(cover, damage))
+        });
+        let drop = over
+            && replaceable
+            && entry.sequence > barrier
+            && entry.sequence != newest_frame
+            && entry.sequence != newest_other;
+        if !drop {
+            return true;
+        }
+        if matches!(entry.class, QueueClass::Replaceable { frame: true }) && !covered {
+            report.needs_resync = true;
+        }
+        events -= 1;
+        *bytes = bytes.saturating_sub(entry.bytes);
+        report.events += 1;
+        report.bytes = report.bytes.saturating_add(entry.bytes);
+        false
+    });
+    report
+}
+
+#[derive(Default)]
+struct PushOutcome {
+    pending: Option<QueuedSessionEvent>,
+    trimmed: TrimReport,
+}
+
+#[derive(Default)]
+struct SessionEventQueue {
+    entries: VecDeque<QueuedSessionEvent>,
+    bytes: usize,
+    next_sequence: u64,
+}
+
+impl SessionEventQueue {
+    fn push(&mut self, mut entry: QueuedSessionEvent) -> PushOutcome {
+        self.next_sequence = self.next_sequence.saturating_add(1);
+        entry.sequence = self.next_sequence;
+        self.bytes = self.bytes.saturating_add(entry.bytes);
+        self.entries.push_back(entry);
+        let trimmed = trim_event_queue(&mut self.entries, &mut self.bytes);
+        let over = self.entries.len() > SESSION_EVENT_EVENT_BUDGET
+            || self.bytes > SESSION_EVENT_BYTE_BUDGET;
+        // A single indivisible event is allowed through alone. Splitting a
+        // clipboard or terminal event would change its meaning; waiting for
+        // everything older to drain preserves both bounds and byte exactness.
+        if over && self.entries.len() > 1 {
+            let pending = self.entries.pop_back().expect("the new event is last");
+            self.bytes = self.bytes.saturating_sub(pending.bytes);
+            return PushOutcome {
+                pending: Some(pending),
+                trimmed,
+            };
+        }
+        PushOutcome {
+            pending: None,
+            trimmed,
+        }
+    }
+
+    fn pop_front(&mut self) -> Option<QueuedSessionEvent> {
+        let entry = self.entries.pop_front()?;
+        self.bytes = self.bytes.saturating_sub(entry.bytes);
+        Some(entry)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+#[derive(Debug, Default)]
+struct PtyFlowState {
+    unacked_bytes: usize,
+    closed: bool,
+}
+
+/// Real consumer credit for lossless terminal bytes, independent of the
+/// lossy pixel queue. The frontend acknowledges only after `term.write`.
+#[derive(Debug, Default)]
+struct PtyFlowControl {
+    state: Mutex<PtyFlowState>,
+    notify: tokio::sync::Notify,
+}
+
+impl PtyFlowControl {
+    async fn acquire(&self, bytes: usize) -> bool {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut state = self.state.lock();
+                if state.closed {
+                    return false;
+                }
+                let alone_oversize = state.unacked_bytes == 0 && bytes > PTY_UNACKED_BYTE_BUDGET;
+                if alone_oversize
+                    || state.unacked_bytes.saturating_add(bytes) <= PTY_UNACKED_BYTE_BUDGET
+                {
+                    state.unacked_bytes = state.unacked_bytes.saturating_add(bytes);
+                    return true;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        let mut state = self.state.lock();
+        state.unacked_bytes = state.unacked_bytes.saturating_sub(bytes);
+        drop(state);
+        self.notify.notify_waiters();
+    }
+
+    fn reset(&self) {
+        let mut state = self.state.lock();
+        state.unacked_bytes = 0;
+        drop(state);
+        self.notify.notify_waiters();
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock();
+        state.closed = true;
+        state.unacked_bytes = 0;
+        drop(state);
+        self.notify.notify_waiters();
+    }
+}
+
+type PtyFlows = Mutex<HashMap<String, Arc<PtyFlowControl>>>;
+
+fn pty_flows() -> &'static PtyFlows {
+    static FLOWS: std::sync::OnceLock<PtyFlows> = std::sync::OnceLock::new();
+    FLOWS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn pty_flow(session_id: &str) -> Option<Arc<PtyFlowControl>> {
+    pty_flows().lock().get(session_id).cloned()
+}
+
+#[derive(Default)]
+struct ResyncRequests {
+    last_request: Option<Instant>,
+    trailing_scheduled: bool,
+}
+
+async fn request_resync(
+    commands: &mpsc::Sender<ClientCommand>,
+    report: &TrimReport,
+    requests: &mut ResyncRequests,
+) -> bool {
+    if !report.needs_resync {
+        return true;
+    }
+    let now = Instant::now();
+    let wait = requests.last_request.map_or(Duration::ZERO, |last| {
+        RESYNC_REQUEST_GAP.saturating_sub(now.saturating_duration_since(last))
+    });
+    if wait.is_zero() {
+        if commands.send(ClientCommand::Refresh).await.is_err() {
+            return false;
+        }
+        requests.last_request = Some(now);
+        requests.trailing_scheduled = false;
+        return true;
+    }
+    if !requests.trailing_scheduled {
+        // Coalesce bursts without forgetting the last loss. The trailing
+        // request runs even if no further session event arrives.
+        requests.trailing_scheduled = true;
+        let commands = commands.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(wait).await;
+            let _ = commands.send(ClientCommand::Refresh).await;
+        });
+    }
+    true
+}
+
+async fn relay_session_events<F>(
+    mut rx: mpsc::Receiver<SessionEvent>,
+    tx: mpsc::Sender<SessionEvent>,
+    commands: mpsc::Sender<ClientCommand>,
+    pty: Arc<PtyFlowControl>,
+    mut prepare: F,
+) where
+    F: FnMut(SessionEvent) -> Option<SessionEvent> + Send,
+{
+    let mut queue = SessionEventQueue::default();
+    let mut pending = None;
+    let mut input_open = true;
+    let mut resync = ResyncRequests::default();
+    'relay: loop {
+        if pending.is_none() && input_open && queue.is_empty() {
+            match rx.recv().await {
+                Some(event) => {
+                    if let Some(event) = prepare(event) {
+                        pending = Some(QueuedSessionEvent::new(event));
+                    }
+                }
+                None => input_open = false,
+            }
+        }
+        if let Some(entry) = pending.take() {
+            let outcome = queue.push(entry);
+            pending = outcome.pending;
+            if !request_resync(&commands, &outcome.trimmed, &mut resync).await {
+                break;
+            }
+        }
+        // Drain available input BEFORE taking the front event. Without this
+        // order a fast stream is forwarded one event per loop turn, so a
+        // burst of frames never meets the trim policy as a burst.
+        if input_open {
+            for _ in 0..128 {
+                if pending.is_some() {
+                    break;
+                }
+                let Ok(event) = rx.try_recv() else { break };
+                let Some(event) = prepare(event) else {
+                    continue;
+                };
+                let outcome = queue.push(QueuedSessionEvent::new(event));
+                pending = outcome.pending;
+                if !request_resync(&commands, &outcome.trimmed, &mut resync).await {
+                    break 'relay;
+                }
+            }
+        }
+        let Some(entry) = queue.pop_front() else {
+            if !input_open && pending.is_none() {
+                break;
+            }
+            continue;
+        };
+        let pty_bytes = entry.pty_bytes();
+        if pty_bytes > 0 {
+            tokio::select! {
+                _ = tx.closed() => break 'relay,
+                acquired = pty.acquire(pty_bytes) => {
+                    if !acquired {
+                        break 'relay;
+                    }
+                }
+            }
+        }
+        if tx.send(entry.event).await.is_err() {
+            if pty_bytes > 0 {
+                pty.release(pty_bytes);
+            }
+            break;
+        }
+    }
+    pty.close();
+}
+
+/// Relay driver events through count-and-byte bounded queues. Lossless events
+/// wait for room; only replaceable events can be shed, with explicit resync.
 fn bound_session_events(
     app: AppHandle,
     session_id: String,
-    mut rx: mpsc::Receiver<SessionEvent>,
+    rx: mpsc::Receiver<SessionEvent>,
+    commands: mpsc::Sender<ClientCommand>,
+    pty: Arc<PtyFlowControl>,
 ) -> mpsc::Receiver<SessionEvent> {
     let (tx, out) = mpsc::channel::<SessionEvent>(16);
     tauri::async_runtime::spawn(async move {
-        let mut queue: VecDeque<(SessionEvent, usize)> = VecDeque::new();
-        let mut bytes = 0usize;
         let mut last_presented = None;
-        loop {
-            if queue.is_empty() {
-                let Some(event) = rx.recv().await else { break };
-                let Some(event) =
-                    prepare_session_event(&app, &session_id, event, &mut last_presented)
-                else {
-                    continue;
-                };
-                let weight = session_event_bytes(&event);
-                bytes = bytes.saturating_add(weight);
-                queue.push_back((event, weight));
-            }
-            // Take everything already available so one slow encode cannot let
-            // the small driver channel hide an unbounded backlog.
-            for _ in 0..128 {
-                let Ok(event) = rx.try_recv() else { break };
-                let Some(event) =
-                    prepare_session_event(&app, &session_id, event, &mut last_presented)
-                else {
-                    continue;
-                };
-                let weight = session_event_bytes(&event);
-                bytes = bytes.saturating_add(weight);
-                queue.push_back((event, weight));
-                trim_event_queue(&mut queue, &mut bytes);
-            }
-            let (event, weight) = queue.pop_front().expect("queue was filled above");
-            bytes = bytes.saturating_sub(weight);
-            if tx.send(event).await.is_err() {
-                break;
-            }
-        }
-        // The driver ended: preserve control events and the newest pixels that
-        // still fit rather than silently losing the terminal state.
-        while let Some((event, _)) = queue.pop_front() {
-            if tx.send(event).await.is_err() {
-                break;
-            }
-        }
+        relay_session_events(rx, tx, commands, pty, move |event| {
+            prepare_session_event(&app, &session_id, event, &mut last_presented)
+        })
+        .await;
     });
     out
+}
+
+/// A video upload can release only its current viewer's pending picture.
+#[tauri::command]
+pub fn ack_boundary_video(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    session_id: String,
+    token: u32,
+    ok: bool,
+) -> Result<(), String> {
+    let sessions = state.sessions.lock();
+    if !sessions.get(&session_id).is_some_and(|entry| entry.window_label == window.label()) {
+        return Err("session viewer is no longer current".into());
+    }
+    state.protocols.boundary.video_uploaded(&session_id, token, ok);
+    Ok(())
+}
+
+/// The frontend returns terminal credit only after consuming the bytes.
+#[tauri::command]
+pub fn ack_session_pty(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    session_id: String,
+    bytes: usize,
+) -> Result<(), String> {
+    let owns_viewer = state
+        .sessions
+        .lock()
+        .get(&session_id)
+        .is_some_and(|entry| entry.window_label == window.label());
+    if !owns_viewer {
+        return Err("session viewer is no longer current".into());
+    }
+    if let Some(flow) = pty_flow(&session_id) {
+        flow.release(bytes);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod event_budget_tests {
     use super::*;
+    use remote_core::events::{ProtocolEvent, SshEvent};
     use remote_core::geometry::Rect;
     use remote_core::{DecodedRect, RectPayload};
 
@@ -842,95 +1265,231 @@ mod event_budget_tests {
         assert!(presentation_due(true, Some(now), now));
     }
 
-    fn frame() -> SessionEvent {
+    fn frame_at(x: u16) -> SessionEvent {
         SessionEvent::FramebufferUpdate {
-            captured_ms: None,
+            rects: vec![DecodedRect {
+                rect: Rect::new(x, 0, 1, 1),
+                payload: RectPayload::Rgba(bytes::Bytes::from_static(&[0; 4])),
+            }],
+            damage: Rect::new(x, 0, 1, 1),
+        }
+    }
+
+    fn frame() -> SessionEvent {
+        frame_at(0)
+    }
+
+    fn copy_frame() -> SessionEvent {
+        SessionEvent::FramebufferUpdate {
             rects: vec![DecodedRect {
                 rect: Rect::new(0, 0, 1, 1),
-                payload: RectPayload::Rgba(bytes::Bytes::from_static(&[0; 4])),
+                payload: RectPayload::CopyRect { src_x: 1, src_y: 1 },
+            }],
+            damage: Rect::new(0, 0, 1, 1),
+        }
+    }
+
+    fn h264_frame(keyframe: bool) -> SessionEvent {
+        SessionEvent::FramebufferUpdate {
+            rects: vec![DecodedRect {
+                rect: Rect::new(0, 0, 1, 1),
+                payload: RectPayload::H264 {
+                    data: vec![1, 2, 3],
+                    flags: 0,
+                    context_id: 0,
+                    reset: keyframe,
+                    keyframe,
+                },
             }],
             damage: Rect::new(0, 0, 1, 1),
         }
     }
 
     #[test]
-    fn over_budget_drops_old_pixels_but_keeps_control_events() {
+    fn over_budget_drops_old_pixels_but_keeps_control_events_and_requests_resync() {
         let huge = SESSION_EVENT_BYTE_BUDGET + 1;
-        let mut queue = VecDeque::from([(frame(), huge), (SessionEvent::Bell, 0), (frame(), huge)]);
-        let mut bytes = huge.saturating_mul(2);
-        trim_event_queue(&mut queue, &mut bytes);
-        assert_eq!(queue.len(), 2);
-        assert!(matches!(queue[0].0, SessionEvent::Bell));
-        assert!(matches!(queue[1].0, SessionEvent::FramebufferUpdate { .. }));
-        assert_eq!(bytes, huge);
+        let mut queue = SessionEventQueue::default();
+        for event in [frame(), SessionEvent::Bell, frame_at(1)] {
+            let mut entry = QueuedSessionEvent::new(event);
+            // Controls are billed zero; only the two frames consume the
+            // payload budget in this fixture.
+            entry.bytes = if matches!(entry.event, SessionEvent::Bell) {
+                0
+            } else {
+                huge
+            };
+            queue.next_sequence += 1;
+            entry.sequence = queue.next_sequence;
+            queue.bytes += entry.bytes;
+            queue.entries.push_back(entry);
+        }
+        let report = trim_event_queue(&mut queue.entries, &mut queue.bytes);
+        assert_eq!(queue.entries.len(), 2);
+        assert!(matches!(queue.entries[0].event, SessionEvent::Bell));
+        assert!(matches!(
+            queue.entries[1].event,
+            SessionEvent::FramebufferUpdate { .. }
+        ));
+        assert_eq!(queue.bytes, huge);
+        assert!(report.needs_resync);
+        assert_eq!(report.events, 1);
     }
 
     #[test]
     fn a_single_oversize_frame_is_not_dropped() {
-        let huge = SESSION_EVENT_BYTE_BUDGET + 1;
-        let mut queue = VecDeque::from([(frame(), huge)]);
-        let mut bytes = huge;
-        trim_event_queue(&mut queue, &mut bytes);
-        assert_eq!(queue.len(), 1);
-        assert_eq!(bytes, huge);
+        let mut queue = SessionEventQueue::default();
+        let mut entry = QueuedSessionEvent::new(frame());
+        entry.bytes = SESSION_EVENT_BYTE_BUDGET + 1;
+        let outcome = queue.push(entry);
+        assert!(outcome.pending.is_none());
+        assert_eq!(queue.entries.len(), 1);
+        assert_eq!(queue.bytes, SESSION_EVENT_BYTE_BUDGET + 1);
     }
-}
 
-fn record_successful_connection(
-    app: &AppHandle,
-    store: &Arc<vnc_store::Store>,
-    session_id: &str,
-    endpoint: &SessionEndpoint,
-) {
-    let app = app.clone();
-    let store = store.clone();
-    let profile = endpoint.profile_id.clone();
-    let attended =
-        endpoint.protocol == ProtocolKind::Boundary && endpoint.address.starts_with("boundary-");
-    let recent = vnc_store::RecentConnection {
-        id: session_id.to_owned(),
-        custom_name: false,
-        name: if attended {
-            String::new()
-        } else {
-            endpoint
-                .display_name
-                .clone()
-                .unwrap_or_else(|| endpoint.address.clone())
-        },
-        address: (!attended).then(|| endpoint.address.clone()),
-        port: endpoint.port,
-        protocol: endpoint.protocol,
-        connected_at: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64,
-    };
-    tauri::async_runtime::spawn_blocking(move || {
-        let result = (|| {
-            if let Some(profile) = profile {
-                return store.touch_connected(&profile);
+    #[test]
+    fn copyrect_and_h264_pin_the_reference_chain() {
+        for barrier in [copy_frame(), h264_frame(false), h264_frame(true)] {
+            let mut queue = SessionEventQueue::default();
+            for event in [frame(), barrier, SessionEvent::Bell] {
+                let mut entry = QueuedSessionEvent::new(event);
+                entry.bytes = SESSION_EVENT_BYTE_BUDGET;
+                queue.next_sequence += 1;
+                entry.sequence = queue.next_sequence;
+                queue.bytes += entry.bytes;
+                queue.entries.push_back(entry);
             }
-            if let Some(address) = recent.address.as_deref() {
-                if let Some(host) =
-                    store.find_host_by_address(recent.protocol, address, recent.port)?
-                {
-                    return store.touch_connected(&host.id);
+            let report = trim_event_queue(&mut queue.entries, &mut queue.bytes);
+            assert_eq!(report.events, 0);
+            assert_eq!(queue.entries.len(), 3);
+            assert!(!report.needs_resync);
+        }
+    }
+
+    #[test]
+    fn protected_events_apply_backpressure_instead_of_exceeding_the_count_cap() {
+        let mut queue = SessionEventQueue::default();
+        for _ in 0..SESSION_EVENT_EVENT_BUDGET {
+            assert!(queue
+                .push(QueuedSessionEvent::new(SessionEvent::Bell))
+                .pending
+                .is_none());
+        }
+        let outcome = queue.push(QueuedSessionEvent::new(SessionEvent::Error("last".into())));
+        assert!(matches!(
+            outcome.pending.unwrap().event,
+            SessionEvent::Error(_)
+        ));
+        assert_eq!(queue.entries.len(), SESSION_EVENT_EVENT_BUDGET);
+    }
+
+    #[test]
+    fn a_fully_replaced_frame_does_not_request_a_redundant_resync() {
+        let mut queue = SessionEventQueue::default();
+        for event in [frame(), frame()] {
+            let mut entry = QueuedSessionEvent::new(event);
+            entry.bytes = SESSION_EVENT_BYTE_BUDGET;
+            queue.next_sequence += 1;
+            entry.sequence = queue.next_sequence;
+            queue.bytes += entry.bytes;
+            queue.entries.push_back(entry);
+        }
+        let report = trim_event_queue(&mut queue.entries, &mut queue.bytes);
+        assert_eq!(report.events, 1);
+        assert!(!report.needs_resync);
+    }
+
+    #[tokio::test]
+    async fn ssh_output_over_64_mib_is_lossless_and_a_slow_consumer_backpressures_the_driver() {
+        let (input_tx, input_rx) = mpsc::channel(1);
+        let (output_tx, mut output_rx) = mpsc::channel(1);
+        let (commands, _command_rx) = mpsc::channel(4);
+        let flow = Arc::new(PtyFlowControl::default());
+        let relay_flow = flow.clone();
+        let relay = tokio::spawn(relay_session_events(
+            input_rx, output_tx, commands, relay_flow, Some,
+        ));
+        let big = vec![b'x'; SESSION_EVENT_BYTE_BUDGET + 1024];
+        let output = |data: Vec<u8>| {
+            SessionEvent::Protocol(ProtocolEvent::Ssh(SshEvent::Output(data.into())))
+        };
+        input_tx.send(output(big.clone())).await.unwrap();
+        while output_rx.capacity() != 0 {
+            tokio::task::yield_now().await;
+        }
+        input_tx.send(output(b"second".to_vec())).await.unwrap();
+        input_tx.send(SessionEvent::Bell).await.unwrap();
+        let rest = {
+            let sender = input_tx.clone();
+            let sender2 = sender.clone();
+            let blocked = sender2.send(output(b"third".to_vec()));
+            tokio::pin!(blocked);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(40), &mut blocked)
+                    .await
+                    .is_err()
+            );
+
+            let first = output_rx.recv().await.unwrap();
+            let SessionEvent::Protocol(ProtocolEvent::Ssh(SshEvent::Output(first))) = first else {
+                panic!("expected terminal output");
+            };
+            assert_eq!(first.as_ref(), big);
+            flow.release(first.len());
+            let mut rest = Vec::new();
+            // Drain the second chunk and the Bell before awaiting the blocked
+            // sender: otherwise the relay's bounded output channel is full and
+            // neither side can make progress.
+            for _ in 0..2 {
+                match output_rx.recv().await.unwrap() {
+                    SessionEvent::Protocol(ProtocolEvent::Ssh(SshEvent::Output(data))) => {
+                        rest.extend_from_slice(&data);
+                        flow.release(data.len());
+                    }
+                    SessionEvent::Bell => rest.push(b'!'),
+                    other => panic!("unexpected event: {other:?}"),
                 }
             }
-            store.record_recent_connection(recent)
-        })();
-        match result {
-            Ok(()) => {
-                let _ = app.emit(
-                    SESSIONS_EVENT,
-                    serde_json::json!({ "type": "connection-recorded" }),
-                );
-                crate::tray::refresh(&app);
+            blocked.as_mut().await.unwrap();
+            match output_rx.recv().await.unwrap() {
+                SessionEvent::Protocol(ProtocolEvent::Ssh(SshEvent::Output(data))) => {
+                    rest.extend_from_slice(&data);
+                    flow.release(data.len());
+                }
+                other => panic!("unexpected event: {other:?}"),
             }
-            Err(error) => tracing::warn!("could not record the successful connection: {error}"),
-        }
-    });
+            rest
+        };
+        assert_eq!(rest, b"second!third");
+        drop(input_tx);
+        relay.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_uncovered_drop_queues_a_real_refresh_command() {
+        let (input_tx, input_rx) = mpsc::channel(8);
+        let (output_tx, mut output_rx) = mpsc::channel(8);
+        let (commands, mut command_rx) = mpsc::channel(2);
+        let flow = Arc::new(PtyFlowControl::default());
+        let large_frame = |x| SessionEvent::FramebufferUpdate {
+            rects: vec![DecodedRect {
+                rect: Rect::new(x, 0, 1, 1),
+                payload: RectPayload::Rgba(vec![0; SESSION_EVENT_BYTE_BUDGET + 1].into()),
+            }],
+            damage: Rect::new(x, 0, 1, 1),
+        };
+        input_tx.send(large_frame(0)).await.unwrap();
+        input_tx.send(large_frame(1)).await.unwrap();
+        drop(input_tx);
+        let relay = tokio::spawn(relay_session_events(
+            input_rx, output_tx, commands, flow, Some,
+        ));
+        assert!(matches!(
+            command_rx.recv().await,
+            Some(ClientCommand::Refresh)
+        ));
+        relay.await.unwrap();
+        assert!(output_rx.recv().await.is_some());
+    }
 }
 
 /// Forward a session's events, retiring the registry entry when the terminal
@@ -972,7 +1531,11 @@ fn forward_events(
         // farewell — or worse, take out a REPLACEMENT that registered the
         // same id in the meantime.
         let mut retired = false;
-        let mut history_recorded = false;
+        let mut last_route = None;
+        let mut preceding_error = false;
+        // The event and framebuffer channels are independently scheduled.
+        // Bind each confirmed transport to an ordered marker on the binary channel.
+        let mut picture_epoch = 0_u32;
         loop {
             let Some(event) = rx.recv().await else {
                 // The session task has ended and dropped its sender.
@@ -1055,10 +1618,6 @@ fn forward_events(
                 _ => {}
             }
             if let SessionEvent::StateChanged(state) = &event {
-                if matches!(state, SessionState::Connected) && !history_recorded {
-                    history_recorded = true;
-                    record_successful_connection(&app, &creds_ctx.store, &session_id, &endpoint);
-                }
                 settle_pending_credentials(
                     &app,
                     &creds_ctx,
@@ -1087,17 +1646,21 @@ fn forward_events(
                         .last_pointer_mask
                         .store(-1, std::sync::atomic::Ordering::Relaxed);
                 }
-                // App-wide mirror for the Library's connected-machine tracking
-                //, only the tag; anyone who needs the full state owns the
-                // session window and hears `session://event`.
-                if let Some(tag) = state_tag(state) {
+                if let Some(payload) = library_state_event(&session_id, state, preceding_error) {
+                    let _ = app.emit(SESSIONS_EVENT, payload);
+                }
+                if matches!(state, SessionState::Reconnecting { .. }) {
+                    last_route = None;
+                }
+            }
+            preceding_error = matches!(&event, SessionEvent::Error(_));
+            if let SessionEvent::Protocol(ProtocolEvent::BoundaryNetwork { route, .. }) = &event {
+                let tag = route_tag(*route);
+                if last_route != Some(tag) {
+                    last_route = Some(tag);
                     let _ = app.emit(
                         SESSIONS_EVENT,
-                        serde_json::json!({
-                            "type": "state",
-                            "sessionId": session_id,
-                            "state": tag,
-                        }),
+                        serde_json::json!({"type":"route", "sessionId":session_id, "route":tag}),
                     );
                 }
             }
@@ -1155,28 +1718,50 @@ fn forward_events(
                 SessionEvent::StateChanged(SessionState::Disconnected { .. })
             );
             match event {
-                SessionEvent::FramebufferUpdate {
-                    rects,
-                    damage,
-                    captured_ms,
-                } => {
+                SessionEvent::FramebufferUpdate { rects, damage } => {
+                    // `bound_session_events` already decoded JPEG and fed every
+                    // update to the agent before applying the webview byte budget.
+                    // What arrives here is only the person's presentation stream.
+                    // Sent straight through, deliberately.
+                    //
+                    // This used to go through a credit scheme: hold at most a
+                    // couple of frames until the webview acknowledged one, and
+                    // accumulate whatever arrived while waiting. Measured
+                    // against a real server pushing 13 MB/s it was much worse
+                    // than the queue it replaced. The webview only has to be
+                    // slightly slower than the server for the accumulator to
+                    // fill, and on overflow it asked the server for a full
+                    // screen repaint, which is a BIGGER frame, which starved
+                    // the credit again. That loop ran every few seconds and
+                    // pinned the session at 13 MB/s and 68 percent duty cycle
+                    // while the picture sat still.
+                    //
+                    // The lesson is that the place to shed work is the place
+                    // that does the work. The renderer bounds its own queue and
+                    // prunes rects a later rect repaints, which cannot feed
+                    // back into the protocol and so cannot storm. Flow control
+                    // here, at a hop that can ask the server for more data, was
+                    // the mistake.
+                    // A failed send here is not back-pressure: it means the
+                    // webview that opened this channel is gone (Tauri evaluates
+                    // into the invoking webview, and an eval that cannot land
+                    // has no reader left). Saturation still sheds frames via
+                    // the renderer's own queue and must NOT set this flag.
+                    // Once the webview is gone every later send fails too, so
+                    // stop encoding for it — while the decode and the agent
+                    // feed above keep running, because the agent plane is not
+                    // the webview and must not stop perceiving.
                     let mut view = view.lock();
-                    if endpoint.protocol == ProtocolKind::Boundary {
-                        let time = captured_ms.filter(|_| protocol_trace_enabled());
-                        if let Err(error) = view.submit_boundary(rects, damage, time) {
-                            tracing::warn!(%error, "Boundary presentation channel closed");
-                        }
-                        continue;
-                    }
                     if !view.frame_channel_dead {
-                        let mut stamp = captured_ms.filter(|_| protocol_trace_enabled());
-                        match framing::send_frame(rects, &damage, |mut bytes| {
-                            if let Some(time) = stamp.take() {
-                                bytes[1] = 1;
-                                bytes.extend_from_slice(&time.to_le_bytes());
-                            }
-                            view.channel.send(InvokeResponseBody::Raw(bytes))
-                        }) {
+                        let view = &mut *view;
+                        let channel = &view.channel;
+                        let send = |bytes| channel.send(InvokeResponseBody::Raw(bytes));
+                        let result = if endpoint.protocol == ProtocolKind::Boundary {
+                            view.boundary_frames.send(rects, &damage, send)
+                        } else {
+                            framing::send_frame(rects, &damage, send)
+                        };
+                        match result {
                             Err(e) => {
                                 tracing::warn!(session = %session_id, "frame channel send failed: {e}");
                                 view.frame_channel_dead = true;
@@ -1189,9 +1774,8 @@ fn forward_events(
                     }
                 }
                 SessionEvent::CursorUpdate(shape) => {
-                    // Binary too (msg_type 2), cursor pixels are RGBA blobs.
-                    let bytes = framing::encode_cursor(&shape);
-                    if let Err(e) = view.lock().send_cursor(bytes) {
+                    // Cache the shape, not a second clone of the encoded packet.
+                    if let Err(e) = view.lock().send_cursor(shape) {
                         tracing::warn!(session = %session_id, "cursor channel send failed: {e}");
                     }
                 }
@@ -1205,6 +1789,9 @@ fn forward_events(
                     remote_core::events::SshEvent::Output(data),
                 )) => {
                     if let Err(e) = view.lock().send_pty(framing::PTY_STREAM_OUTPUT, &data) {
+                        if let Some(flow) = pty_flow(&session_id) {
+                            flow.release(data.len());
+                        }
                         tracing::warn!(session = %session_id, "pty channel send failed: {e}");
                     }
                 }
@@ -1219,6 +1806,9 @@ fn forward_events(
                     remote_core::events::SshEvent::ResetTerminal(data),
                 )) => {
                     if let Err(e) = view.lock().send_pty(framing::PTY_STREAM_RESET, &data) {
+                        if let Some(flow) = pty_flow(&session_id) {
+                            flow.release(data.len());
+                        }
                         tracing::warn!(session = %session_id, "pty reset send failed: {e}");
                     }
                 }
@@ -1238,7 +1828,13 @@ fn forward_events(
                     }
                 }
                 other => {
-                    if let Some(payload) = event_json(&session_id, &other) {
+                    if let Some(mut payload) = event_json(&session_id, &other) {
+                        if endpoint.protocol == ProtocolKind::Boundary
+                            && matches!(other, SessionEvent::StateChanged(SessionState::Connected))
+                        {
+                            picture_epoch = picture_epoch.wrapping_add(1).max(1);
+                            payload["pictureEpoch"] = serde_json::json!(picture_epoch);
+                        }
                         view.lock().emit(&app, payload);
                     }
                 }
@@ -1302,6 +1898,9 @@ fn retire_session(
     // goes with it; a call numbered for a dead session is admitted and
     // then fails on the missing channel, which is the right answer.
     input_orders().lock().retain(|(id, _), _| id != session_id);
+    if let Some(flow) = pty_flows().lock().remove(session_id) {
+        flow.close();
+    }
 
     // Any credential the user asked to remember but that never reached
     // `Connected` dies here, unwritten.
@@ -1342,7 +1941,7 @@ fn retire_session(
     }
     let _ = app.emit(
         SESSIONS_EVENT,
-        serde_json::json!({ "type": "ended", "sessionId": session_id }),
+        serde_json::json!({ "type": "ended", "sessionId": session_id, "durationS": duration_s }),
     );
     sessions.lock().remove(session_id);
     tracing::info!(session = %session_id, duration_s, "session ended");
@@ -1564,7 +2163,7 @@ pub async fn connect_session(
     viewport_height: Option<u16>,
     audio_muted: Option<bool>,
     boundary_password: Option<String>,
-    display_name: Option<String>,
+    device_name: Option<String>,
     on_event: Channel<InvokeResponseBody>,
 ) -> Result<SessionConnectOutcome, String> {
     let id = match session_id {
@@ -1787,6 +2386,13 @@ pub async fn connect_session(
     {
         let key = MachineKey::new(kind, profile_id.as_deref(), &options.host, port);
         if kind == ProtocolKind::Boundary {
+            if let Some(name) = device_name.as_deref().map(str::trim).filter(|n| {
+                !n.is_empty() && n.chars().count() <= 40 && !n.chars().any(|c| {
+                    c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                })
+            }) {
+                options.credentials.username = Some(name.to_owned());
+            }
             let mut opening = state.opening_windows.lock();
             if let Some(pending) = opening.get_mut(&id) {
                 if pending.window_label == window.label()
@@ -1954,6 +2560,9 @@ pub async fn connect_session(
     let handle = driver
         .spawn(id.clone(), options, event_tx)
         .map_err(|e| e.to_string())?;
+    let commands = handle.commands.clone();
+    let pty = Arc::new(PtyFlowControl::default());
+    pty_flows().lock().insert(id.clone(), pty.clone());
 
     let window_label = window.label().to_string();
     let view = Arc::new(Mutex::new(crate::session_view::SessionView::new(
@@ -1996,7 +2605,7 @@ pub async fn connect_session(
             "protocol": kind,
         }),
     );
-    let event_rx = bound_session_events(app.clone(), id.clone(), event_rx);
+    let event_rx = bound_session_events(app.clone(), id.clone(), event_rx, commands, pty);
     forward_events(
         app,
         state.sessions.clone(),
@@ -2013,7 +2622,6 @@ pub async fn connect_session(
             address,
             port,
             protocol: kind,
-            display_name: display_name.filter(|name| !name.is_empty()),
         },
         facts,
         event_rx,
@@ -2249,6 +2857,9 @@ struct OrderState {
     /// the first one. Any batch at or below it describes input that release
     /// has already ended.
     pending_release_seq: Option<u64>,
+    /// A batch admitted but still committing to the command channel. It is
+    /// not a missing IPC call and must never trigger gap recovery.
+    active: Option<u64>,
 }
 
 impl OrderState {
@@ -2256,6 +2867,7 @@ impl OrderState {
         Self {
             next: 1,
             pending_release_seq: None,
+            active: None,
         }
     }
 
@@ -2311,12 +2923,13 @@ impl InputOrder {
         if let Some(barrier) = state.is_stale(seq) {
             return Some(Admission::Stale { barrier });
         }
-        if state.next < seq {
+        if state.active.is_some() || state.next < seq {
             return None;
         }
         if carries_release_all {
             state.raise_barrier(seq);
         }
+        state.active = Some(seq);
         Some(Admission::Admitted)
     }
 
@@ -2343,32 +2956,53 @@ impl InputOrder {
             }
 
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                let mut state = self.state.lock();
-                // A release-all may have landed while this waited; that
-                // makes the batch stale, not a gap.
-                if let Some(barrier) = state.is_stale(seq) {
-                    return Admission::Stale { barrier };
-                }
-                if state.next >= seq {
-                    // `done` landed as the timer fired: admit normally.
-                    if carries_release_all {
-                        state.raise_barrier(seq);
+                // The guard is scoped so it can never be held across the
+                // `Notify` await below; that made `send_input` !Send.
+                let predecessor_active = {
+                    let mut state = self.state.lock();
+                    // A release-all may have landed while this waited; that
+                    // makes the batch stale, not a gap.
+                    if let Some(barrier) = state.is_stale(seq) {
+                        return Admission::Stale { barrier };
                     }
-                    drop(state);
-                    if carries_release_all {
-                        self.notify.notify_waiters();
+                    if state.active.is_none() && state.next >= seq {
+                        // `done` landed as the timer fired: admit normally.
+                        if carries_release_all {
+                            state.raise_barrier(seq);
+                        }
+                        state.active = Some(seq);
+                        drop(state);
+                        if carries_release_all {
+                            self.notify.notify_waiters();
+                        }
+                        return Admission::Admitted;
                     }
-                    return Admission::Admitted;
+                    if state.active.is_some() {
+                        true
+                    } else {
+                        // The predecessor never came. Everything below this
+                        // number is over; a release-all in the batch itself
+                        // covers `seq` too because it is queued before the
+                        // batch's own commands.
+                        state.raise_barrier(if carries_release_all {
+                            seq
+                        } else {
+                            seq.saturating_sub(1)
+                        });
+                        state.active = Some(seq);
+                        false
+                    }
+                };
+                if predecessor_active {
+                    // A predecessor is admitted and waiting for channel
+                    // capacity, not missing. Wait without a deadline: letting
+                    // this release race its press could strand a held key.
+                    let changed = self.notify.notified();
+                    tokio::pin!(changed);
+                    changed.as_mut().enable();
+                    changed.await;
+                    continue;
                 }
-                // The predecessor never came. Everything below this number
-                // is over; a release-all in the batch itself covers `seq` too
-                // because it is queued before the batch's own commands.
-                state.raise_barrier(if carries_release_all {
-                    seq
-                } else {
-                    seq.saturating_sub(1)
-                });
-                drop(state);
                 self.notify.notify_waiters();
                 return Admission::AfterGap;
             }
@@ -2380,6 +3014,9 @@ impl InputOrder {
     fn done(&self, seq: u64) {
         {
             let mut state = self.state.lock();
+            if state.active == Some(seq) {
+                state.active = None;
+            }
             if seq + 1 > state.next {
                 state.next = seq + 1;
             }
@@ -2448,9 +3085,26 @@ fn human_took_over(commands: &[ClientCommand]) -> bool {
     })
 }
 
+fn motion_only(command: &ClientCommand, last_mask: &std::sync::atomic::AtomicI32) -> bool {
+    match command {
+        ClientCommand::Pointer { button_mask, .. } => {
+            last_mask.load(std::sync::atomic::Ordering::Relaxed) == *button_mask as i32
+        }
+        _ => false,
+    }
+}
+
+fn mask_after_commit(command: &ClientCommand) -> Option<i32> {
+    match command {
+        ClientCommand::Pointer { button_mask, .. } => Some(*button_mask as i32),
+        ClientCommand::ReleaseAllKeys => Some(0),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod takeover_tests {
-    use super::human_took_over;
+    use super::{human_took_over, mask_after_commit, motion_only};
     use vnc_core::ClientCommand;
 
     /// The four answers the gate is built on, in one place: what a person's
@@ -2488,6 +3142,30 @@ mod takeover_tests {
             !human_took_over(&[hover]),
             "moving the mouse past a pane is not a takeover"
         );
+    }
+
+    #[test]
+    fn release_all_resets_the_mask_before_a_same_mask_press_is_classified() {
+        let last = std::sync::atomic::AtomicI32::new(1);
+        let press = ClientCommand::Pointer {
+            x: 10,
+            y: 20,
+            button_mask: 1,
+        };
+        assert!(motion_only(&press, &last), "a repeated drag is motion");
+        let released = mask_after_commit(&ClientCommand::ReleaseAllKeys).unwrap();
+        last.store(released, std::sync::atomic::Ordering::Relaxed);
+        assert!(!motion_only(&press, &last), "a new press is never shed");
+        for key_down in [true, false] {
+            assert!(!motion_only(
+                &ClientCommand::Key {
+                    keysym: 0x61,
+                    keycode: None,
+                    down: key_down,
+                },
+                &last,
+            ));
+        }
     }
 
     /// Release-all and housekeeping commands say nothing about who is driving,
@@ -2567,55 +3245,55 @@ pub async fn send_input(
     });
     let _done = match (seq, order.as_deref()) {
         (Some(seq), Some(order)) => {
-            match order
+            let admission = order
                 .admit(seq, carries_release_all, INPUT_ORDER_TIMEOUT)
-                .await
-            {
-                Admission::Stale { barrier } => {
-                    // Older than a release-all that has already gone out:
-                    // queueing it would put its key-downs after the release
-                    // that ended them. Nothing is sent, and no `done`: a
-                    // dropped batch must not advance the gate, or a newer one
-                    // could overtake the release-all still being queued. The
-                    // admitted release's own `done` advances it.
-                    tracing::debug!(
-                        session = %session_id,
-                        seq,
-                        barrier,
-                        "dropping input older than an admitted release-all"
-                    );
-                    return Ok(());
-                }
-                Admission::AfterGap => {
-                    tracing::warn!(
-                        session = %session_id,
-                        seq,
-                        "input sequence gap: admitting after the timeout"
-                    );
-                    // A gap means an IPC batch was LOST, and a batch carries
-                    // key-downs and key-ups together. The session keeps track of
-                    // the keys it believes are held, so it can be told to let go
-                    // of them: without this, a lost batch that held the key-up
-                    // leaves a modifier stuck down on the remote for the rest of
-                    // the session, and the person cannot type a capital letter
-                    // or copy anything until they click away.
-                    //
-                    // The session is the one that knows what it believes is
-                    // held, so the release is asked of it rather than guessed
-                    // at here. `admit` has already raised the release barrier
-                    // for everything below this number, so a late predecessor
-                    // arriving now is dropped instead of landing after it.
-                    let _ = send_command(
-                        &state,
-                        &session_id,
-                        window.label(),
-                        ClientCommand::ReleaseAllKeys,
-                    )
-                    .await;
-                }
-                Admission::Admitted => {}
+                .await;
+            if let Admission::Stale { barrier } = admission {
+                // Older than a release-all that has already gone out:
+                // queueing it would put its key-downs after the release
+                // that ended them. Nothing is sent, and no `done`: a
+                // dropped batch must not advance the gate, or a newer one
+                // could overtake the release-all still being queued. The
+                // admitted release's own `done` advances it.
+                tracing::debug!(
+                    session = %session_id,
+                    seq,
+                    barrier,
+                    "dropping input older than an admitted release-all"
+                );
+                return Ok(());
             }
-            Some(InputOrderDone { order, seq })
+            // Arm cleanup BEFORE gap recovery awaits channel capacity. A
+            // cancelled invoke must never strand the active admission.
+            let done = InputOrderDone { order, seq };
+            if admission == Admission::AfterGap {
+                tracing::warn!(
+                    session = %session_id,
+                    seq,
+                    "input sequence gap: admitting after the timeout"
+                );
+                // A gap means an IPC batch was LOST, and a batch carries
+                // key-downs and key-ups together. The session keeps track of
+                // the keys it believes are held, so it can be told to let go
+                // of them: without this, a lost batch that held the key-up
+                // leaves a modifier stuck down on the remote for the rest of
+                // the session, and the person cannot type a capital letter
+                // or copy anything until they click away.
+                //
+                // The session is the one that knows what it believes is
+                // held, so the release is asked of it rather than guessed
+                // at here. `admit` has already raised the release barrier
+                // for everything below this number, so a late predecessor
+                // arriving now is dropped instead of landing after it.
+                let _ = send_command(
+                    &state,
+                    &session_id,
+                    window.label(),
+                    ClientCommand::ReleaseAllKeys,
+                )
+                .await;
+            }
+            Some(done)
         }
         _ => None,
     };
@@ -2634,12 +3312,7 @@ pub async fn send_input(
         }
     }
     for command in commands {
-        let motion_only = if let ClientCommand::Pointer { button_mask, .. } = &command {
-            let mask = *button_mask as i32;
-            last_pointer_mask.swap(mask, std::sync::atomic::Ordering::Relaxed) == mask
-        } else {
-            false
-        };
+        let motion_only = motion_only(&command, &last_pointer_mask);
         let permit = if motion_only {
             // Pure motion repeating the last-seen button mask: stale, safe to
             // shed under backpressure instead of blocking the invoke.
@@ -2678,7 +3351,7 @@ pub fn protocol_trace_enabled() -> bool {
 
 #[tauri::command]
 pub fn trace_enabled() -> bool {
-    let on = protocol_trace_enabled();
+    let on = protocol_trace_enabled() || boundary_session::perf::enabled();
     tracing::debug!(on, "trace_enabled asked");
     on
 }
@@ -2696,13 +3369,21 @@ pub struct TraceMark {
 
 #[tauri::command]
 pub fn trace_marks(marks: Vec<TraceMark>) {
-    if !protocol_trace_enabled() {
+    let perf = boundary_session::perf::enabled();
+    let legacy = protocol_trace_enabled();
+    if !perf && !legacy {
         return;
     }
-    for m in marks {
-        let total_ms = m.at.round() as i64;
-        let secs = total_ms.div_euclid(1000);
-        let millis = total_ms.rem_euclid(1000) as u32;
+    for m in marks.into_iter().take(1024) {
+        if matches!(m.label.as_str(),"avc_rx"|"avc_submit"|"avc_decoded"|"avc_upload"|"avc_uploaded"|"avc_draw") {
+            if perf && m.at.is_finite() {
+                tracing::info!(stage=%m.label, cookie=m.n, monotonic_us=(m.at*1000.0) as u64, "Boundary timing");
+            }
+            continue;
+        }
+        if !legacy {continue;}
+        let secs = (m.at / 1000.0).floor() as i64;
+        let millis = (m.at - secs as f64 * 1000.0).round() as u32;
         let day = secs.rem_euclid(86_400);
         let t = format!(
             "{:02}:{:02}:{:02}.{:03}",
@@ -3175,8 +3856,9 @@ pub struct ActiveSession {
     pub profile_id: Option<String>,
     pub address: String,
     pub port: u16,
-    /// `"vnc"` or `"rdp"`. A webview that predates this field ignores it.
     pub protocol: ProtocolKind,
+    pub state: Option<String>,
+    pub elapsed_s: u64,
 }
 
 /// Every session that is currently live, for the Library to seed its
@@ -3200,6 +3882,8 @@ pub fn list_active_sessions(state: State<'_, AppState>) -> Result<Vec<ActiveSess
             address: entry.address.clone(),
             port: entry.port,
             protocol: entry.protocol(),
+            state: state_tag(&entry.facts.lock().state),
+            elapsed_s: entry.started_at.elapsed().as_secs(),
         })
         .collect())
 }
@@ -3351,9 +4035,10 @@ pub fn publish_live_preview(
         if entry.window_label != window.label() {
             return Ok(());
         }
-        entry.profile_id.clone().unwrap_or_else(|| {
-            crate::thumbnail::discovered_key(entry.protocol(), &entry.address, entry.port)
-        })
+        entry
+            .profile_id
+            .clone()
+            .unwrap_or_else(|| crate::thumbnail::discovered_key(&entry.address, entry.port))
     };
     if key.is_empty() || key.len() > framing::MAX_PREVIEW_KEY_LEN {
         return Ok(());
@@ -3633,6 +4318,18 @@ pub async fn open_session_window(
             windows::MAIN_WINDOW_LABEL.to_string(),
             boundary_password,
         );
+        // Overlap the QUIC handshake with WebView2 loading the tab. Only a
+        // newly requested number is eligible, never a search, preview or reuse.
+        if kind == ProtocolKind::Boundary
+            && !quiet
+            && profile_id.is_none()
+            && name.len() == 9
+            && name.bytes().all(|b| b.is_ascii_digit())
+        {
+            if let Some(dialer) = state.protocols.boundary.outbound() {
+                dialer.prepare_tab(&id, &address);
+            }
+        }
         return Ok(SessionWindowOutcome {
             session_id: id,
             reused: false,
@@ -3681,17 +4378,10 @@ pub async fn undock_session(
     title: String,
 ) -> Result<(), String> {
     validate_session_id(&session_id)?;
-    let standalone = windows::session_label(&session_id);
-    let returning = window.label() == standalone;
-    let target = if returning {
-        windows::MAIN_WINDOW_LABEL
-    } else if window.label() == windows::MAIN_WINDOW_LABEL
-        && app.get_webview_window(&standalone).is_none()
-    {
-        &standalone
-    } else {
+    let target = windows::session_label(&session_id);
+    if window.label() != windows::MAIN_WINDOW_LABEL || app.get_webview_window(&target).is_some() {
         return Err("session cannot be moved from this window".into());
-    };
+    }
     let (profile_id, address, port, protocol, view, ready, terminal_ready) = {
         let sessions = state.sessions.lock();
         let entry = sessions
@@ -3737,31 +4427,6 @@ pub async fn undock_session(
             return Err("terminal checkpoint was not received".into());
         }
     }
-    if returning {
-        let params = serde_json::json!({
-            "sessionId": session_id, "profileId": profile_id,
-            "address": address, "port": port, "name": title, "protocol": protocol.as_str(),
-        });
-        if let Err(error) = app.emit_to(target, "session://return-to-tabs", params) {
-            view.lock().cancel_handoff();
-            return Err(error.to_string());
-        }
-        if !matches!(
-            tokio::time::timeout(std::time::Duration::from_secs(15), ready).await,
-            Ok(Ok(()))
-        ) {
-            let mut view = view.lock();
-            if view.label != target {
-                view.cancel_handoff();
-                drop(view);
-                let _ = app.emit_to(target, "session://return-cancelled", &session_id);
-                return Err("the tab did not attach".into());
-            }
-        }
-        windows::focus_session_window(&app, target);
-        let _ = window.destroy();
-        return Ok(());
-    }
     let params = windows::SessionWindowParams {
         session_id: &session_id,
         profile_id: profile_id.as_deref(),
@@ -3793,7 +4458,7 @@ pub async fn undock_session(
             return Err("the new viewer did not attach".into());
         }
     }
-    windows::focus_session_window(&app, target);
+    windows::focus_session_window(&app, &target);
     Ok(())
 }
 
@@ -3807,19 +4472,14 @@ pub async fn attach_session_view(
     on_event: Channel<InvokeResponseBody>,
 ) -> Result<SessionConnectOutcome, String> {
     validate_session_id(&session_id)?;
-    let standalone = windows::session_label(&session_id);
-    let target = window.label().to_owned();
-    let source = if target == standalone {
-        windows::MAIN_WINDOW_LABEL
-    } else if target == windows::MAIN_WINDOW_LABEL {
-        &standalone
-    } else {
+    let target = windows::session_label(&session_id);
+    if window.label() != target {
         return Err("invalid session viewer".into());
-    };
+    }
     let mut sessions = state.sessions.lock();
     let entry = sessions
         .get_mut(&session_id)
-        .filter(|entry| entry.window_label == source)
+        .filter(|entry| entry.window_label == windows::MAIN_WINDOW_LABEL)
         .ok_or("session is no longer available")?;
     let mut facts = entry.facts.lock();
     if !matches!(facts.state, SessionState::Connected) {
@@ -3832,6 +4492,9 @@ pub async fn attach_session_view(
     }
     let sender = entry.handle.commands.clone();
     if entry.protocol() == vnc_core::ProtocolKind::Ssh {
+        if let Some(flow) = pty_flow(&session_id) {
+            flow.reset();
+        }
         if let Err(error) = view.restore_terminal(&on_event) {
             view.cancel_handoff();
             return Err(error);
@@ -3887,6 +4550,7 @@ pub fn submit_terminal_checkpoint(
 #[tauri::command]
 pub fn release_session_claim(state: State<'_, AppState>, session_id: String) {
     state.opening_windows.lock().remove(&session_id);
+    state.protocols.boundary.cancel_prepared_tab(&session_id);
 }
 
 /// Enter/leave fullscreen for a session window, optionally on a specific
@@ -3947,7 +4611,20 @@ fn commit_viewer_command(
     }) {
         return Err(format!("unknown session: {session_id}"));
     }
+    if matches!(command, ClientCommand::Refresh) {
+        if let Some(view) = sessions.get(session_id).and_then(|entry| entry.view.as_ref()) {
+            view.lock().boundary_frames.reset();
+        }
+    }
+    let queued_mask = mask_after_commit(&command);
     permit.send(command);
+    if let Some(mask) = queued_mask {
+        sessions
+            .get(session_id)
+            .expect("viewer ownership was checked above")
+            .last_pointer_mask
+            .store(mask, std::sync::atomic::Ordering::Relaxed);
+    }
     Ok(())
 }
 
@@ -4013,6 +4690,39 @@ mod input_order_tests {
             Admission::Admitted,
             "released in order, not by the timeout"
         );
+    }
+
+    #[tokio::test]
+    async fn an_admitted_predecessor_waiting_for_capacity_is_not_a_gap() {
+        let order = Arc::new(InputOrder::new());
+        assert_eq!(order.admit(1, false, GRACE).await, Admission::Admitted);
+        let waiter = {
+            let order = order.clone();
+            tokio::spawn(async move { order.admit(2, true, GRACE).await })
+        };
+        tokio::time::sleep(GRACE * 3).await;
+        assert!(!waiter.is_finished(), "a blocked press is still active");
+        order.done(1);
+        assert_eq!(waiter.await.unwrap(), Admission::Admitted);
+        order.done(2);
+    }
+
+    #[tokio::test]
+    async fn gap_recovery_remains_exclusive_until_it_is_queued() {
+        let order = Arc::new(InputOrder::new());
+        assert_eq!(order.admit(2, false, GRACE).await, Admission::AfterGap);
+        let waiter = {
+            let order = order.clone();
+            tokio::spawn(async move { order.admit(3, false, GRACE).await })
+        };
+        tokio::time::sleep(GRACE * 3).await;
+        assert!(
+            !waiter.is_finished(),
+            "a successor cannot overtake recovery"
+        );
+        order.done(2);
+        assert_eq!(waiter.await.unwrap(), Admission::Admitted);
+        order.done(3);
     }
 
     #[tokio::test]
@@ -4403,24 +5113,4 @@ mod credential_keeping_tests {
         prefill_typed_username(ProtocolKind::Vnc, &mut blank, Some("  ".into()));
         assert_eq!(blank.username, None);
     }
-}
-
-#[tauri::command]
-pub fn boundary_frame_presented(
-    window: tauri::WebviewWindow,
-    state: State<'_, AppState>,
-    session_id: String,
-    token: u32,
-) -> Result<(), String> {
-    let sessions = state.sessions.lock();
-    let entry = sessions
-        .get(&session_id)
-        .filter(|entry| entry.window_label == window.label())
-        .ok_or("session is no longer available")?;
-    let view = entry.view.as_ref().ok_or("session has no viewer")?;
-    let result = view
-        .lock()
-        .boundary_presented(token)
-        .map_err(|error| error.to_string());
-    result
 }

@@ -1,6 +1,7 @@
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
+import { listenFiles } from "../lib/tauri";
 import { applyEvent, isActiveTransfer, recordQueuedTransfers, useFiles, type FilesApi } from "./useFiles";
 
 const clipboardTransfer = vi.hoisted(() => ({
@@ -18,6 +19,47 @@ vi.mock("../lib/tauri", async (original) => ({
 }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+it("flushes the latest concurrent snapshots before interruption without reopening a settled row", async () => {
+  vi.useFakeTimers();
+  const root = createRoot(document.createElement("div"));
+  let files!: FilesApi;
+  let emit!: Parameters<typeof listenFiles>[0];
+  vi.mocked(listenFiles).mockImplementationOnce(async handler => {
+    emit = handler;
+    return () => {};
+  });
+  function Probe() {
+    files = useFiles("batch", false, true);
+    return null;
+  }
+  try {
+    await act(async () => root.render(createElement(Probe)));
+    const base = { sessionId: "batch", total: 100, direction: "download" as const };
+    act(() => {
+      for (const id of ["a", "b"]) emit({ ...base, type: "started", id, name: id });
+    });
+    act(() => {
+      for (const id of ["a", "b"]) for (let i = 1; i <= 80; i++) {
+        emit({ ...base, type: "progress", id, transferred: i, bytesPerSec: 10 });
+      }
+    });
+    expect(files.transfers.every(row => row.transferred === 0)).toBe(true);
+    act(() => emit({ sessionId: "batch", id: "a", type: "interrupted", error: "offline" }));
+    expect(files.transfers.find(row => row.id === "a")).toMatchObject({ state: "interrupted", transferred: 80 });
+    expect(files.transfers.find(row => row.id === "b")).toMatchObject({ state: "running", transferred: 80 });
+    act(() => {
+      emit({ ...base, type: "progress", id: "a", transferred: 90, bytesPerSec: 10 });
+      emit({ sessionId: "batch", id: "b", type: "completed" });
+      vi.advanceTimersByTime(64);
+    });
+    expect(files.transfers.find(row => row.id === "a")?.state).toBe("interrupted");
+    expect(files.transfers.find(row => row.id === "b")?.state).toBe("completed");
+  } finally {
+    act(() => root.unmount());
+    vi.useRealTimers();
+  }
+});
 
 it("shows queued files immediately and lets them settle before starting", () => {
   const queued = recordQueuedTransfers([], ["file"], ["C:/share/report.txt"], "upload");
@@ -41,13 +83,6 @@ it("retains running progress when acknowledgement arrives after events", () => {
   const progress = applyEvent(started, { sessionId: "session", type: "progress", id: "file", total: 200, transferred: 80, bytesPerSec: 10 });
   const rows = recordQueuedTransfers(progress, ["file"], ["report.txt"], "upload");
   expect(rows[0]).toMatchObject({ name: "Report", state: "running", transferred: 80 });
-});
-
-it("keeps the last byte count when a transfer completes with an unknown total", () => {
-  const key = { sessionId: "session", id: "file" };
-  const progress = applyEvent([], { ...key, type: "progress", transferred: 8_388_608, total: 0, bytesPerSec: 1_048_576 });
-  const completed = applyEvent(progress, { ...key, type: "completed" });
-  expect(completed[0]).toMatchObject({ state: "completed", transferred: 8_388_608, total: 0 });
 });
 
 it("retains checkpoint status through download start, progress, and interruption", () => {

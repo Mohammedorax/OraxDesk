@@ -12,14 +12,10 @@ use crate::menu::Lang;
 use crate::state::AppState;
 
 #[tauri::command]
-pub async fn set_session_menu_visible(
-    window: WebviewWindow,
-    visible: bool,
-) -> Result<bool, String> {
+pub async fn set_session_menu_visible(window: WebviewWindow, visible: bool) -> Result<(), String> {
     let fullscreen = window.is_fullscreen().map_err(|error| error.to_string())?;
-    let visible = visible && !fullscreen;
-    crate::windows::set_menu_visible(&window, visible);
-    Ok(visible)
+    crate::windows::set_menu_visible(&window, visible && !fullscreen);
+    Ok(())
 }
 
 /// Apply a state snapshot to the native menu.

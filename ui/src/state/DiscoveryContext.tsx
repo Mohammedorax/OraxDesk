@@ -4,7 +4,6 @@ import {
   useContext,
   useEffect,
   useMemo,
-  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -12,11 +11,11 @@ import type { DiscoveredHost, DiscoveryEventPayload, ScanProgress } from "../lib
 import { inTauri, mustInvoke, safeListen } from "../lib/tauri";
 import { MOCK_DISCOVERED, useMockData } from "../lib/mock";
 import { tNow } from "../lib/i18n";
-import { useSettings } from "./SettingsContext";
 
 interface DiscoveryContextValue {
   discovered: DiscoveredHost[];
   scan: ScanProgress;
+  startBrowse: () => void;
   startScan: () => Promise<void>;
 }
 
@@ -26,8 +25,7 @@ export function DiscoveryProvider({ children }: { children: ReactNode }): ReactN
   const mock = useMockData();
   const [discovered, setDiscovered] = useState<DiscoveredHost[]>([]);
   const [scan, setScan] = useState<ScanProgress>({ running: false, done: 0, total: 0 });
-  const { settings } = useSettings();
-  const lifecycle = useRef(Promise.resolve());
+  const [browseRequested, setBrowseRequested] = useState(false);
 
   useEffect(() => {
     if (mock) {
@@ -74,22 +72,21 @@ export function DiscoveryProvider({ children }: { children: ReactNode }): ReactN
     };
   }, [mock]);
 
+  // Browsing opens an mDNS listener. The outgoing connect form does not
+  // need it, so start only when the person opens Nearby.
   useEffect(() => {
-    if (!settings.discoverNearby || mock || !inTauri()) return;
+    if (!browseRequested || mock || !inTauri()) return;
     let active = true;
-    let started = false;
-    lifecycle.current = lifecycle.current.then(async () => {
-      if (!active) return;
-      await mustInvoke("start_discovery");
-      started = true;
-    }).catch(() => undefined);
+    const started = mustInvoke("start_discovery");
+    void started.catch(() => { if (active) setBrowseRequested(false); });
     return () => {
       active = false;
-      lifecycle.current = lifecycle.current.then(async () => {
-        if (started) await mustInvoke("stop_discovery");
-      }).catch(() => undefined);
+      // Do not let a late start outlive the window that requested it.
+      void started.then(() => mustInvoke("stop_discovery")).catch(() => undefined);
     };
-  }, [settings.discoverNearby, mock]);
+  }, [browseRequested, mock]);
+
+  const startBrowse = useCallback(() => setBrowseRequested(true), []);
 
   const startScan = useCallback(async (): Promise<void> => {
     if (mock) {
@@ -115,8 +112,8 @@ export function DiscoveryProvider({ children }: { children: ReactNode }): ReactN
   }, [mock]);
 
   const value = useMemo(
-    () => ({ discovered, scan, startScan }),
-    [discovered, scan, startScan],
+    () => ({ discovered, scan, startBrowse, startScan }),
+    [discovered, scan, startBrowse, startScan],
   );
   return <DiscoveryContext.Provider value={value}>{children}</DiscoveryContext.Provider>;
 }
