@@ -283,7 +283,9 @@ fn recovery_directory(app: &tauri::App) -> tauri::Result<tempfile::TempDir> {
     // A developer running a local test build may have access only to the
     // build directory. Never put a shipping user's profile next to the app.
     #[cfg(debug_assertions)]
-    if result.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+    if result
+        .as_ref()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
         && std::env::var_os("ORAXDESK_QA_COLD").is_some()
     {
         if let Some(parent) = std::env::current_exe()?.parent() {
@@ -302,7 +304,9 @@ fn denied_profile(error: &tauri::Error) -> bool {
         }
         cause = current.source();
     }
-    format!("{error:?}").to_ascii_lowercase().contains("80070005")
+    format!("{error:?}")
+        .to_ascii_lowercase()
+        .contains("80070005")
 }
 
 #[cfg(windows)]
@@ -327,7 +331,12 @@ fn temporary_browser(
 
 #[cfg(windows)]
 pub fn create_main(app: &tauri::App) -> tauri::Result<()> {
-    let config = app.config().app.windows.iter().find(|w| w.label == "main")
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "main")
         .expect("main window configuration");
     for delay in [0, 200, 600, 1200] {
         if delay > 0 {
@@ -336,7 +345,11 @@ pub fn create_main(app: &tauri::App) -> tauri::Result<()> {
         match WebviewWindowBuilder::from_config(app, config)?.build() {
             Ok(_) => return Ok(()),
             Err(error) if denied_profile(&error) => return temporary_browser(app, config),
-            Err(error) if format!("{error:?}").to_ascii_lowercase().contains("800700aa") => {
+            Err(error)
+                if format!("{error:?}")
+                    .to_ascii_lowercase()
+                    .contains("800700aa") =>
+            {
                 tracing::warn!(delay, "WebView2 profile busy, waiting for previous browser");
             }
             Err(error) => return Err(error),
@@ -352,7 +365,10 @@ pub fn create_main(app: &tauri::App) -> tauri::Result<()> {
         return Err(error.into());
     }
     tracing::warn!("WebView2 still busy, opening a separate browser profile");
-    if let Err(error) = WebviewWindowBuilder::from_config(app, config)?.data_directory(dir.clone()).build() {
+    if let Err(error) = WebviewWindowBuilder::from_config(app, config)?
+        .data_directory(dir.clone())
+        .build()
+    {
         if denied_profile(&error) {
             return temporary_browser(app, config);
         }

@@ -110,12 +110,16 @@ impl BoundaryDriver {
         let key = self.identity.lock().clone()?;
         let options = match self.directory.lock().clone() {
             Some(url) => HostOptions {
-                directory: Some(boundary_session::DirectoryOptions { url, signing_key: None }),
+                directory: Some(boundary_session::DirectoryOptions {
+                    url,
+                    signing_key: None,
+                }),
                 ..HostOptions::default()
             },
             None => HostOptions::default().with_directory_from_env(None),
         };
-        let dialer = unattended::Dialer::new(key, options).with_route_file(self.route_file.lock().clone());
+        let dialer =
+            unattended::Dialer::new(key, options).with_route_file(self.route_file.lock().clone());
         *cached = Some(dialer.clone());
         Some(dialer)
     }
@@ -179,7 +183,9 @@ impl ProtocolDriver for BoundaryDriver {
         let registry = self.tools.clone();
         let uploads = self.uploads.clone();
         // Read once, at spawn: the directory a saved machine is looked up in.
-        let outbound = unattended.then(|| self.outbound()).flatten()
+        let outbound = unattended
+            .then(|| self.outbound())
+            .flatten()
             .map(|dialer| dialer.for_tab(id.clone()));
         let session_id = id.clone();
         let (commands, mut receiver) = mpsc::channel(128);

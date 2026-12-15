@@ -16,8 +16,12 @@ pub fn install(app: &AppHandle, data_dir: &std::path::Path) {
     };
     // Exercise a real first dial without reading, moving or replacing the user's saved route.
     let no_route_hint = std::env::var("ORAXDESK_NO_ROUTE_HINT").as_deref() == Ok("1");
-    if !no_route_hint && (!cfg!(debug_assertions) || std::env::var_os("ORAXDESK_QA_COLD").is_none()) {
-        state.protocols.boundary.set_route_file(data_dir.join("last-direct-route.json"));
+    if !no_route_hint && (!cfg!(debug_assertions) || std::env::var_os("ORAXDESK_QA_COLD").is_none())
+    {
+        state
+            .protocols
+            .boundary
+            .set_route_file(data_dir.join("last-direct-route.json"));
     }
     match boundary_session::unattended::load_or_create_key(&data_dir.join("boundary-helper.key")) {
         Ok(key) => state.protocols.boundary.set_identity(key),

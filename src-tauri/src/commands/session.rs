@@ -1220,10 +1220,16 @@ pub fn ack_boundary_video(
     ok: bool,
 ) -> Result<(), String> {
     let sessions = state.sessions.lock();
-    if !sessions.get(&session_id).is_some_and(|entry| entry.window_label == window.label()) {
+    if !sessions
+        .get(&session_id)
+        .is_some_and(|entry| entry.window_label == window.label())
+    {
         return Err("session viewer is no longer current".into());
     }
-    state.protocols.boundary.video_uploaded(&session_id, token, ok);
+    state
+        .protocols
+        .boundary
+        .video_uploaded(&session_id, token, ok);
     Ok(())
 }
 
@@ -2387,9 +2393,12 @@ pub async fn connect_session(
         let key = MachineKey::new(kind, profile_id.as_deref(), &options.host, port);
         if kind == ProtocolKind::Boundary {
             if let Some(name) = device_name.as_deref().map(str::trim).filter(|n| {
-                !n.is_empty() && n.chars().count() <= 40 && !n.chars().any(|c| {
-                    c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-                })
+                !n.is_empty()
+                    && n.chars().count() <= 40
+                    && !n.chars().any(|c| {
+                        c.is_control()
+                            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                    })
             }) {
                 options.credentials.username = Some(name.to_owned());
             }
@@ -3375,13 +3384,18 @@ pub fn trace_marks(marks: Vec<TraceMark>) {
         return;
     }
     for m in marks.into_iter().take(1024) {
-        if matches!(m.label.as_str(),"avc_rx"|"avc_submit"|"avc_decoded"|"avc_upload"|"avc_uploaded"|"avc_draw") {
+        if matches!(
+            m.label.as_str(),
+            "avc_rx" | "avc_submit" | "avc_decoded" | "avc_upload" | "avc_uploaded" | "avc_draw"
+        ) {
             if perf && m.at.is_finite() {
                 tracing::info!(stage=%m.label, cookie=m.n, monotonic_us=(m.at*1000.0) as u64, "Boundary timing");
             }
             continue;
         }
-        if !legacy {continue;}
+        if !legacy {
+            continue;
+        }
         let secs = (m.at / 1000.0).floor() as i64;
         let millis = (m.at - secs as f64 * 1000.0).round() as u32;
         let day = secs.rem_euclid(86_400);
@@ -4612,7 +4626,10 @@ fn commit_viewer_command(
         return Err(format!("unknown session: {session_id}"));
     }
     if matches!(command, ClientCommand::Refresh) {
-        if let Some(view) = sessions.get(session_id).and_then(|entry| entry.view.as_ref()) {
+        if let Some(view) = sessions
+            .get(session_id)
+            .and_then(|entry| entry.view.as_ref())
+        {
             view.lock().boundary_frames.reset();
         }
     }

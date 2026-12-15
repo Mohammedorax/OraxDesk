@@ -2484,7 +2484,10 @@ mod relay_tests {
             );
             println!(
                 "region={} setup_ms={} ready_to_decode_ms={} total_ms={}",
-                region, ready.as_millis(), (decoded - ready).as_millis(), decoded.as_millis()
+                region,
+                ready.as_millis(),
+                (decoded - ready).as_millis(),
+                decoded.as_millis()
             );
             Ok::<(), anyhow::Error>(())
         })

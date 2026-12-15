@@ -171,7 +171,10 @@ pub fn priming_order(kind: ProtocolKind) -> Vec<ClientCommand> {
         // The Boundary mirror consumes reconstructed pixels. High requests
         // independent image mode and detach restores the prior preset.
         ProtocolKind::Boundary if std::env::var("ORAXDESK_HYBRID").is_ok_and(|v| v == "1") => {
-            vec![ClientCommand::SetQuality(QualityPreset::High), ClientCommand::Refresh]
+            vec![
+                ClientCommand::SetQuality(QualityPreset::High),
+                ClientCommand::Refresh,
+            ]
         }
         ProtocolKind::Vnc => negotiation(true, true)
             .map(|steps| steps.to_vec())

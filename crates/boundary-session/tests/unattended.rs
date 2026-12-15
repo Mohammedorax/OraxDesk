@@ -364,7 +364,10 @@ async fn a_helper_paired_in_person_comes_back_unattended_and_others_are_refused(
             .await
             .expect("host did not refresh a static desktop")
             .expect("paired helper lost the screen during refresh");
-        assert_eq!(paired.frames.borrow_and_update().as_ref().unwrap().width, 1440);
+        assert_eq!(
+            paired.frames.borrow_and_update().as_ref().unwrap().width,
+            1440
+        );
         paired.set_screen_quality(ScreenQuality::Low);
         paired
             .frames

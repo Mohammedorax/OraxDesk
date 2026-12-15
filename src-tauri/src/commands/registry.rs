@@ -190,7 +190,8 @@ pub(super) fn initialize_helper_directory(state: &AppState) {
                 let store = state.store.clone();
                 if let Some(dialer) = state.protocols.boundary.outbound() {
                     tauri::async_runtime::spawn(async move {
-                        let setting = super::blocking(move || store.get_setting(REGISTRY_AUTO_KEY)).await;
+                        let setting =
+                            super::blocking(move || store.get_setting(REGISTRY_AUTO_KEY)).await;
                         if setting.is_ok_and(registration_enabled) {
                             if let Err(error) = dialer.warm().await {
                                 tracing::debug!(%error, "startup transport unavailable; retry on connect");
@@ -281,7 +282,10 @@ pub async fn resolve_code(url: &str, code: &str) -> Result<String, String> {
 /// The origin the app will use, for the UI to show the effective value rather
 /// than an empty field when the default or the environment supplies it.
 #[tauri::command]
-pub async fn registry_origin(state: State<'_, AppState>, prepare_connection: Option<bool>) -> Result<String, String> {
+pub async fn registry_origin(
+    state: State<'_, AppState>,
+    prepare_connection: Option<bool>,
+) -> Result<String, String> {
     if prepare_connection == Some(true) {
         prepare_transport(&state);
     }
@@ -523,15 +527,20 @@ pub async fn registry_change_number(
     current: String,
 ) -> Result<String, String> {
     let _guard = NUMBER_WRITE.lock().await;
-    if current.len() != 9 || !current.bytes().all(|c| c.is_ascii_digit())
+    if current.len() != 9
+        || !current.bytes().all(|c| c.is_ascii_digit())
         || registered_number(&state).await.as_deref() != Some(current.as_str())
     {
         return Err("Refresh this computer's registration first".into());
     }
     let url = origin(&state, "").await?;
     let keys = tokio::task::spawn_blocking(machine_keys)
-        .await.map_err(|e| e.to_string())??;
-    let new = client(&url)?.change_number(&keys, &current).await.map_err(|e| e.to_string())?;
+        .await
+        .map_err(|e| e.to_string())??;
+    let new = client(&url)?
+        .change_number(&keys, &current)
+        .await
+        .map_err(|e| e.to_string())?;
     remember_registry_number(&state, &new).await?;
     Ok(new)
 }

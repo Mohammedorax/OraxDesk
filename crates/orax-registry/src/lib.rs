@@ -46,8 +46,8 @@ use std::{
 
 mod dial;
 pub mod directory;
-mod pending;
 pub mod keys;
+mod pending;
 
 pub use keys::RegistryKey;
 
@@ -775,13 +775,16 @@ impl Client {
     /// A separate signed operation. Routine refresh never requests rotation.
     pub async fn change_number(&self, keys: &DeviceKeys, current: &str) -> Result<String, Error> {
         let id = device_id(&keys.identity);
-        let value = self.call(
-            Method::POST,
-            &format!("/v1/devices/{id}/change-number"),
-            Some((&keys.registry, &keys.identity)),
-            Some(json!({ "current": current })),
-        ).await?;
-        value["number"].as_str()
+        let value = self
+            .call(
+                Method::POST,
+                &format!("/v1/devices/{id}/change-number"),
+                Some((&keys.registry, &keys.identity)),
+                Some(json!({ "current": current })),
+            )
+            .await?;
+        value["number"]
+            .as_str()
             .filter(|n| n.len() == 9 && n.bytes().all(|c| c.is_ascii_digit()) && *n != current)
             .map(str::to_owned)
             .ok_or_else(|| Error::Decode("Invalid replacement number".into()))
