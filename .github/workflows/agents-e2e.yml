@@ -136,8 +136,9 @@ jobs:
           set -euo pipefail
           curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | PROFILE="$HOME/.bashrc" bash
           export NVM_DIR="$HOME/.nvm"
-          . "$NVM_DIR/nvm.sh"
+          . "$NVM_DIR/nvm.sh" --no-use
           nvm install 22
+          nvm use 22
           npm install -g opencode-ai @mariozechner/pi-coding-agent
           ls -l "$(dirname "$(command -v pi)")"
 
@@ -175,7 +176,7 @@ jobs:
         shell: bash
         run: |
           set -uo pipefail
-          export NVM_DIR="$HOME/.nvm"; . "$NVM_DIR/nvm.sh"; nvm use 22 >/dev/null
+          export NVM_DIR="$HOME/.nvm"; . "$NVM_DIR/nvm.sh" --no-use; nvm use 22 >/dev/null
           if [ "$RUNNER_OS" = "Linux" ]; then
             pgrep Xvfb >/dev/null || (Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 &)
             export DISPLAY=:99
