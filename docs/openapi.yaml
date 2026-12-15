@@ -107,6 +107,10 @@ paths:
         The number identifies a device. It is not a credential: connecting
         still needs a code and the person's approval.
       parameters:
+        - name: include
+          in: query
+          description: Include a fresh public routing hint for a connection in the same response.
+          schema: { type: string, enum: [address] }
         - name: number
           in: path
           required: true
@@ -119,6 +123,48 @@ paths:
               schema: { $ref: "#/components/schemas/Device" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/devices/{id}/change-number:
+    post:
+      tags: [devices]
+      summary: Request a replacement number from this device's settings
+      description: >
+        Requires the registered device signature and its current number.
+        Address renewal and registration refresh preserve the assigned number.
+        Replacing the number does not revoke existing pairings.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[0-9a-f]{64}$' }
+        - $ref: "#/components/parameters/Device"
+        - $ref: "#/components/parameters/Timestamp"
+        - $ref: "#/components/parameters/Nonce"
+        - $ref: "#/components/parameters/Signature"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [current]
+              properties:
+                current: { type: string, pattern: '^[0-9]{9}$' }
+      responses:
+        "200":
+          description: Assigned a replacement number
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [number]
+                properties:
+                  number: { type: string, pattern: '^[0-9]{9}$' }
+        "400": { description: Invalid device or number }
+        "401": { description: Authentication failed }
+        "403": { description: Another device cannot replace this number }
+        "409": { description: Stale number or no available replacement }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/devices/{id}/address:
     post:
@@ -401,6 +447,13 @@ components:
         protocol_version: { type: integer }
         client_version: { type: [string, "null"] }
         created_at: { type: integer }
+        address:
+          type: object
+          description: Optional public endpoint address. Omitted for stale or revoked records.
+          required: [id, addrs]
+          properties:
+            id: { type: string }
+            addrs: { type: array, items: { type: object } }
         last_seen_at:
           type: [integer, "null"]
           description: >-

@@ -43,6 +43,7 @@ const expected = [
   "/v1/devices/by-number/{number}",
   "/v1/devices/{id}",
   "/v1/devices/{id}/address",
+  "/v1/devices/{id}/change-number",
   "/v1/devices/{id}/revoke",
   "/v1/admin/devices/{id}/revoke",
   "/v1/signals",

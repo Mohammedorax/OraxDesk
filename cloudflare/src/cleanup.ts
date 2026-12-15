@@ -31,11 +31,8 @@ export interface SweepResult {
  *     is the retention. 2000 a run keeps the table inside its window.
  *   * An ADDRESS expires on its own after an hour, and the expired ones are
  *     cleared rather than left to be read as "no such device" for ever.
- *   * A DEVICE row is kept for a week after it was last seen. A REVOKED row
- *     is never swept: it is the tombstone that refuses the machine's next
- *     registration. Without the weekly sweep the table grows by one row per
- *     registration for ever, and a registration is one of the few things an
- *     anonymous caller can make.
+ *   * A registered number is reserved for its owner even when offline.
+ *     Only unnumbered, non-revoked legacy rows can age out.
  */
 export async function sweep(env: Env, now = nowSeconds()): Promise<SweepResult> {
   const codes = await env.DB.prepare(
@@ -75,19 +72,11 @@ export async function sweep(env: Env, now = nowSeconds()): Promise<SweepResult> 
   )
     .bind(now - ADDRESS_TTL_SECONDS)
     .run();
-  // A device nobody has heard from in a week is not a device anybody can
-  // reach, and without this the table grows by one row per registration for
-  // ever. Revoked rows are deliberately NOT swept: a revoked device that
-  // re-registers is refused by its tombstone (`devices.revoked_at`), and
-  // deleting the row after a day handed the machine its registration back —
-  // a revocation would have lasted exactly one day plus the retention window.
-  // A revocation is meant to be permanent until an operator lifts it, and
-  // rows are small.
   const devices = await env.DB.prepare(
     `DELETE FROM devices
       WHERE rowid IN (
         SELECT rowid FROM devices
-         WHERE revoked_at IS NULL
+         WHERE revoked_at IS NULL AND number IS NULL
            AND last_seen_at IS NOT NULL
            AND last_seen_at < ?
          LIMIT 200

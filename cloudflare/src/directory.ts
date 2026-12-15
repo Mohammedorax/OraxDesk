@@ -230,27 +230,22 @@ export async function fetchAddress(env: Env, id: string): Promise<Response> {
     throw new ApiError(400, "bad_request", "Invalid device id");
   }
   const row = await env.DB.prepare(
-    "SELECT address, address_at FROM devices WHERE id = ?",
+    "SELECT address, address_at FROM devices WHERE id = ? AND revoked_at IS NULL",
   )
     .bind(id)
     .first<{ address: string | null; address_at: number | null }>();
-  if (row === null || row.address === null) {
-    throw new ApiError(404, "not_found", "No such device");
-  }
-  // A stale address is no address. A device that changed network and did not
-  // publish again would otherwise send a helper to a place the machine is
-  // not any more.
-  const age = row.address_at === null ? Infinity : nowSeconds() - row.address_at;
-  if (age > ADDRESS_TTL_SECONDS) {
-    throw new ApiError(404, "not_found", "No such device");
-  }
-  let parsed: unknown;
+  const address = row && freshAddress(row);
+  if (!address) throw new ApiError(404, "not_found", "No such device");
+  return jsonResponse(address);
+}
+
+export function freshAddress(row: { address?: string | null; address_at?: number | null }): unknown {
+  if (!row.address || row.address_at == null || nowSeconds() - row.address_at > ADDRESS_TTL_SECONDS) return;
   try {
-    parsed = JSON.parse(row.address);
+    return JSON.parse(row.address);
   } catch {
-    throw new ApiError(404, "not_found", "No such device");
+    return;
   }
-  return jsonResponse(parsed);
 }
 
 function nowSeconds(): number {

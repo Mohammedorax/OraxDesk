@@ -161,3 +161,39 @@ describe("device registration", () => {
     expect(row!.fingerprint).toMatch(/^[0-9a-f]{64}$/);
   });
 });
+
+it("only includes a fresh route on request and hides revoked routes on both endpoints", async () => {
+  const owner = await newDevice();
+  const { number } = await jsonBody<{ number: string }>(await register(owner));
+  const url = "https://registry.test/v1/devices/by-number/" + number;
+  const lookup = async (suffix = "?include=address") =>
+    jsonBody(await SELF.fetch(url + suffix, { headers: { "cf-connecting-ip": owner.ip } }));
+  const address = { id: owner.id, addrs: [] };
+  const setRoute = async (age: number, revoked: number | null) => {
+    await testDb.prepare("UPDATE devices SET address=?, address_at=?, revoked_at=? WHERE id=?")
+      .bind(JSON.stringify(address), nowSeconds() - age, revoked, owner.id).run();
+  };
+  await setRoute(0, null);
+  expect(await lookup("")).not.toHaveProperty("address");
+  expect(await lookup()).toMatchObject({ address });
+  await setRoute(86400, null);
+  expect(await lookup()).not.toHaveProperty("address");
+  await setRoute(0, nowSeconds());
+  expect(await lookup()).not.toHaveProperty("address");
+  expect((await SELF.fetch("https://registry.test/v1/devices/" + owner.id + "/address")).status).toBe(404);
+});
+
+it("only rotates the owner's number on a signed explicit request and preserves it on refresh", async()=>{
+  const owner=await newDevice(), other=await newDevice();
+  const {number:current}=await jsonBody<{number:string}>(await register(owner));
+  await register(other);
+  const path="/v1/devices/"+owner.id+"/change-number";
+  const change=async (device:typeof owner)=>SELF.fetch(await signedRequest(path, device, {body:{current}}));
+  expect((await change(other)).status).toBe(403);
+  const result=await change(owner);
+  expect(result.status).toBe(200);
+  const {number}=await jsonBody<{number:string}>(result);
+  expect(number).not.toBe(current);
+  expect((await change(owner)).status).toBe(409);
+  expect(await jsonBody(await register(owner))).toMatchObject({number});
+});

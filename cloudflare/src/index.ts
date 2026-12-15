@@ -1,7 +1,7 @@
 import { sweep } from "./cleanup";
 import { invitationKeyStatus, isDevelopmentInvitationKey } from "./crypto";
 import { fetchAddress, publishAddress } from "./directory";
-import { getDevice, getDeviceByNumber, registerDevice, revokeDevice, revokeDeviceAsOperator } from "./devices";
+import { changeNumber, getDevice, getDeviceByNumber, registerDevice, revokeDevice, revokeDeviceAsOperator } from "./devices";
 import { sha256Hex } from "./encoding";
 import type { Env } from "./env";
 import {
@@ -45,7 +45,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
       if (method === "GET" && !number.includes("/")) {
         await enforceLimit(request, directoryLimiter, env.NUMBER_LOOKUP_LIMIT,
           "Too many lookups from this address");
-        return await getDeviceByNumber(env, number);
+        return await getDeviceByNumber(env, number, url.searchParams.get("include") === "address");
       }
     }
 
@@ -81,6 +81,13 @@ async function handle(request: Request, env: Env): Promise<Response> {
         requireJsonContentType(request);
         const raw = await readBody(request);
         return await revokeDevice(env, request, id, await sha256Hex(raw.bytes));
+      }
+      if (method === "POST" && rest.endsWith("/change-number")) {
+        const id = rest.slice(0, -"/change-number".length);
+        await enforceLimit(request, registerLimiter, env.REGISTER_LIMIT, "Too many number changes from this address");
+        requireJsonContentType(request);
+        const raw = await readBody(request);
+        return await changeNumber(env, request, id, parseObject(raw), await sha256Hex(raw.bytes));
       }
       // The device directory: where a machine is, so a helper can reach it by
       // its id alone. The address is ADDRESS data, never session data.

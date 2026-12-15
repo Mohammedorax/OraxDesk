@@ -89,13 +89,17 @@ describe("cron cleanup", () => {
     expect(again).toEqual({ codes: 0, nonces: 0, audit: 0, addresses: 0, devices: 0 });
   });
 
-  it("removes a device nobody has heard from in a week", async () => {
+  it("expires old addresses without recycling a registered number", async () => {
     const now = nowSeconds();
-    await insertDevice("cc", now - 8 * 24 * 3600, null);
+    await insertDevice("cc", now - 365 * 24 * 3600, now - 365 * 24 * 3600);
+    await insertDevice("ee", now - 8 * 24 * 3600, null);
+    await testDb.prepare("UPDATE devices SET number=NULL WHERE id=?").bind(deviceId("ee")).run();
     await insertDevice("dd", now - 60, null);
 
     const result = await sweep(env, now);
     expect(result.devices).toBe(1);
+    expect(await testDb.prepare("SELECT number,address FROM devices WHERE id=?")
+      .bind(deviceId("cc")).first()).toEqual({number:"100000099",address:null});
 
     // Scoped to the two rows this test made: the table is shared with the
     // other tests in this file, and a test that asserts on the whole table
@@ -104,7 +108,7 @@ describe("cron cleanup", () => {
       .prepare("SELECT id FROM devices WHERE id IN (?, ?) ORDER BY id")
       .bind(deviceId("cc"), deviceId("dd"))
       .all();
-    expect((left.results as Array<{ id: string }>).map((r) => r.id)).toEqual([deviceId("dd")]);
+    expect((left.results as Array<{ id: string }>).map((r) => r.id)).toEqual([deviceId("cc"), deviceId("dd")]);
   });
 });
 

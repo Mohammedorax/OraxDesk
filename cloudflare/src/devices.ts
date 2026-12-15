@@ -1,3 +1,4 @@
+import { freshAddress } from "./directory";
 import { authenticate, consumeNonce, verifySignature } from "./auth";
 import { audit } from "./audit";
 import {
@@ -329,6 +330,30 @@ function isUniqueViolation(error: unknown): boolean {
   return String((error as Error)?.message ?? error).includes("UNIQUE");
 }
 
+/** Change only the authenticated owner's number, keeping the device key intact. */
+export async function changeNumber(
+  env: Env, request: Request, id: string, body: Record<string, unknown>, hash: string,
+): Promise<Response> {
+  if (!isEndpointId(id)) throw new ApiError(400, "bad_request", "Invalid device id");
+  rejectUnknownKeys(body, ["current"]);
+  const current = requiredString(body.current, "current", 9);
+  if (!/^\d{9}$/.test(current)) throw new ApiError(400, "bad_request", "Invalid number");
+  const auth = await authenticate(env, request, hash);
+  if (auth.id !== id) throw new ApiError(403, "forbidden", "Only the device owner can change its number");
+  // Compare-and-swap prevents an old settings page from rotating twice.
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const next = String(100000000 + crypto.getRandomValues(new Uint32Array(1))[0]! % 900000000);
+    if (current === next) continue;
+    const updated = await env.DB.prepare(
+      "UPDATE OR IGNORE devices SET number=?,updated_at=? WHERE id=? AND number=? AND revoked_at IS NULL"
+    ).bind(next, nowSeconds(), id, current).run();
+    if (updated.meta.changes === 1) return jsonResponse({number: next});
+    const row = await env.DB.prepare("SELECT number FROM devices WHERE id=?").bind(id).first<{number:string}>();
+    if (row?.number !== current) throw new ApiError(409, "conflict", "Device number already changed");
+  }
+  throw new ApiError(409, "conflict", "Could not allocate a new number");
+}
+
 /** Public record. It deliberately carries no address, label or secret. */
 export async function getDevice(env: Env, id: string): Promise<Response> {
   if (!isEndpointId(id)) throw new ApiError(400, "bad_request", "Invalid device id");
@@ -345,17 +370,19 @@ export async function getDevice(env: Env, id: string): Promise<Response> {
  * Lookup by the nine-digit number printed on the device. This is what lets a
  * helper type a number a person reads to them instead of a 64-character id.
  */
-export async function getDeviceByNumber(env: Env, number: string): Promise<Response> {
+export async function getDeviceByNumber(env: Env, number: string, includeAddress = false): Promise<Response> {
   if (!/^\d{9}$/.test(number)) {
     throw new ApiError(400, "bad_request", "A device number is 9 digits");
   }
   const row = await env.DB.prepare(
-    `SELECT ${VIEW_COLUMNS} FROM devices WHERE number = ?`,
+    `SELECT ${VIEW_COLUMNS}${includeAddress ? ", address, address_at" : ""} FROM devices WHERE number = ?`,
   )
     .bind(number)
-    .first<DeviceRow>();
+    .first<DeviceRow & { address?: string | null; address_at?: number | null }>();
   if (row === null) throw new ApiError(404, "not_found", "No such device");
-  return jsonResponse(deviceView(row));
+  const record = deviceView(row);
+  if (includeAddress && row.revoked_at === null) record.address = freshAddress(row);
+  return jsonResponse(record);
 }
 
 /**
