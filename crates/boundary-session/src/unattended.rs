@@ -391,6 +391,9 @@ where
         .as_ref()
         .and_then(|d| d.signing_key.as_ref())
     {
+        // A private interface must not fall back to publishing its address
+        // in the public directory when no signing key is configured.
+        _ if options.bind_ip.is_some() => Lookup::Off,
         Some(_) => Lookup::PublishDirectory,
         None => Lookup::Publish,
     };

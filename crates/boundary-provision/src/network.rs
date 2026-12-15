@@ -51,6 +51,16 @@ impl Profile {
         };
         base.with_directory_from_env(None)
     }
+    /// Use the desktop's already-resolved directory only on public profiles.
+    pub fn listener_options(
+        &self,
+        directory: Option<boundary_session::DirectoryOptions>,
+    ) -> HostOptions {
+        let mut options = self.options();
+        options.directory = if options.relay { directory } else { None };
+        options
+    }
+
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::Private { address } => ensure!(
@@ -115,6 +125,28 @@ pub fn save(profile: &Profile) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listener_respects_relay_and_private_interface() {
+        let directory = || {
+            Some(boundary_session::DirectoryOptions {
+                url: "https://registry.example".into(),
+                signing_key: None,
+            })
+        };
+        let relay = Profile::Relay {
+            url: "https://relay.example".into(),
+        };
+        let options = relay.listener_options(directory());
+        assert_eq!(options.relay_url.as_deref(), Some("https://relay.example"));
+        assert!(options.directory.is_some());
+        let address = "100.100.1.2".parse().unwrap();
+        let private = Profile::Private { address }.listener_options(directory());
+        assert_eq!(private.bind_ip, Some(address));
+        assert!(!private.relay && private.directory.is_none());
+        let auto = Profile::Automatic.listener_options(directory());
+        assert!(auto.relay && auto.relay_url.is_none() && auto.directory.is_some());
+    }
     #[test]
     fn private_settings_never_enable_relay() {
         let profile = Profile::Private {

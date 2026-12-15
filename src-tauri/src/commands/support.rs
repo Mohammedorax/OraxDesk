@@ -278,6 +278,10 @@ fn keep(activity: &mut Vec<String>, line: String) {
 }
 
 impl Model {
+    fn network_busy(&self) -> bool {
+        self.session.is_some() || !self.active.is_empty() || self.ask.is_some()
+    }
+
     fn new(autostart_available: bool) -> Self {
         let (displays, status, error) = match boundary_platform::displays() {
             Ok(displays) => (displays, "Ready".to_string(), false),
@@ -563,6 +567,10 @@ impl Model {
             return;
         }
         self.last_start = Some(Instant::now());
+        if let Some(error) = self.network_error.clone() {
+            self.fail(error);
+            return;
+        }
         // The primary display: nobody is there to pick another.
         let Some(display) = self.displays.first().map(|d| d.id) else {
             self.fail("No display found to share unattended".into());
@@ -590,15 +598,7 @@ impl Model {
         // they are only READ here. Resolving them under the lock would mean
         // an OS keychain round trip on the poll task's runtime worker, with
         // the whole support panel waiting for it.
-        let options = match self.directory.clone() {
-            Some(directory) => boundary_session::HostOptions {
-                relay: true,
-                relay_url: None,
-                bind_ip: None,
-                directory: Some(directory),
-            },
-            None => boundary_session::HostOptions::default(),
-        };
+        let options = self.network.listener_options(self.directory.clone());
         self.listener = Some(unattended::listen(
             options,
             key,
@@ -1399,7 +1399,7 @@ pub async fn support_save_network(
     support: Shared<'_>,
     profile: Profile,
 ) -> Result<(), String> {
-    if support.model.lock().session.is_some() {
+    if support.model.lock().network_busy() {
         return Err("End the session before changing how this computer connects".into());
     }
     profile.check_local().map_err(|e| e.to_string())?;
@@ -1421,14 +1421,19 @@ pub async fn support_save_network(
             // The session may have started while the settings were being
             // written. Applying them over a live session would change how the
             // computer connects while somebody is connected to it.
-            if m.session.is_some() {
+            if m.network_busy() {
                 let message =
                     "End the session before changing how this computer connects".to_string();
                 m.fail(message.clone());
                 return Err(message);
             }
+            let restart = m.access.enabled && (m.network != wanted || m.network_error.is_some());
             m.network = wanted;
             m.network_error = None;
+            if restart {
+                m.halt();
+                m.last_start = None;
+            }
             m.status = "Connection settings saved".into();
             m.error = false;
             Ok(())
