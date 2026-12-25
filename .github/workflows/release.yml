@@ -61,7 +61,7 @@ jobs:
           [
             {"platform":"windows","os":"windows-latest","label":"Windows (x64 installer)","bundle-target":"x86_64-pc-windows-msvc","toolchain-targets":"x86_64-pc-windows-msvc","artifact":"windows-x64"},
             {"platform":"linux","os":"ubuntu-24.04","label":"Linux (deb + rpm + AppImage)","bundle-target":"x86_64-unknown-linux-gnu","toolchain-targets":"x86_64-unknown-linux-gnu","artifact":"linux-x64"},
-            {"platform":"macos","os":"macos-latest","label":"macOS (universal)","bundle-target":"universal-apple-darwin","toolchain-targets":"aarch64-apple-darwin,x86_64-apple-darwin","artifact":"macos-universal"}
+            {"platform":"macos","os":"macos-15-intel","label":"macOS (universal)","bundle-target":"universal-apple-darwin","toolchain-targets":"aarch64-apple-darwin,x86_64-apple-darwin","artifact":"macos-universal"}
           ]
           JSON
           )
@@ -132,6 +132,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: '278192e464e08ade9cca1b9de7e58ee54b69014f'
 
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
@@ -579,6 +580,7 @@ jobs:
             "target/${{ matrix.bundle-target }}/release/bundle/dmg"/*.dmg ; do
             for f in $p; do [ -e "$f" ] && cp "$f" dist/ ; done
           done
+          if [[ "$RUNNER_OS" == "macOS" ]]; then cp target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz{,.sig} dist/; fi
           echo "Collected:"; ls -la dist
 
       - name: Verify Linux packages
