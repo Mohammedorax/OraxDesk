@@ -52,7 +52,11 @@ async function fixture(page: Page, lang = "en", theme = "light", scenario = "nor
               if (scenario === "loading") return new Promise(() => {});
               if (scenario === "error" && ++attempts === 1) throw new Error("fixture read unavailable");
               return scenario === "empty" ? [] : hosts;
-            case "list_groups": return groups;
+            case "list_groups":
+              return scenario === "removedGroup" && attempts > 0 ? groups.slice(1) : groups;
+            case "list_tags":
+              if (scenario === "removedGroup" && ++attempts === 1) throw new Error("tags unavailable");
+              return [];
             case "import_rdp_files":
               calls.push("import");
               return [{ path: "fixture.rdp", import: {
@@ -416,6 +420,20 @@ for (const [width, height, deviceScaleFactor, lang, theme] of [
   });
 }
 
+test("retry returns to Devices when the selected group has disappeared", async ({ page }) => {
+  await fixture(page, "en", "light", "removedGroup");
+  const main = page.locator("main");
+  await page.locator('[data-drop="group:lab"]').click();
+  await expect(main.locator("h1")).toContainText("Demo Lab");
+  await expect(main).toContainText("Front desk");
+  await expect(main).not.toContainText("Build server");
+  await expect(main).toContainText("Could not refresh groups or tags");
+  await main.getByRole("button", { name: "Try again" }).click();
+  await expect(main.locator("h1")).toContainText("Devices");
+  await expect(main).toContainText("Build server");
+  await expect(main).not.toContainText("Could not refresh groups or tags");
+});
+
 test("a previous name filter does not survive a number or Escape", async ({page})=>{
   await fixture(page);
   const field = page.locator(".support-search input");
@@ -427,4 +445,12 @@ test("a previous name filter does not survive a number or Escape", async ({page}
   await field.press("Escape");
   await expect(field).toHaveValue("");
   await expect(page.locator("main")).toContainText("Front desk");
+});
+
+test("View all includes devices outside favorites", async ({ page }) => {
+  await fixture(page);
+  await expect(page.locator(".support-card")).toHaveCount(3);
+  await page.getByRole("button", { name: "View all (4)", exact: true }).click();
+  await expect(page.locator("main h1")).toContainText("Devices");
+  await expect(page.locator("main")).toContainText("Studio 04");
 });

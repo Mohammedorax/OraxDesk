@@ -57,10 +57,12 @@ afterEach(() => {
   localStorage.clear();
 });
 
-it("keeps loaded devices after a read failure and clears the warning after retry", async () => {
+it.each(["list_hosts", "list_groups", "list_tags"])("keeps devices visible when %s fails and clears the warning after retry", async (failedCommand) => {
+  const warning = t(failedCommand === "list_hosts" ? "library.staleList" : "library.staleMetadata");
   let failReads = false;
   shell.invoke.mockImplementation(async (command: string, _args: unknown, fallback: unknown) => {
-    if (command === "list_hosts") return failReads ? null : [device];
+    if (failReads && command === failedCommand) return null;
+    if (command === "list_hosts") return [device];
     if (command === "list_groups" || command === "list_tags") return [];
     return fallback;
   });
@@ -79,7 +81,7 @@ it("keeps loaded devices after a read failure and clears the warning after retry
   failReads = true;
   await act(async () => probe.click());
   expect(probe.textContent).toBe(device.id);
-  expect(host.textContent).toContain(t("library.staleList"));
+  expect(host.textContent).toContain(warning);
 
   failReads = false;
   const retry = [...host.querySelectorAll("main button")].find(
@@ -87,6 +89,6 @@ it("keeps loaded devices after a read failure and clears the warning after retry
   ) as HTMLButtonElement;
   expect(retry).toBeDefined();
   await act(async () => retry.click());
-  expect(host.textContent).not.toContain(t("library.staleList"));
+  expect(host.textContent).not.toContain(warning);
   expect(probe.textContent).toBe(device.id);
 });

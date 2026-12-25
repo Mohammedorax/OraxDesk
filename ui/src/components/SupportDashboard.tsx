@@ -72,8 +72,8 @@ export function SupportDashboard({
               <span className="ms-2 text-sm font-normal text-secondary">{cards.length}</span>
             </h2>
             <button className="inline-flex items-center gap-1 text-sm font-medium text-accent" type="button"
-              onClick={() => onNavigate(hasFavorites ? "favorites" : "all")}>
-              {l.showAll}<IconArrowRight size={15} className="rtl:rotate-180" />
+              onClick={() => onNavigate("all")}>
+              {l.showAll} ({hosts.length})<IconArrowRight size={15} className="rtl:rotate-180" />
             </button>
           </div>
           <div className="support-strip">

@@ -173,7 +173,7 @@ export function Library({
   onOpenPreferences: () => void;
   onOpenAbout: () => void;
 }): ReactNode {
-  const { hosts, groups, tags, loading, loadFailed, saveHost, deleteHost, saveGroup, saveTag, setHostsGroup, addTagToHosts, removeTagFromHosts, wakeHost, toggleFavorite, refresh, reload, refreshThumbnail } = useHosts();
+  const { hosts, groups, tags, loading, loadFailed, metadataFailed, saveHost, deleteHost, saveGroup, saveTag, setHostsGroup, addTagToHosts, removeTagFromHosts, wakeHost, toggleFavorite, refresh, reload, refreshThumbnail } = useHosts();
   const { discovered, startBrowse, startScan } = useDiscovery();
   const { settings, update } = useSettings();
   const {
@@ -926,6 +926,13 @@ export function Library({
     if (containerRef.current) containerRef.current.scrollTop = 0;
     if (next.kind === "nearby") startBrowse();
   }, [clearSelection, containerRef, startBrowse]);
+  // A group can disappear after a refresh from another window.
+  useEffect(() => {
+    if (!loading && selection.kind === "group" && !groups.some(group => group.id === selection.id)) {
+      navigate({ kind: "all" });
+    }
+  }, [loading, selection, groups, navigate]);
+
   const searchDevices = useCallback((value: string) => {
     // Keep links, invitation query strings and userinfo out of search results
     // and Add Device drafts. Quick Connect owns validation and dispatch.
@@ -1891,10 +1898,10 @@ export function Library({
             />
           ) : (
             <>
-              {loadFailed && hosts.length > 0 ? (
+              {loadFailed || metadataFailed ? (
                 <div className="mb-4 flex flex-wrap items-center gap-3 rounded-md border border-subtle bg-raised p-3 text-sm text-secondary">
                   <IconAlert size={18} aria-hidden="true" />
-                  <p role="status" className="min-w-0 grow">{t("library.staleList")}</p>
+                  <p role="status" className="min-w-0 grow">{t(loadFailed ? "library.staleList" : "library.staleMetadata")}</p>
                   <button
                     type="button"
                     className="btn-secondary ms-auto"
@@ -1977,7 +1984,7 @@ export function Library({
                   ) : visibleHosts.length === 0 && (selection.kind === "favorites" || selection.kind === "recents") ? (
                     <EmptyState
                       title={t(selection.kind === "favorites" ? "library.noFavorites" : "library.noRecents")}
-                      primary={{ label: t("library.showAllDevices"), onClick: () => setSelection({ kind: "all" }) }}
+                      primary={{ label: t("library.showAllDevices"), onClick: () => navigate({ kind: "all" }) }}
                     />
                   ) : settings.libraryView === "grid" ? (
                     <VirtualHostGrid

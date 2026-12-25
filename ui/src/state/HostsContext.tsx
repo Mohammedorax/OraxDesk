@@ -89,6 +89,7 @@ interface HostsContextValue {
    * them should invite the person to add their first machine.
    */
   loadFailed: boolean;
+  metadataFailed: boolean;
   refresh: () => Promise<void>;
   /** A full reload, tile pictures included. */
   reload: () => Promise<void>;
@@ -135,6 +136,7 @@ export function HostsProvider({ children }: { children: ReactNode }): ReactNode 
   const [tags, setTags] = useState<HostTag[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
+  const [metadataFailed, setMetadataFailed] = useState(false);
   /**
    * Tile images live in React state, NOT a ref: a ref plus a bump counter left
    * outside the context value never reaches the tiles, because re-rendering
@@ -294,6 +296,7 @@ export function HostsProvider({ children }: { children: ReactNode }): ReactNode 
       if (mock) {
         setHosts(withMockThumbnails(MOCK_HOSTS));
         setGroups(MOCK_GROUPS);
+        setMetadataFailed(false);
         setTags(MOCK_TAGS);
         setLoadFailed(false);
         setLoading(false);
@@ -324,6 +327,7 @@ export function HostsProvider({ children }: { children: ReactNode }): ReactNode 
       } else {
         setLoadFailed(true);
       }
+      setMetadataFailed(!Array.isArray(g) || !Array.isArray(t));
       setGroups((prev) => (Array.isArray(g) ? g : prev));
       setTags((prev) => (Array.isArray(t) ? t : prev));
       setLoading(false);
@@ -685,13 +689,13 @@ export function HostsProvider({ children }: { children: ReactNode }): ReactNode 
 
   const value = useMemo(
     () => ({
-      hosts, groups, tags, loading, loadFailed, refresh, reload, saveHost, deleteHost, saveGroup,
+      hosts, groups, tags, loading, loadFailed, metadataFailed, refresh, reload, saveHost, deleteHost, saveGroup,
       deleteGroup, saveTag, deleteTag, setHostsGroup, addTagToHosts,
       removeTagFromHosts, savePassword, deletePassword,
       wakeHost, toggleFavorite, thumbnailUrl, requestThumbnail, refreshThumbnail,
     }),
     [
-      hosts, groups, tags, loading, loadFailed, refresh, reload, saveHost, deleteHost, saveGroup,
+      hosts, groups, tags, loading, loadFailed, metadataFailed, refresh, reload, saveHost, deleteHost, saveGroup,
       deleteGroup, saveTag, deleteTag, setHostsGroup, addTagToHosts,
       removeTagFromHosts, savePassword, deletePassword,
       wakeHost, toggleFavorite, thumbnailUrl, requestThumbnail, refreshThumbnail,

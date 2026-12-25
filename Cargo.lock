@@ -192,7 +192,7 @@ dependencies = [
 
 [[package]]
 name = "agent-lease"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -201,7 +201,7 @@ dependencies = [
 
 [[package]]
 name = "agent-perception"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "image",
  "limb-core",
@@ -215,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "agent-plane"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "agent-lease",
  "agent-perception",
@@ -982,7 +982,7 @@ dependencies = [
 
 [[package]]
 name = "boundary"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "anyhow",
  "boundary-codes",
@@ -1001,7 +1001,7 @@ dependencies = [
 
 [[package]]
 name = "boundary-codes"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -1015,7 +1015,7 @@ dependencies = [
 
 [[package]]
 name = "boundary-driver"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "anyhow",
  "boundary-session",
@@ -1029,7 +1029,7 @@ dependencies = [
 
 [[package]]
 name = "boundary-platform"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1045,7 +1045,7 @@ dependencies = [
 
 [[package]]
 name = "boundary-provision"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1065,7 +1065,7 @@ dependencies = [
 
 [[package]]
 name = "boundary-session"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "anyhow",
  "argon2 0.5.3",
@@ -2202,7 +2202,7 @@ dependencies = [
 
 [[package]]
 name = "deskvncviewer"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "agent-perception",
  "anyhow",
@@ -2516,7 +2516,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "dvv"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "agent-lease",
  "agent-perception",
@@ -4900,7 +4900,7 @@ dependencies = [
 
 [[package]]
 name = "keychain-store"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "keyring",
 ]
@@ -5099,7 +5099,7 @@ dependencies = [
 
 [[package]]
 name = "limb-core"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "agent-lease",
  "bytes",
@@ -5156,7 +5156,7 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "local-pipe"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "tokio",
  "windows-sys 0.59.0",
@@ -6640,7 +6640,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "orax-registry"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.4",
@@ -7646,7 +7646,7 @@ dependencies = [
 
 [[package]]
 name = "rdp-auth"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "aes 0.8.4",
  "cbc 0.1.2",
@@ -7670,7 +7670,7 @@ dependencies = [
 
 [[package]]
 name = "rdp-codecs"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "criterion",
  "hex",
@@ -7681,7 +7681,7 @@ dependencies = [
 
 [[package]]
 name = "rdp-core"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "bytes",
  "futures",
@@ -7706,7 +7706,7 @@ dependencies = [
 
 [[package]]
 name = "rdp-pdu"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "bytes",
  "hex",
@@ -7817,7 +7817,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "remote-core"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "agent-lease",
  "bytes",
@@ -7833,7 +7833,7 @@ dependencies = [
 
 [[package]]
 name = "remote-pixel"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "criterion",
 ]
@@ -9015,7 +9015,7 @@ dependencies = [
 
 [[package]]
 name = "ssh-core"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "bytes",
  "parking_lot 0.13.0",
@@ -9074,7 +9074,7 @@ dependencies = [
 
 [[package]]
 name = "ssh-transport"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "aes 0.8.4",
  "argon2 0.5.3",
@@ -10522,7 +10522,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vnc-core"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "aes 0.8.4",
  "byteorder",
@@ -10562,7 +10562,7 @@ dependencies = [
 
 [[package]]
 name = "vnc-discovery"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "dns-lookup",
  "futures",
@@ -10583,7 +10583,7 @@ dependencies = [
 
 [[package]]
 name = "vnc-files"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -10605,7 +10605,7 @@ dependencies = [
 
 [[package]]
 name = "vnc-input-capture"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "core-foundation 0.10.1",
  "core-graphics 0.24.0",
@@ -10622,7 +10622,7 @@ dependencies = [
 
 [[package]]
 name = "vnc-store"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "argon2 0.5.3",
  "chacha20poly1305",
@@ -10647,7 +10647,7 @@ dependencies = [
 
 [[package]]
 name = "vnc-transport"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "hex",
  "openssl",

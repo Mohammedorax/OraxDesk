@@ -8,6 +8,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 For releases below 1.0, minor releases could contain breaking changes
 to stored data and to the IPC contract between the Rust core and the frontend.
 
+## 1.5.1 — 2026-12-25
+
+- Dashboard View all opens the complete saved library and shows the total, even with favorites.
+- Keep devices accessible when groups or tags cannot refresh and offer a retry.
+- Return to Devices if a selected group disappears after refresh.
+
 ## 1.3.6 — 2026-12-10
 
 - Update serde_json to 1.0.157 to resolve RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
